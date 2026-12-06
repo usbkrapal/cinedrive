@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: MIT
+# Manual check that the TMDB_API_KEY secret is accepted by TMDB (ADR-0021). Prints only the HTTP status;
+# the key is passed through env, never echoed, and GitHub masks secret values in logs.
+name: tmdb-key-check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Ask TMDB about the key
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+        run: |
+          set +x
+          if [ -z "$TMDB_API_KEY" ]; then echo "TMDB_API_KEY secret is empty"; exit 1; fi
+          len=$(printf %s "$TMDB_API_KEY" | wc -c | tr -d ' ')
+          echo "key length: $len (a v3 API key has 32)"
+          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 -G \
+            --data-urlencode "api_key=$TMDB_API_KEY" https://api.themoviedb.org/3/configuration)
+          echo "TMDB /3/configuration HTTP status: $code"
+          [ "$code" = 200 ] || { echo "TMDB did not accept the key"; exit 1; }
+          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 -G \
+            --data-urlencode "api_key=$TMDB_API_KEY" --data-urlencode "language=ru-RU" \
+            https://api.themoviedb.org/3/trending/movie/week)
+          echo "TMDB /3/trending/movie/week HTTP status: $code"
+          [ "$code" = 200 ]
