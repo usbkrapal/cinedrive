@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: MIT
+# Manual check that the report relay's accounts work (Telegram bot, Cloudflare Workers).
+# Prints only HTTP codes, booleans and public names; never a token, chat id or account id.
+name: services-check
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Telegram bot and Start
+        env:
+          TG: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: |
+          set -u
+          [ -n "$TG" ] || { echo "TELEGRAM_BOT_TOKEN: missing"; exit 1; }
+          code=$(curl -s -o me.json -w '%{http_code}' "https://api.telegram.org/bot${TG}/getMe")
+          echo "getMe HTTP $code"
+          python3 -c 'import json;d=json.load(open("me.json"));print("bot ok:",d.get("ok"),"username: @"+str(d.get("result",{}).get("username")))'
+          code=$(curl -s -o up.json -w '%{http_code}' "https://api.telegram.org/bot${TG}/getUpdates")
+          echo "getUpdates HTTP $code"
+          python3 -c '
+          import json
+          d=json.load(open("up.json"))
+          ups=d.get("result",[])
+          priv=[u for u in ups if u.get("message",{}).get("chat",{}).get("type")=="private"]
+          starts=[u for u in priv if str(u.get("message",{}).get("text","")).startswith("/start")]
+          print("updates:",len(ups),"private chats:",len({u["message"]["chat"]["id"] for u in priv}),"/start seen:",bool(starts))'
+          rm -f me.json up.json
+      - name: Cloudflare token and Workers
+        env:
+          CF: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ACC: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -u
+          [ -n "$CF" ] || { echo "CLOUDFLARE_API_TOKEN: missing"; exit 1; }
+          [ -n "$ACC" ] || { echo "CLOUDFLARE_ACCOUNT_ID: missing"; exit 1; }
+          code=$(curl -s -o v.json -w '%{http_code}' -H "Authorization: Bearer $CF" https://api.cloudflare.com/client/v4/user/tokens/verify)
+          echo "token verify HTTP $code"; python3 -c 'import json;d=json.load(open("v.json"));print("token ok:",d.get("success"),"status:",d.get("result",{}).get("status"))'
+          code=$(curl -s -o a.json -w '%{http_code}' -H "Authorization: Bearer $CF" "https://api.cloudflare.com/client/v4/accounts/$ACC")
+          echo "account HTTP $code"; python3 -c 'import json;d=json.load(open("a.json"));print("account ok:",d.get("success"))'
+          code=$(curl -s -o s.json -w '%{http_code}' -H "Authorization: Bearer $CF" "https://api.cloudflare.com/client/v4/accounts/$ACC/workers/subdomain")
+          echo "workers subdomain HTTP $code"; python3 -c 'import json;d=json.load(open("s.json"));r=d.get("result") or {};print("subdomain ok:",d.get("success"),"name:",r.get("subdomain"))'
+          code=$(curl -s -o w.json -w '%{http_code}' -H "Authorization: Bearer $CF" "https://api.cloudflare.com/client/v4/accounts/$ACC/workers/scripts")
+          echo "workers scripts HTTP $code"; python3 -c 'import json;d=json.load(open("w.json"));print("can list workers:",d.get("success"))'
+          code=$(curl -s -o k.json -w '%{http_code}' -H "Authorization: Bearer $CF" "https://api.cloudflare.com/client/v4/accounts/$ACC/storage/kv/namespaces")
+          echo "KV namespaces HTTP $code"; python3 -c 'import json;d=json.load(open("k.json"));print("can list KV:",d.get("success"))'
+          rm -f v.json a.json s.json w.json k.json
