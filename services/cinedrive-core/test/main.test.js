@@ -50,6 +50,39 @@ describe('services/cinedrive-core main.js', () => {
         } finally { child.kill('SIGKILL'); }
     });
 
+    it('ADR-0026: CINEDRIVE_TMDB_KEY (dev/e2e) acts as the built-in key; diag says builtin; the key is masked in the log', async function () {
+        this.timeout(20000);
+        const sock = path.join(dir, 'core.sock');
+        const key = 'FIXTURE0main0' + require('crypto').randomBytes(12).toString('hex');
+        const child = spawnCore({ CINEDRIVE_PLATFORM: 'emu', CINEDRIVE_STATE_DIR: path.join(dir, 'state'), CINEDRIVE_CORE_SOCK: sock, CINEDRIVE_LOG_LEVEL: 'TRACE', CINEDRIVE_TMDB_KEY: key });
+        try {
+            assert.ok(await waitFor(sock, 10000), 'socket appeared; stderr: ' + child.stderrText);
+            const c = await connectIpc({ path: sock });
+            const d = await c.request('diag.status', {});
+            assert.strictEqual(d.settings.tmdbKeySource, 'builtin');
+            assert.deepStrictEqual((await c.request('settings.get', {})).values['tmdb.key'], { set: false });
+            c.close();
+            child.kill('SIGTERM');
+            assert.strictEqual((await child.exited).code, 0, child.stderrText);
+            assert.ok(/"msg":"tmdb key","builtin":"env"/.test(child.stderrText), child.stderrText);
+            assert.strictEqual(child.stderrText.indexOf(key), -1);
+        } finally { child.kill('SIGKILL'); }
+    });
+
+    it('ADR-0026: without a key file or variable diag says none', async function () {
+        this.timeout(20000);
+        const sock = path.join(dir, 'core.sock');
+        const child = spawnCore({ CINEDRIVE_PLATFORM: 'emu', CINEDRIVE_STATE_DIR: path.join(dir, 'state'), CINEDRIVE_CORE_SOCK: sock });
+        try {
+            assert.ok(await waitFor(sock, 10000), 'socket appeared; stderr: ' + child.stderrText);
+            const c = await connectIpc({ path: sock });
+            assert.strictEqual((await c.request('diag.status', {})).settings.tmdbKeySource, 'none');
+            c.close();
+            child.kill('SIGTERM');
+            assert.strictEqual((await child.exited).code, 0, child.stderrText);
+        } finally { child.kill('SIGKILL'); }
+    });
+
     it('CINEDRIVE_CORE_SOCK_MODE=0660 is applied by Core itself on every start; other values exit 78', async function () {
         this.timeout(30000);
         if (process.platform === 'win32') this.skip('POSIX modes');

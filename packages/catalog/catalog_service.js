@@ -8,8 +8,8 @@
 //                                                        one failing row never blocks the others
 //   cat.row(rowId, page, signal) / search / details / season / person / genres / discover
 //   cat.titleInfo(tmdbType, tmdbId, signal) -> {title, originalTitle, year}   (for sources.find)
-// - The user's own key (v3 or v4 token, settings `tmdb.key`), official hosts unless the user set
-//   `tmdb.apiBase`; no key -> not_configured "tmdb".
+// - The build's built-in key, else a stored `tmdb.key` (settings.tmdbKey(), ADR-0026); official hosts
+//   unless the user set `tmdb.apiBase`; no key -> not_configured "tmdb".
 // - Rate limiting: the TMDB client's limiter (≈20 req/s, ≤ 6 concurrent, 429 -> pause + retry).
 // - Cache: mapped answers (not raw TMDB JSON) in a disk cache, fresh for 1 h (search) / 6 h (lists)
 //   / 3 days (details, seasons, persons, genres), kept ≤ 7 days. When TMDB cannot be reached (network,

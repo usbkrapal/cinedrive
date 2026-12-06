@@ -14,16 +14,28 @@ const SM = require('./settings_model');
 const CATS = ['profile', 'tmdb', 'parsers', 'torrserver', 'player', 'network', 'cache', 'diag', 'about'];
 
 function settingsScreen(app, args) {
-    const m = { cat: (args && args.cat) || 'profile', tests: {}, dialog: null };
+    // key: TMDB key status from diag.status (ADR-0026): {source: builtin|user|none, error?}; null until read
+    const m = { cat: (args && args.cat) || 'profile', tests: {}, dialog: null, key: null };
     const scr = { id: 'settings', section: 'settings', initialFocus: 'set:cat:' + m.cat, model: m };
     const v = key => SM.value(app, key);
     const refresh = () => app.host.refresh(scr);
-    const onSettings = () => refresh();
+    function loadKey() {
+        if (!app.core.up) return;
+        app.call('diag.status', {}).then(r => {
+            const s = (r && r.settings) || {};
+            m.key = { source: s.tmdbKeySource || (s.tmdbKey ? 'user' : 'none'), error: s.tmdbKeyError || null };
+            refresh();
+        }, () => {});
+    }
+    const onSettings = () => { loadKey(); refresh(); };
     app.on('settings', onSettings);
     const onDrive = () => { if (app.drive.moving() && m.dialog) m.dialog = null; refresh(); };
     app.on('drive', onDrive);
     scr.onPop = () => { app.removeListener('settings', onSettings); app.removeListener('drive', onDrive); };
-    scr.onShow = () => { if (!app.settings && app.core.up) app.call('settings.get', {}).then(r => { app.settings = r.values; refresh(); }, () => {}); };
+    scr.onShow = () => {
+        if (!app.settings && app.core.up) app.call('settings.get', {}).then(r => { app.settings = r.values; refresh(); }, () => {});
+        loadKey();
+    };
     scr.onBack = () => { if (m.dialog) { m.dialog = null; refresh(); return true; } return false; };
 
     function guard(fn) {
@@ -50,9 +62,15 @@ function settingsScreen(app, args) {
         p.add(kit.choiceRow(ctx, 'set:tmdbLang', app.t('settings.tmdbLanguage'), v('tmdb.language'), guard(() => set({ 'tmdb.language': SM.cycle('tmdb.language', v('tmdb.language')) }))));
     }
     function tmdb(ctx, p) {
-        const key = v('tmdb.key'), isSet = !!(key && key.set);
-        p.add(kit.para(ctx, 'set:tmdb:hint', app.t('settings.tmdbKeyHint'), { width: paneW(ctx) }));
-        p.add(kit.choiceRow(ctx, 'set:tmdb:key', app.t('settings.tmdbKey'), app.t(isSet ? 'common.set' : 'common.notSet'), guard(() => keyboard(app.t('settings.tmdbKey'), '', 'secret', val => { if (val) set({ 'tmdb.key': val }); }, 512)), { valueColor: isSet ? ctx.theme.colors.success : ctx.theme.colors.warning }));
+        // ADR-0026: the TMDB key is built into the service package; nothing to type here. The note follows
+        // the real source (diag.status); before it is read, a release build's normal case (built in).
+        const ks = m.key || { source: 'builtin', error: null };
+        const hint = ks.error && ks.source !== 'builtin' ? 'settings.tmdbKeyDamaged'
+            : ks.source === 'user' ? 'settings.tmdbUserKeyHint' : ks.source === 'none' ? 'settings.tmdbNoKeyHint' : 'settings.tmdbBuiltinHint';
+        p.add(kit.para(ctx, 'set:tmdb:hint', app.t(hint), { width: paneW(ctx), color: hint === 'settings.tmdbBuiltinHint' ? undefined : ctx.theme.colors.warning }));
+        // a key stored by 0.1.0 (no longer typed anywhere): visible and removable, never shown
+        const stored = v('tmdb.key');
+        if (stored && stored.set) p.add(kit.choiceRow(ctx, 'set:tmdb:clearKey', app.t('settings.tmdbClearStored'), app.t('common.set'), guard(() => set({ 'tmdb.key': '' }))));
         p.add(testRow(ctx, 'tmdb', null));
         ['tmdb.apiBase', 'tmdb.imageBase'].forEach(k => {
             const cur = v(k);

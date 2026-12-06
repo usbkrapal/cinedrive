@@ -47,6 +47,10 @@ given inputs.
 - `--player FILE`: the glibc ≤ 2.27 release player (player area, `native/player/release/`).
   Required unless `--dry-run`.
 - `--fake-native`: FIXTURE placeholders for packaging tests only (needs `--dry-run`).
+- `TMDB_API_KEY` (environment, ADR-0026): the owner's TMDB v3 key from the GitHub secret of the same
+  name. Required unless `--dry-run` (an empty or malformed value fails before anything is built; the
+  value is never printed). Written only as `files/services/cinedrive-core/tmdb_builtin_key.json`;
+  provenance says only `tmdbKey.present`. A dry run without it records `incomplete: tmdb-key`.
 - Stages the supervisor, Core and the closure of its literal requires from `services/` and
   `packages/` (never `test/`, `fixtures/`, `node_modules/`), `check.sh`, notices and licences,
   `build-provenance.json`; writes `component.json` with `files[]` (sha256, mode) and a deterministic
@@ -60,8 +64,8 @@ python3 release/publish.py publish --out OUT --tag v<version> --repository owner
 ```
 
 `prepare` (offline) re-checks the tool payload against `component.json`, requires the player's LGPL files
-(each against `cinedrive-playerd-SHA256SUMS`, the FFmpeg pin in `ffmpeg.lock` and the packaged player's hash), refuses dry-run, FIXTURE or
-player-less builds and an app archive containing `oap-sdk`, and writes `catalog.json`, `SHA256SUMS`
+(each against `cinedrive-playerd-SHA256SUMS`, the FFmpeg pin in `ffmpeg.lock` and the packaged player's hash), refuses dry-run, FIXTURE,
+player-less or keyless builds (ADR-0026), an app archive containing `oap-sdk`, a key file or the key, and writes `catalog.json`, `SHA256SUMS`
 and `publication-build.json`. `publish` verifies every hash, requires the tag to point at the
 prepared commit, uploads into a **draft**, re-downloads every asset, publishes, and only then swaps
 `catalog.json` in the `catalog` release (new one uploaded under a pending name first; the old one is
@@ -70,6 +74,24 @@ kept as `catalog-before-<v>.json`).
 Rules: never replace the bytes of a published version (a changed build gets a new version); drafts
 and prereleases are ignored by the Store; `@` is `%40` in URLs; no owner, host or key is written into
 the code.
+
+## The TMDB_API_KEY secret (ADR-0026)
+
+- **Who sets it:** the repository owner, once, in GitHub: Settings, Secrets and variables, Actions,
+  repository secret `TMDB_API_KEY`, value = the owner's own TMDB v3 API key registered for CINEDRIVE.
+  Agents and contributors never see, ask for or create it. It is not a Lampa or third-party key.
+- **Where it goes:** `release.yml` passes it by `env` to the packaging step only (read-only build job
+  token unchanged). It lands in `cinedrive-d` as `files/services/cinedrive-core/tmdb_builtin_key.json`
+  and nowhere else; the app package `cinedrive` never contains it, `publish.py prepare` refuses a
+  build where it does. The keyed hand-over artifact between jobs is kept 1 day.
+- **Release fails without it:** an empty or missing secret stops the workflow (shell guard) and
+  `build.py` without `--dry-run` exits 1; there is no keyless release.
+- **Rotating:** create the new key at TMDB, replace the secret value in GitHub, cut a new release
+  (patch version); the key in an installed package changes only when users update. Revoke the old key
+  at TMDB after the new release is published. A key leaked in a log or a package must be rotated at once.
+- **Local and CI without the secret:** `--dry-run` allows a missing key (provenance records
+  `incomplete: tmdb-key`; not publishable); desk and e2e runs use the env var `CINEDRIVE_TMDB_KEY`
+  with a FIXTURE value. Never write a real value into the repo, docs, tests or logs.
 
 ## Status
 

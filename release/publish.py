@@ -73,8 +73,12 @@ def owner():
     return REPOSITORY.split('/')[0] if REPOSITORY else None
 
 
-def app_row(ident, version, file, tag):
-    """Catalog row of the app, from apps/<appId>/app.json and mgu-repo.json."""
+TMDB_KEY_MEMBER = 'files/services/cinedrive-core/tmdb_builtin_key.json'
+
+
+def app_row(ident, version, file, tag, tmdb_key=None):
+    """Catalog row of the app, from apps/<appId>/app.json and mgu-repo.json. `tmdb_key`: the built-in
+    key read from the tool package; the app package must not contain it (ADR-0026)."""
     manifest = json.loads((ROOT / 'apps' / ident['appId'] / 'app.json').read_text(encoding='utf-8'))
     repo = json.loads((ROOT / 'mgu-repo.json').read_text(encoding='utf-8'))
     if manifest.get('id') != ident['appId'] or manifest.get('version') != version:
@@ -85,6 +89,11 @@ def app_row(ident, version, file, tag):
     with tarfile.open(str(file)) as archive:
         if any(m.name.startswith(('node_modules/oap-sdk/', 'package/node_modules/oap-sdk/')) for m in archive):
             raise RuntimeError('Proprietary SDK cannot be published')
+        for member in archive:
+            if 'tmdb_builtin_key' in member.name:
+                raise RuntimeError('The app package contains a TMDB key file: ' + member.name)
+            if tmdb_key and member.isfile() and tmdb_key in archive.extractfile(member).read():
+                raise RuntimeError('The app package contains the built-in TMDB key (in ' + member.name + ')')
     row = {'id': ident['appId'], 'kind': 'app', 'version': version, 'title': manifest['title'],
            'description': manifest.get('description', ''), 'mguHmi': ['ID7'], 'requires': requires,
            'artifact': {'name': file.name, 'size': file.stat().st_size, 'sha256': sha(file)},
@@ -101,6 +110,8 @@ def publishable_problems(provenance):
         problems.append('native files are FIXTURE placeholders or missing')
     if not (provenance.get('player') or {}).get('sha256'):
         problems.append('cinedrive-playerd release binary missing')
+    if not (provenance.get('tmdbKey') or {}).get('present'):
+        problems.append('built-in TMDB key missing (TMDB_API_KEY, ADR-0026)')
     if provenance.get('incomplete'):
         problems.append('incomplete: ' + ', '.join(provenance['incomplete']))
     return problems
@@ -177,6 +188,14 @@ def prepare(output, version, commit, dry_run=False, compliance=None):
         if archive.extractfile('files/build-provenance.json').read() != (output / 'tool-provenance.json').read_bytes():
             raise RuntimeError('Packaged provenance differs')
         listed = {row['path']: row['sha256'] for row in manifest['files']}
+        names_in_tool = set(archive.getnames())
+        tmdb_key = None
+        if TMDB_KEY_MEMBER in names_in_tool:
+            tmdb_key = json.load(archive.extractfile(TMDB_KEY_MEMBER)).get('tmdbApiKey', '').encode('ascii')
+            if not tmdb_key:
+                raise RuntimeError('The built-in TMDB key file in the tool package is empty')
+        elif not dry_run:
+            raise RuntimeError('The tool package has no built-in TMDB key (ADR-0026)')
         for member in archive:
             if member.name.startswith('files/'):
                 if hashlib.sha256(archive.extractfile(member).read()).hexdigest() != listed.get(member.name[len('files/'):]):
@@ -195,7 +214,7 @@ def prepare(output, version, commit, dry_run=False, compliance=None):
         require_compliance(compliance, dry_run)
     app = output / (ident['appId'] + '@' + version + '.tgz')
     if app.is_file():
-        rows.append(app_row(ident, version, app, tag))
+        rows.append(app_row(ident, version, app, tag, tmdb_key))
         names.insert(0, app.name)
     elif not dry_run:
         raise RuntimeError('App artifact ' + app.name + ' missing (tools/build_store.py --release-package)')

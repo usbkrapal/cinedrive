@@ -193,15 +193,27 @@ describe('fake core: playback without a player', () => {
         await rejectsWith(c.call('playback.prepare', { sourceId: playable(res).sourceId, item: { tmdbType: 'movie', tmdbId: 900001 } }), 'player_down');
         c.close(); await core.stop(); tmp.rmrf(dir);
     });
-    it('empty profile: TMDB-backed methods -> not_configured tmdb; sources -> not_configured', async () => {
+    it('empty profile, build without a built-in key: TMDB-backed methods -> not_configured tmdb; sources -> not_configured; diag says none', async () => {
         const dir = tmp.mkdtemp('cd-fc-');
-        const core = createFakeCore({ socketPath: path.join(dir, 'c.sock'), imgDir: path.join(dir, 'img'), profile: 'empty' });
+        const core = createFakeCore({ socketPath: path.join(dir, 'c.sock'), imgDir: path.join(dir, 'img'), profile: 'empty', builtinTmdbKey: false });
         await core.start();
         const c = await connectCore({ path: path.join(dir, 'c.sock') });
         const e = await rejectsWith(c.call('catalog.row', { rowId: 'popular_movie' }), 'not_configured');
         assert.strictEqual(e.detail, 'tmdb');
         await rejectsWith(c.call('sources.find', { tmdbType: 'movie', tmdbId: 900001 }), 'not_configured');
         assert.strictEqual((await c.call('settings.test', { kind: 'tmdb' })).status, 'not_configured');
+        assert.strictEqual((await c.call('diag.status', {})).settings.tmdbKeySource, 'none');
+        c.close(); await core.stop(); tmp.rmrf(dir);
+    });
+    it('empty profile of a release build (built-in key, ADR-0026): TMDB works with no key in the settings', async () => {
+        const dir = tmp.mkdtemp('cd-fc-');
+        const core = createFakeCore({ socketPath: path.join(dir, 'c.sock'), imgDir: path.join(dir, 'img'), profile: 'empty' });
+        await core.start();
+        const c = await connectCore({ path: path.join(dir, 'c.sock'), strict: true });
+        assert.ok((await c.call('catalog.row', { rowId: 'popular_movie' })).items.length > 0);
+        assert.deepStrictEqual((await c.call('settings.get', {})).values['tmdb.key'], { set: false });
+        assert.strictEqual((await c.call('diag.status', {})).settings.tmdbKeySource, 'builtin');
+        assert.strictEqual(parseArgs(['--no-builtin-key'], {}).builtinTmdbKey, false);
         c.close(); await core.stop(); tmp.rmrf(dir);
     });
     it('CLI options: short socket paths enforced, profiles checked', () => {

@@ -24,6 +24,18 @@ describe('app.json', () => {
         assert.ok(/[а-яё]/i.test(spec.description), 'description must be Russian');
         assert.ok(/Контент не входит/.test(spec.description));
     });
+    it('ADR-0026: the Store description does not ask the user for a TMDB key (it is built in)', () => {
+        assert.ok(!/свой ключ TMDB|ключ TMDB позже|укаж\S* ключ TMDB/i.test(spec.description), spec.description);
+        assert.ok(/Ключ TMDB[^.]*встроен/.test(spec.description), spec.description);
+    });
+    it('ADR-0026: user docs no longer tell the user to get or type a TMDB key', () => {
+        const rd = f => fs.readFileSync(path.join(ROOT, f), 'utf8');
+        const stale = /мастер[^\n]*попросит ключ TMDB|asks for the TMDB key|ключ TMDB позже|TMDB key later|введите ключ TMDB|your own TMDB key|свой ключ TMDB|\*\*ключ TMDB\*\*|\*\*TMDB API key\*\*|→ TMDB key →/i;
+        ['README.md', 'docs/INSTALL.md', 'docs/UI.md', 'docs/CAR_TEST_PLAN.md'].forEach(f => {
+            const m = stale.exec(rd(f));
+            assert.strictEqual(m, null, f + ': ' + (m && m[0]));
+        });
+    });
     it('resource limits within documented defaults', () => {
         assert.ok(spec.maxDiskUsage > 0 && spec.maxDiskUsage <= 32 * 1024 * 1024);
         assert.ok(spec.cpuLimit > 0 && spec.cpuLimit <= 60);

@@ -9,9 +9,11 @@
 > laptop (emulator) and in Docker. Nobody has measured it on a head unit yet. Install at your own
 > risk, parked.
 
-В комплекте нет контента, серверов, адресов и ключей. Всё указываете вы: свой ключ TMDB, свой
-парсер (Jackett, JacRed или Prowlarr) и свой TorrServer. / Nothing is included: no content, servers,
-addresses or keys. You enter your own TMDB key, your own parser and your own TorrServer.
+В комплекте нет контента, серверов и адресов. Ключ TMDB для каталога встроен в сервис (с 0.1.1,
+ADR-0026), вводить его не нужно. Всё остальное указываете вы: свой парсер (Jackett, JacRed или
+Prowlarr) и свой TorrServer. / Nothing is included: no content, servers or addresses. The TMDB key
+for the catalogue is built into the service (since 0.1.1, ADR-0026); you do not enter one. You enter
+your own parser and your own TorrServer.
 
 ---
 
@@ -38,15 +40,14 @@ addresses or keys. You enter your own TMDB key, your own parser and your own Tor
 
 ### Первый запуск (мастер)
 
-Мастер открывается, пока ничего не настроено. Всё вводится экранной клавиатурой, на стоянке:
+Мастер открывается, пока не настроены ни парсер, ни TorrServer. Шага с ключом TMDB нет (он встроен
+с 0.1.1): вы вводите только адреса своего парсера и TorrServer. Всё вводится экранной клавиатурой, на стоянке:
 
 1. Язык.
-2. Способ: «Быстро: два адреса» (адрес JacRed и адрес TorrServer, ключ TMDB позже), «Пошагово» или
-   «Позже».
-3. Ключ TMDB (свой, бесплатный, с сайта TMDB).
-4. Парсер: тип (Jackett / JacRed / Prowlarr), адрес, ключ API (если нужен).
-5. TorrServer: адрес, логин и пароль (если включены).
-6. Воспроизведение: продолжать с места остановки, следующая серия, максимальное качество.
+2. Способ: «Быстро: два адреса» (адрес JacRed и адрес TorrServer), «Пошагово» или «Позже».
+3. Парсер: тип (Jackett / JacRed / Prowlarr), адрес, ключ API (если нужен).
+4. TorrServer: адрес, логин и пароль (если включены).
+5. Воспроизведение: продолжать с места остановки, следующая серия, максимальное качество.
 
 Кнопка «Проверить» в настройках проверяет сохранённую запись. Ключи и пароли хранятся только в
 сервисе (`/var/opt/cinedrive-d/state`, доступ только у uid сервиса) и не пишутся в журналы.
@@ -117,9 +118,10 @@ addresses or keys. You enter your own TMDB key, your own parser and your own Tor
 
 ### First run (wizard)
 
-The wizard opens while nothing is configured. Everything is typed on the on-screen keyboard, parked:
-language; how («quick: two addresses» = a JacRed and a TorrServer address, TMDB key later / step by
-step / later); your own TMDB key; parser (type, address, API key); TorrServer (address, login,
+The wizard opens while no parser and no TorrServer are configured. There is no TMDB key step (the key
+is built in since 0.1.1); you only enter your own parser and TorrServer addresses. Everything is typed on the on-screen keyboard, parked:
+language; how («quick: two addresses» = a JacRed and a TorrServer address / step by step / later);
+parser (type, address, API key); TorrServer (address, login,
 password); playback (resume, next episode, maximum quality). «Проверить» (Test) in Settings tests the
 saved entry. Keys and passwords live only in the service's state dir (readable only by the service
 uid) and are never logged.

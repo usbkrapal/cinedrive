@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 'use strict';
-// First-run wizard (shown when nothing is configured: no TMDB key, no parser, no TorrServer). Nothing is
-// preset (ADR-0007/0008): every address and key is typed by the user on the on-screen keyboard.
-//   1 language → 2 how: «Быстро: два адреса» (a JacRed and a TorrServer address, no keys; TMDB key later) /
-//   «Пошагово» / «Позже» → TMDB key → parser (type, address, key) → TorrServer (address, login, password)
+// First-run wizard (shown when nothing is configured: no parser, no TorrServer). Nothing is preset
+// (ADR-0007): every address and key is typed by the user on the on-screen keyboard. The TMDB key is built
+// into the service package (ADR-0026), so there is no TMDB step.
+//   1 language → 2 how: «Быстро: два адреса» (a JacRed and a TorrServer address, no keys) /
+//   «Пошагово» / «Позже» → parser (type, address, key) → TorrServer (address, login, password)
 //   → playback (resume, next episode, max quality) → done.
 // Each step saves through settings.set when «Далее» is pressed; Back goes one step back.
 // ADR-0020: while moving it shows «остановитесь» and refuses every change (the keyboard does not open either);
@@ -12,10 +13,10 @@ const ui = require('../../packages/ui');
 const kit = require('./screen_kit');
 const SM = require('./settings_model');
 
-const STEPS = ['lang', 'how', 'tmdb', 'parser', 'ts', 'prefs', 'finish'];
+const STEPS = ['lang', 'how', 'parser', 'ts', 'prefs', 'finish'];
 
 function wizardScreen(app) {
-    const w = { step: 'lang', fast: false, tmdbKey: '', pType: 'jacred', pUrl: '', pKey: '', tsUrl: '', tsUser: '', tsPass: '', busy: false, test: '' };
+    const w = { step: 'lang', fast: false, pType: 'jacred', pUrl: '', pKey: '', tsUrl: '', tsUser: '', tsPass: '', busy: false, test: '' };
     const scr = { id: 'wizard', initialFocus: null, model: w };
     const refresh = () => app.host.refresh(scr);
     const go = step => { w.step = step; w.test = ''; refresh(); };
@@ -61,7 +62,6 @@ function wizardScreen(app) {
     };
     function next() {
         const s = w.step;
-        if (s === 'tmdb') { if (w.tmdbKey) saveThen({ 'tmdb.key': w.tmdbKey }, 'parser'); else go('parser'); return; }
         if (s === 'parser') {
             if (!w.pUrl) { go('ts'); return; }
             if (!urlOk(w.pUrl)) return;
@@ -92,7 +92,7 @@ function wizardScreen(app) {
             col.add(kit.heading(ctx, 'wz:h', app.t('wizard.fast.title')));
             col.add(kit.choiceRow(ctx, 'wz:two', app.t('wizard.fast.two'), '', () => go('two')));
             col.add(kit.para(ctx, 'wz:twoHint', app.t('wizard.fast.twoHint'), { width: W }));
-            col.add(kit.choiceRow(ctx, 'wz:full', app.t('wizard.fast.full'), '', () => go('tmdb')));
+            col.add(kit.choiceRow(ctx, 'wz:full', app.t('wizard.fast.full'), '', () => go('parser')));
             col.add(kit.choiceRow(ctx, 'wz:later', app.t('wizard.fast.later'), '', () => finish()));
         } else if (s === 'two') {
             col.add(kit.heading(ctx, 'wz:h', app.t('wizard.two.title')));
@@ -100,10 +100,6 @@ function wizardScreen(app) {
             field('wz:two:ts', app.t('wizard.two.ts'), shown(w.tsUrl), () => kb(app.t('wizard.two.ts'), w.tsUrl, 'url', v => { w.tsUrl = v.trim(); }));
             col.add(kit.buttonRow(ctx, 'wz:nav', [{ key: 'wz:save', label: app.t('common.save'), variant: 'primary', onPress: scr.saveTwo }, { key: 'wz:back', label: app.t('common.back'), onPress: () => go('how') }]));
             return;
-        } else if (s === 'tmdb') {
-            col.add(kit.heading(ctx, 'wz:h', app.t('wizard.tmdb.title')));
-            col.add(kit.para(ctx, 'wz:text', app.t('wizard.tmdb.text'), { width: W, maxLines: 4 }));
-            field('wz:tmdb:key', app.t('settings.tmdbKey'), w.tmdbKey ? app.t('common.set') : app.t('common.notSet'), () => kb(app.t('settings.tmdbKey'), '', 'secret', v => { w.tmdbKey = v.trim(); }, 512));
         } else if (s === 'parser') {
             col.add(kit.heading(ctx, 'wz:h', app.t('wizard.parser.title')));
             col.add(kit.para(ctx, 'wz:text', app.t('wizard.parser.text'), { width: W }));

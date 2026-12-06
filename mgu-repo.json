@@ -8,7 +8,7 @@
       "ID7"
     ],
     "requires": {
-      "cinedrive-d": "0.1.0",
+      "cinedrive-d": "0.1.1",
       "mgu-uplink": "0.7.3",
       "mgu-render": "0.6.11",
       "mgu-deploy": "0.7.17"

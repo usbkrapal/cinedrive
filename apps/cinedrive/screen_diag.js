@@ -6,6 +6,16 @@ const ui = require('../../packages/ui');
 const kit = require('./screen_kit');
 const U = require('./screen_util');
 
+/** TMDB key line (ADR-0026): built-in / stored by an earlier install / none in this build; a damaged
+ *  key file (tmdbKeyError) is named as such, not as "no key". */
+function keySource(st) {
+    const src = st.tmdbKeySource || (st.tmdbKey ? 'user' : 'none');
+    if (src === 'builtin') return 'built-in';
+    const damaged = st.tmdbKeyError ? 'built-in key file ' + st.tmdbKeyError + ' (reinstall cinedrive-d)' : '';
+    if (src === 'user') return 'stored (no built-in key)' + (damaged ? '; ' + damaged : '');
+    return damaged ? 'none: ' + damaged : 'none: this build has no TMDB key';
+}
+
 function diagScreen(app) {
     const m = { s: { status: 'idle' } };
     const scr = { id: 'diag', initialFocus: 'diag:refresh', model: m };
@@ -24,7 +34,7 @@ function diagScreen(app) {
         if (s) {
             out.push(['diag.core', s.version + ' · proto ' + s.proto + ' · api ' + s.api + ' · ' + s.platform + ' · up ' + s.uptimeS + ' s']);
             out.push(['diag.core', 'net ' + s.net.state + ' · tmdb ' + s.net.tmdb]);
-            out.push(['diag.core', 'settings ' + (s.settings.loaded ? 'ok' : 'error ' + (s.settings.error || '')) + ' · tmdb key ' + s.settings.tmdbKey + ' · parsers ' + s.settings.parsers + ' · torrservers ' + s.settings.torrservers]);
+            out.push(['diag.core', 'settings ' + (s.settings.loaded ? 'ok' : 'error ' + (s.settings.error || '')) + ' · tmdb key ' + keySource(s.settings) + ' · parsers ' + s.settings.parsers + ' · torrservers ' + s.settings.torrservers]);
             out.push(['diag.core', 'storage ' + (s.storage.readOnly ? 'read-only' : 'ok') + ' · bookmarks ' + s.storage.bookmarks + ' · history ' + s.storage.history + ' · progress ' + s.storage.progress]);
             out.push(['diag.core', 'cache ' + app.fmt.size(s.cache.imageBytes + s.cache.jsonBytes) + ' / ' + app.fmt.size(s.cache.maxBytes)]);
             out.push(['diag.player', 'player-ctl ' + s.player.ctl]);
@@ -42,4 +52,4 @@ function diagScreen(app) {
     return scr;
 }
 
-module.exports = { diagScreen: diagScreen };
+module.exports = { keySource: keySource, diagScreen: diagScreen };

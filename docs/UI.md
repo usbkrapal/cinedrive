@@ -30,8 +30,8 @@ ADR-0021 + [CORE_API.md](CORE_API.md) (Core contract), [PLAYER_CLIENT.md](PLAYER
 
 ## 2. Screens
 
-- **Wizard** (first run = no TMDB key, no parser, no TorrServer): language → «Быстро: два адреса»
-  (JacRed + TorrServer address, no keys) / «Пошагово» / «Позже» → TMDB key → parser (type, URL, key)
+- **Wizard** (first run = no parser, no TorrServer; the TMDB key is built in, ADR-0026): language →
+  «Быстро: два адреса» (JacRed + TorrServer address, no keys) / «Пошагово» / «Позже» → parser (type, URL, key)
   → TorrServer (URL, login, password) → playback prefs → «Начать». Each step saves through
   `settings.set`; Back goes one step back, from the first step to Home. Nothing is preset.
 - **Home**: hero strip (first TMDB card with a backdrop; title, meta, one line of overview, «Смотреть» /
@@ -71,7 +71,7 @@ ADR-0021 + [CORE_API.md](CORE_API.md) (Core contract), [PLAYER_CLIENT.md](PLAYER
   (auto-next by setting). Without a picture: the podcast view (poster, title, controls). Progress is
   saved every 10 s, on pause, end and leaving.
 - **Library**: tabs Продолжить / Закладки / История (remove per entry).
-- **Settings** (two columns): profile/language, TMDB (key, language, bases, «Проверить»), parsers
+- **Settings** (two columns): profile/language, TMDB (built-in key note, bases, «Проверить»; no key entry, ADR-0026), parsers
   (list, add/edit/delete, enable, priority, test), TorrServers (list, primary, test), player (resume,
   auto-next, seek step, audio language, max resolution, HEVC, **«Воспроизведение в движении»**), network,
   cache (clear), diagnostics, about (versions, TMDB notice in RU and EN, no-content notice).

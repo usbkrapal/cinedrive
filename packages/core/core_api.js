@@ -133,12 +133,13 @@ function buildCommands(d) {
             ok: !d.library.readOnly() && !st.error, version: d.version, proto: api.PROTO, api: api.API_VERSION,
             uptimeS: Math.max(0, Math.floor((clock() - startedAt) / 1000)), platform: d.platform === 'mgu' ? 'mgu' : 'emu',
             net: { state: net.state, tmdb: net.tmdb },
-            settings: { loaded: st.loaded, tmdbKey: !!d.settings.tmdbKey(), parsers: d.settings.parsers().length, torrservers: d.settings.torrservers().length },
+            settings: { loaded: st.loaded, tmdbKey: !!d.settings.tmdbKey(), tmdbKeySource: d.settings.tmdbKeySource(), parsers: d.settings.parsers().length, torrservers: d.settings.torrservers().length },
             storage: { readOnly: d.library.readOnly(), bookmarks: counts.bookmarks, history: counts.history, progress: counts.progress },
             cache: { imageBytes: d.imageStore.bytes(), jsonBytes: d.jsonCache.bytes(), maxBytes: (d.settings.value('cache.maxMB') || 128) * 1048576 },
             player: { ctl: d.playback.ctlState() }
         };
         if (st.error) out.settings.error = st.error;
+        if (d.settings.tmdbKeyError && d.settings.tmdbKeyError()) out.settings.tmdbKeyError = d.settings.tmdbKeyError();
         return out;
     };
     H['cache.clear'] = a => {

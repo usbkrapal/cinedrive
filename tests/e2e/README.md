@@ -20,8 +20,9 @@ the colima VM boundary, so the whole stack runs in one container there.
 
 One test-only shortcut: TMDB is official-host-only (ADR-0008) and the UI has no field for its base URL, so
 the run sets `tmdb.apiBase` / `tmdb.imageBase` to the HTTPS MOCK through Core's `settings.set` before the UI
-starts. Everything else (TMDB key, parser, TorrServer with login and password) is typed in the first-run
-wizard on the on-screen keyboard, key by key.
+starts. The TMDB key stands in for the build's built-in key (ADR-0026): the FIXTURE key is given to Core as
+`CINEDRIVE_TMDB_KEY`, and nobody types it. Everything else (parser, TorrServer with login and password) is
+typed in the first-run wizard on the on-screen keyboard, key by key.
 
 ## Commands
 
@@ -39,7 +40,8 @@ env $(cat ENV) node dev/emu.js --no-open --port 8092
 ## Steps and what each asserts
 
 1. First run opens the wizard (nothing configured).
-2. Wizard: language, «Пошагово», TMDB key typed on the keyboard; `settings.get` shows it set and never returns it.
+2. Wizard: language, «Пошагово» goes straight to the parser step (no TMDB key step); `settings.get` shows no stored key,
+   `diag.status` says `tmdbKeySource: builtin`, and no answer carries the key.
 3. Wizard: Jackett (type, address, key), TorrServer (address, login, password), prefs, finish → Home.
 4. `settings.test` for TMDB, the parser and TorrServer: all `ok`.
 5. Home: TMDB rows with cards; pictures decoded by Core and uploaded to the renderer (IMAGE messages).

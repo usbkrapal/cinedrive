@@ -20,6 +20,9 @@
 // - The socket is chmod'ed to opts.socketMode (default 0600) after every listen(); `checkPeer`
 //   (SO_PEERCRED) admits only the app uid. Without checkPeer every connection is refused (fail
 //   closed) unless allowAnyPeer is set.
+// - builtinTmdbKey: the build's own TMDB key (ADR-0026, packages/core/builtin_tmdb_key.js); it wins
+//   over a stored `tmdb.key` and is registered with the log redactor. builtinTmdbKeyError: the
+//   loader's error ('invalid' | 'unreadable') when the key file is there but unusable (diag.status).
 // - Park-gate independent: nothing here reads vehicle signals.
 
 const path = require('path');
@@ -37,6 +40,7 @@ const { createSelectionHistory } = require('../selection/selection_history');
 const { createIpcServer } = require('../ipc/ipc_server');
 const api = require('../core_api/schemas');
 const logSilent = require('../log/log').silent;
+const { addSecret } = require('../log/redact');
 
 const PROTO = api.PROTO;
 const IMG_RAM_CAP_MGU = 32 * 1048576;
@@ -65,7 +69,10 @@ function createCore(opts) {
     let server = null, started = false;
 
     const broadcast = (name, data) => { if (server) server.broadcast(name, data); };
-    const settings = new Settings({ dir: opts.stateDir, log: log.child('settings'), clock: clock, appUid: opts.appUid });
+    // ADR-0026: the build's TMDB key; masked in every log line from here on (main.js registers it too)
+    const builtinTmdbKey = typeof opts.builtinTmdbKey === 'string' ? opts.builtinTmdbKey.trim() : '';
+    if (builtinTmdbKey) addSecret(builtinTmdbKey);
+    const settings = new Settings({ dir: opts.stateDir, log: log.child('settings'), clock: clock, appUid: opts.appUid, builtinTmdbKey: builtinTmdbKey, builtinTmdbKeyError: opts.builtinTmdbKeyError });
     const library = createLibrary({ dir: opts.stateDir, clock: clock, log: log, onChange: (what, key) => broadcast('library.changed', key ? { what: what, key: key } : { what: what }) });
     const history = createSelectionHistory({ dir: opts.stateDir, clock: clock, log: log });
     const net = createNetState({ clock: clock, onChange: v => broadcast('net.state', v) });

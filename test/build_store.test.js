@@ -34,6 +34,8 @@ describe('tools/build_store.py flat app folder', function () {
 
 describe('tools/build_store.py release package', function () {
     let dir, tgz, byName;
+    // ADR-0026: even with the secret in the environment the app package must not carry it
+    const tmdbKey = require('crypto').randomBytes(16).toString('hex');
     before(function () {
         if (!python()) return this.skip('python3 not available');
         if (process.getuid && process.getuid() === 0) return this.skip('the Store build refuses root');
@@ -41,8 +43,9 @@ describe('tools/build_store.py release package', function () {
         this.timeout(120000);
         dir = mkdtemp('cd-store-');
         const r = cp.spawnSync('python3', ['tools/build_store.py', '--app', ID.appId, '--version', APP.version, '--source', 'apps/' + ID.appId, '--release-package'].concat(kitArgs()),
-            { cwd: ROOT, encoding: 'utf8', env: Object.assign({}, process.env, { MGU_OUT: dir }) });
+            { cwd: ROOT, encoding: 'utf8', env: Object.assign({}, process.env, { MGU_OUT: dir, TMDB_API_KEY: tmdbKey }) });
         assert.strictEqual(r.status, 0, r.stdout + r.stderr);
+        assert.strictEqual((r.stdout + r.stderr).indexOf(tmdbKey), -1);
         tgz = fs.readFileSync(path.join(dir, ID.appId + '@' + APP.version + '.tgz'));
         byName = {};
         untgz(tgz).forEach(e => { byName[e.name] = e; });
@@ -70,6 +73,13 @@ describe('tools/build_store.py release package', function () {
         assert.strictEqual(pkg.license, 'MIT');
         assert.deepStrictEqual(pkg.mguRequires, read('mgu-repo.json').apps.requires);
         assert.strictEqual(pkg.oapAppSettings.loggingId, APP.loggingId);
+    });
+    it('ADR-0026: the UI app package contains no TMDB key file and not the key (it goes only into cinedrive-d)', () => {
+        Object.keys(byName).forEach(n => {
+            assert.ok(!/tmdb_builtin_key|builtin_tmdb_key/.test(n), n);
+            assert.strictEqual(byName[n].data.indexOf(tmdbKey), -1, n);
+        });
+        assert.strictEqual(tgz.indexOf(tmdbKey), -1);
     });
     it('ships LICENSE, THIRD_PARTY_NOTICES.md and licenses/', () => {
         ['LICENSE', 'THIRD_PARTY_NOTICES.md', 'licenses/mgu-lampa-MIT.txt', 'licenses/idrive7-apps-MIT.txt'].forEach(n => assert.ok(byName[n], n));

@@ -11,8 +11,10 @@
 //             are limited to ~104 bytes on macOS: keep them short)
 //   img-dir   default <os tmp>/cinedrive-fake/img
 //   player-ctl  the FAKE (or real) player's player-ctl.sock; without it playback.prepare -> player_down
-//   profile   demo (default): FIXTURE settings filled in (fake key, parsers and TorrServer on .invalid
-//             hosts that are never contacted); empty: first-run state, nothing configured
+//   profile   demo (default): FIXTURE settings filled in (parsers and TorrServer on .invalid hosts
+//             that are never contacted); empty: first-run state, nothing configured
+//   no-builtin-key  model a build without the built-in TMDB key (ADR-0026); by default the FAKE Core
+//             behaves like a release build that has one (tmdbKeySource 'builtin')
 //   latency-ms  artificial delay of catalog/sources answers (default 0; the emulator uses 120)
 //
 // Behaviour knobs for UI work: search query "fake:error" -> err unreachable; "fake:slow" -> 5 s
@@ -29,12 +31,11 @@ const { sourcesFor } = require('./fake_core/fixture_sources');
 const images = require('./fake_core/fake_images');
 const { connectPlayerCtl, newSessionToken } = require('../packages/player_client/player_ctl_client');
 
-const VERSION = '0.1.0-fake';
+const VERSION = '0.1.1-fake';
 
 function demoSettings() {
     // FIXTURE values only; the hosts use the reserved .invalid TLD and are never contacted.
     return {
-        'tmdb.key': 'FIXTURE-fake-tmdb-key',
         parsers: [
             { entryId: 'fake-jackett', type: 'jackett', name: 'FAKE Jackett', url: 'http://fake-jackett.invalid:9117', apiKey: 'FIXTURE-fake-key', enabled: true, priority: 0 },
             { entryId: 'fake-jacred', type: 'jacred', name: 'FAKE JacRed', url: 'http://fake-jacred.invalid', enabled: true, priority: 1 },
@@ -66,7 +67,9 @@ const isWatched = (pos, dur) => dur > 0 && pos >= 0.9 * dur;
 
 /**
  * @param {{socketPath: string, imgDir?: string, playerCtlPath?: string, profile?: 'demo'|'empty',
- *          latencyMs?: number, clock?: function(): number, log?: function(string): void, seed?: number}} opts
+ *          latencyMs?: number, clock?: function(): number, log?: function(string): void, seed?: number,
+ *          builtinTmdbKey?: boolean, builtinTmdbKeyError?: string}} opts  builtinTmdbKey (default true): ADR-0026
+ *          built-in key present; builtinTmdbKeyError ('invalid'|'unreadable'): a damaged key file (no built-in key)
  */
 function createFakeCore(opts) {
     opts = opts || {};
@@ -79,6 +82,8 @@ function createFakeCore(opts) {
     cat.movies.concat(cat.shows).forEach(m => byKey.set(m.tmdbType + ':' + m.tmdbId, m));
     const persons = new Map(cat.persons.map(p => [p.personId, p]));
     const startedAt = clock();
+    const builtinKey = opts.builtinTmdbKey !== false;
+    const builtinKeyError = !builtinKey && (opts.builtinTmdbKeyError === 'invalid' || opts.builtinTmdbKeyError === 'unreadable') ? opts.builtinTmdbKeyError : null;
 
     // stored settings: secrets in clear (memory only), public view derived
     let stored = {};
@@ -111,7 +116,9 @@ function createFakeCore(opts) {
         return out;
     }
     const lang = () => stored['ui.language'] === 'en' ? 'en' : 'ru';
-    const needTmdb = () => { if (!stored['tmdb.key']) throw fakeError('not_configured', 'tmdb'); };
+    const tmdbOn = () => builtinKey || !!stored['tmdb.key'];
+    const keySource = () => builtinKey ? 'builtin' : stored['tmdb.key'] ? 'user' : 'none';
+    const needTmdb = () => { if (!tmdbOn()) throw fakeError('not_configured', 'tmdb'); };
     const enabledParsers = () => (stored.parsers || []).filter(p => p.enabled).sort((a, b) => a.priority - b.priority);
     const primaryTs = () => (stored.torrservers || []).filter(t => t.primary)[0] || null;
 
@@ -226,7 +233,7 @@ function createFakeCore(opts) {
         'settings.test': async (a, ctx) => {
             await sleep(latency, ctx.signal);
             const out = { kind: a.kind, status: 'ok', latencyMs: 12 + latency };
-            if (a.kind === 'tmdb') { if (!stored['tmdb.key']) { out.status = 'not_configured'; delete out.latencyMs; } return out; }
+            if (a.kind === 'tmdb') { if (!tmdbOn()) { out.status = 'not_configured'; delete out.latencyMs; } return out; }
             const list = a.kind === 'parser' ? stored.parsers : stored.torrservers;
             const e = (list || []).filter(x => x.entryId === a.entryId)[0];
             if (a.entryId !== undefined) out.entryId = a.entryId;
@@ -480,8 +487,8 @@ function createFakeCore(opts) {
             try { fs.readdirSync(imgDir).forEach(n => { if (/\.rgba$/.test(n)) imageBytes += fs.statSync(path.join(imgDir, n)).size; }); } catch (e) { /* none yet */ }
             return {
                 ok: true, version: VERSION, proto: api.PROTO, api: api.API_VERSION, uptimeS: Math.floor((clock() - startedAt) / 1000), platform: 'fake',
-                net: { state: 'ok', tmdb: stored['tmdb.key'] ? 'ok' : 'unknown' },
-                settings: { loaded: true, tmdbKey: !!stored['tmdb.key'], parsers: (stored.parsers || []).length, torrservers: (stored.torrservers || []).length },
+                net: { state: 'ok', tmdb: tmdbOn() ? 'ok' : 'unknown' },
+                settings: Object.assign({ loaded: true, tmdbKey: tmdbOn(), tmdbKeySource: keySource(), parsers: (stored.parsers || []).length, torrservers: (stored.torrservers || []).length }, builtinKeyError ? { tmdbKeyError: builtinKeyError } : {}),
                 storage: { readOnly: false, bookmarks: bookmarks.size, history: history.size, progress: progress.size },
                 cache: { imageBytes: imageBytes, jsonBytes: 0, maxBytes: stored['cache.maxMB'] * 1048576 },
                 player: { ctl: ctl && !ctl.closed ? 'connected' : (opts.playerCtlPath ? 'unknown' : 'down') }
@@ -535,7 +542,7 @@ function createFakeCore(opts) {
                     if (!r.ok) { log('FAKE CORE BUG: event ' + n + ' ' + r.field + ': ' + r.reason); return false; }
                     return raw(n, body);
                 };
-                conn.event('net.state', { state: 'ok', tmdb: stored['tmdb.key'] ? 'ok' : 'unknown', since: netSince });
+                conn.event('net.state', { state: 'ok', tmdb: tmdbOn() ? 'ok' : 'unknown', since: netSince });
             },
             onClose: conn => { const s = conn.data.searches || {}; Object.keys(s).forEach(k => s[k].cancel()); }
         });
@@ -559,7 +566,7 @@ function createFakeCore(opts) {
 function parseArgs(argv, env) {
     env = env || process.env;
     const base = path.join(os.tmpdir(), 'cinedrive-fake');
-    const o = { socketPath: env.CINEDRIVE_CORE_SOCK || path.join(base, 'core.sock'), imgDir: path.join(base, 'img'), playerCtlPath: env.CINEDRIVE_PLAYER_CTL_SOCK || null, profile: 'demo', latencyMs: 0, quiet: false };
+    const o = { socketPath: env.CINEDRIVE_CORE_SOCK || path.join(base, 'core.sock'), imgDir: path.join(base, 'img'), playerCtlPath: env.CINEDRIVE_PLAYER_CTL_SOCK || null, profile: 'demo', latencyMs: 0, quiet: false, builtinTmdbKey: true };
     for (let i = 0; i < argv.length; i++) {
         const a = argv[i], v = () => { if (i + 1 >= argv.length) throw new Error(a + ' needs a value'); return argv[++i]; };
         if (a === '--sock') o.socketPath = path.resolve(v());
@@ -568,7 +575,8 @@ function parseArgs(argv, env) {
         else if (a === '--profile') { o.profile = v(); if (o.profile !== 'demo' && o.profile !== 'empty') throw new Error('--profile demo|empty'); }
         else if (a === '--latency-ms') { o.latencyMs = Number(v()); if (!(o.latencyMs >= 0 && o.latencyMs <= 10000)) throw new Error('--latency-ms 0..10000'); }
         else if (a === '--quiet') o.quiet = true;
-        else throw new Error('unknown option ' + a + '\nusage: node dev/fake_core.js [--sock PATH] [--img-dir DIR] [--player-ctl PATH] [--profile demo|empty] [--latency-ms N] [--quiet]');
+        else if (a === '--no-builtin-key') o.builtinTmdbKey = false;
+        else throw new Error('unknown option ' + a + '\nusage: node dev/fake_core.js [--sock PATH] [--img-dir DIR] [--player-ctl PATH] [--profile demo|empty] [--latency-ms N] [--quiet] [--no-builtin-key]');
     }
     if (Buffer.byteLength(o.socketPath) > 100) throw new Error('socket path too long for a Unix socket (> 100 bytes): ' + o.socketPath);
     return o;

@@ -1,4 +1,4 @@
-# CINEDRIVE tasks (phases 1-5 and release 0.1.0)
+# CINEDRIVE tasks (phases 1-5 and releases 0.1.0, 0.1.1)
 
 Source of scope: [docs/ROADMAP.md](docs/ROADMAP.md). Areas (owners): **ui**, **emulator**, **player**,
 **providers**, **core**; **scaffold** for repo-wide infrastructure. Every task also meets the
@@ -7,6 +7,22 @@ SPDX, notices). `[desk]` = laptop/Docker only; `[car]` = needs the car and a hum
 
 Status markers: `[ ]` open, `[~]` in progress, `[x]` done (desk acceptance met; evidence noted). `[x]`
 never means anything was checked on the car.
+
+## Release 0.1.1: built-in TMDB key (ADR-0026) [desk], then [car]
+
+- [x] **REL-6 Built-in TMDB key** (core + packaging + ui): `release/build.py` writes the key from
+  `TMDB_API_KEY` into `cinedrive-d` only; keyless release fails; Core prefers it, redacts it, reports
+  `tmdbKeySource`; Settings and the wizard have no TMDB key item; About shows the TMDB notice (RU/EN);
+  versions 0.1.1. *Evidence:* STATUS "0.1.1" (npm test 1889, node8 1861, e2e 19/19 host and Docker).
+- [ ] **REL-7 Owner creates the GitHub secret `TMDB_API_KEY`** (owner): own TMDB v3 key registered for
+  CINEDRIVE; see release/README.md. Nothing in the repo or in chat may contain the value.
+- [ ] **REL-8 First release.yml run with the secret** (owner/lead): checks that the secret is masked in
+  the log, the keyed artifact expires after 1 day, the app package has no key; rebuild the player so
+  `CD_RELEASE_VERSION` reaches BUILDINFO.
+- [ ] **REL-9 Car check "catalogue loads without entering a key"** (human) [car]: CAR_TEST_PLAN C3, plus
+  that mgu-deploy installs the key file readable for Core.
+- [ ] **REL-10 Owner decision: restrict the built-in key to TMDB hosts?** Now it is also sent to a
+  user-set `tmdb.apiBase` (ADR-0026 open risk).
 
 ## Release 0.1.0 (experimental) [desk], then [car]
 

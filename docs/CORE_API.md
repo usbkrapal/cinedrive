@@ -107,7 +107,7 @@ values?, min?, max?, pattern?, secret?, fields?, of?}]}` for building forms;
 | Key | Type / default | Notes |
 |---|---|---|
 | `ui.language` | `ru`\|`en`, `ru` | |
-| `tmdb.key` | secret, `""` | user's v3 key or v4 read token (ADR-0008) |
+| `tmdb.key` | secret, `""` | user's v3 key or v4 read token (ADR-0008); used only when the build has no built-in key (ADR-0026); the 0.1.1 UI no longer sets it |
 | `tmdb.apiBase`, `tmdb.imageBase` | https base URL, `""` | `""` = official hosts; no query/fragment/userinfo |
 | `tmdb.language` | `ru-RU`\|`en-US` | |
 | `parsers` | list ≤ 8 of `{entryId, type: jackett\|jacred\|prowlarr, name?, url, apiKey (secret), enabled, priority}`, `[]` | `priority` 0..100, lower first |
@@ -242,9 +242,12 @@ Changes emit `library.changed {what: bookmarks|history|progress, key?}`.
 ## 9. Diagnostics, cache, events
 
 - `diag.status` → `{ok, version, proto, api, uptimeS, platform: mgu|emu|fake, net:{state, tmdb},
-  settings:{loaded, error?, tmdbKey, parsers, torrservers}, storage:{readOnly, bookmarks, history,
+  settings:{loaded, error?, tmdbKey, tmdbKeySource?: builtin|user|none, tmdbKeyError?: invalid|unreadable, parsers, torrservers}, storage:{readOnly, bookmarks, history,
   progress}, cache:{imageBytes, jsonBytes, maxBytes}, player:{ctl: connected|down|unknown}}`. No
-  URLs or secrets.
+  URLs or secrets. `tmdbKeySource` (ADR-0026): `builtin` = the build's key, `user` = a stored key (no
+  built-in one), `none` = this build has no TMDB key. `tmdbKeyError` (only when the build's key is
+  not in use): the package's key file is there but damaged (`invalid`) or cannot be read
+  (`unreadable`); reinstalling the service fixes it.
 - `cache.clear {what: tmdb|images|all}` → `{freedBytes}` (FEATURE_PARITY §2 "Clear TMDB cache").
 - Events: `settings.changed`, `net.state {state, tmdb, since}` (once after hello, then on change;
   `unknown|ok|offline|degraded`), `sources.partial`, `sources.done`, `playback.progress`,

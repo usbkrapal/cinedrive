@@ -1,8 +1,45 @@
 # CINEDRIVE status
 
-Updated 2026-12-06 (release 0.1.0 round). Everything below was run on a laptop (macOS arm64) or in
+Updated 2026-12-06 (0.1.1 built-in TMDB key round; the 0.1.0 sections below are older). Everything below was run on a laptop (macOS arm64) or in
 Docker (linux/amd64 under emulation in colima). **No car results exist.** Emulator and Docker results
 say nothing about the head unit.
+
+## 0.1.1: built-in TMDB key (ADR-0026), 2026-12-06
+
+Done on the desk: injection of `TMDB_API_KEY` into the cinedrive-d package by `release/build.py`
+(keyless non-dry-run build fails; `publish.py prepare` refuses keyless tool packages and app packages
+carrying a key); release.yml passes the secret only to the tool packaging step and keeps the keyed
+hand-over artifact 1 day; Core loads the key, prefers it over a stored key, masks it in logs
+(case-insensitive), reports `tmdbKeySource` and `tmdbKeyError`; TMDB key item removed from Settings
+and the wizard (Settings can clear a key stored by 0.1.0); versions 0.1.1; the player build takes the
+release version.
+
+Latest test results (real output, uncommitted tree on top of HEAD 0a47523, logs `tk_*.txt` in the
+scratchpad, not kept):
+
+| Run | Result |
+|---|---|
+| `npm test` (node v23.7.0) | pass 1889, fail 0, skip 0 (57 s) |
+| `sh test/node8.sh` (Node 8.16.2, Docker) | pass 1861, fail 0, skip 28 (108 s); 27 skips are Python packaging / build_store tests (no python3 in the image), 1 is the non-root-user test |
+| `native/launcher/test/run_docker.sh` | container test pass 52, fail 0 (node 8.16.2) |
+| `node tests/e2e/run.js --media tkmedia` (host, FAKE player) | pass 19, fail 0 (13 s) |
+| `sh tests/e2e/run_docker.sh` (REAL player, node 8.16.2) | pass 19, fail 0 (14.6 s); log check "no secret in Core or player logs": 0 leaks |
+| `build.py` release mode, no key / empty key | exit 1: "TMDB_API_KEY is empty ... keyless releases are refused" |
+| `release/dry_run.sh` with a FIXTURE key (`--dry-run`) | exit 0; the value appears only in `files/services/cinedrive-core/tmdb_builtin_key.json` inside `cinedrive-d@0.1.1.tgz` (64 bytes, tar mode 0644, owner 0/0); 0 hits in `cinedrive@0.1.1.tgz`, console log and `build/release` metadata files |
+| `build.py` release mode with the FIXTURE key | exit 0, 0 hits in the log |
+| `git grep` of the FIXTURE value, whole tree | 0 hits; no added 32-hex string in `git diff HEAD` |
+
+Notes: the e2e fixture clip was copied from an earlier scratch copy, not regenerated. `dry_run.sh`
+always passes `--dry-run`, so a keyless `dry_run.sh` exits 0 by design; the keyless-release failure
+was tested through `build.py` without `--dry-run`. The workflow's shell guard and `publish.py`
+non-dry-run were read, not executed.
+
+Not run: `release.yml` on GitHub (so `::add-mask::` and GitHub's secret masking are unverified; the
+secret does not exist yet), `publish.py prepare` in non-dry-run mode, a rebuild of the release player
+(the existing `dist/` player was reused, so `CD_RELEASE_VERSION` reaching the binary and BUILDINFO is
+not verified end to end), and the car. Unverified: that mgu-deploy installs the key file readable for
+Core (mode 0644 recorded; INFERRED install as root). Open for the owner: whether the built-in key may
+go to a user-set `tmdb.apiBase` (now: yes, like a user key; ADR-0026).
 
 ## Release 0.1.0 (experimental)
 

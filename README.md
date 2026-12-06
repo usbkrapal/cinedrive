@@ -28,10 +28,10 @@ TorrServer во встроенном плеере, «Продолжить», з�
 
 ### Что нужно
 
-**Контент не входит в приложение.** В нём нет источников, адресов серверов, ключей и учётных
-данных — все поля по умолчанию пустые. Нужно своё:
+**Контент не входит в приложение.** В нём нет источников, адресов серверов и учётных данных — все
+поля по умолчанию пустые. Ключ TMDB для каталога встроен в сервис (с версии 0.1.1), вводить его не
+нужно. Нужно своё:
 
-- **ключ TMDB** (бесплатный, из настроек вашей учётной записи на сайте TMDB) — для каталога;
 - **парсер**: Jackett, JacRed или Prowlarr (адрес и ключ API, если нужен) — для поиска раздач;
 - **TorrServer** (адрес, логин и пароль, если включены) — для воспроизведения.
 
@@ -44,7 +44,7 @@ TorrServer во встроенном плеере, «Продолжить», з�
 2. Установите **CINEDRIVE**. Store сам поставит сервис `cinedrive-d` (каталог, настройки, поиск и
    плеер).
 3. Перезагрузите головное устройство один раз, когда Store попросит.
-4. Откройте CINEDRIVE: мастер первого запуска попросит ключ TMDB, парсер и TorrServer.
+4. Откройте CINEDRIVE: мастер первого запуска попросит парсер и TorrServer.
 
 Подробно (обновление, откат, удаление): [docs/INSTALL.md](docs/INSTALL.md). Ни один из этих шагов
 на автомобиле ещё не проверялся.
@@ -112,10 +112,10 @@ gate.
 
 ### Requirements
 
-**No content is included.** The app ships with no sources, server addresses, keys or credentials;
-every such field is empty by default. You need your own:
+**No content is included.** The app ships with no sources, server addresses or credentials; every
+such field is empty by default. The TMDB key for the catalogue is built into the service (since
+0.1.1); you do not enter one. You need your own:
 
-- **TMDB API key** (free, from your TMDB account settings) for the catalogue;
 - **parser**: Jackett, JacRed or Prowlarr (address and API key if needed) to find sources;
 - **TorrServer** (address, login and password if enabled) for playback.
 
@@ -128,7 +128,7 @@ The head unit must be able to reach these servers.
 2. Install **CINEDRIVE**. The Store installs the `cinedrive-d` service (catalogue, settings, search,
    player) as a dependency.
 3. Restart the head unit once when the Store asks.
-4. Open CINEDRIVE: the first-run wizard asks for the TMDB key, the parser and the TorrServer.
+4. Open CINEDRIVE: the first-run wizard asks for the parser and the TorrServer.
 
 Details (update, rollback, uninstall): [docs/INSTALL.md](docs/INSTALL.md). None of these steps has
 been tried on a car yet.

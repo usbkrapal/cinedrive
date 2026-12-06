@@ -29,7 +29,7 @@ function failCalls(h, test, code) {
 }
 
 describe('wizard step by step', () => {
-    it('language, TMDB key, Jackett with key, TorrServer with login and password, prefs: secrets go to Core and come back as {set}', async function () {
+    it('language, Jackett with key, TorrServer with login and password, prefs: secrets go to Core and come back as {set}', async function () {
         this.timeout && this.timeout(20000);
         const h = await startHarness({ profile: 'empty' });
         try {
@@ -39,10 +39,8 @@ describe('wizard step by step', () => {
             assertInsideSafe(lines, h.host.view.safe);
             checkSnapshot('wizard_how.ops.txt', lines);
             h.press('wz:full'); await h.settle();
-            assert.strictEqual(h.top().model.step, 'tmdb');
-            h.press('wz:tmdb:key'); typeOnKeyboard(h, 'FIXTUREtmdbkey0123456789'); await h.settle();
-            h.press('wz:next'); await h.settle();
-            assert.strictEqual(h.top().model.step, 'parser');
+            assert.strictEqual(h.top().model.step, 'parser', 'ADR-0026: no TMDB key step, the key is built in');
+            assert.strictEqual(h.find('wz:tmdb:key'), null);
             h.press('wz:p:type'); await h.settle();          // jacred -> prowlarr
             h.press('wz:p:type'); await h.settle();          // -> jackett
             assert.strictEqual(h.top().model.pType, 'jackett');
@@ -59,14 +57,14 @@ describe('wizard step by step', () => {
             h.press('wz:next'); await h.settle();
             assert.strictEqual(h.top().model.step, 'finish');
             const s = h.fake.settings;
-            assert.strictEqual(s['tmdb.key'], 'FIXTUREtmdbkey0123456789');
+            assert.ok(!s['tmdb.key'], 'the wizard never stores a TMDB key');
             assert.strictEqual(s.parsers[0].type, 'jackett');
             assert.strictEqual(s.parsers[0].apiKey, 'FIXTUREjackettkey');
             assert.strictEqual(s.torrservers[0].user, 'fakeuser');
             assert.strictEqual(s.torrservers[0].password, 'FIXTUREpass');
             assert.strictEqual(s['player.autoNext'], false, 'the prefs toggle saved');
             // the UI's own copy has secrets only as flags
-            assert.deepStrictEqual(h.app.settings['tmdb.key'], { set: true });
+            assert.deepStrictEqual(h.app.settings['tmdb.key'], { set: false });
             assert.strictEqual(h.app.settings.parsers[0].apiKeySet, true);
             assert.strictEqual(h.app.settings.parsers[0].apiKey, undefined);
             assert.strictEqual(JSON.stringify(h.app.settings).indexOf('FIXTUREpass'), -1);
@@ -210,6 +208,63 @@ describe('diagnostics screen', () => {
             assert.ok(!/https?:/.test(text), 'no URLs in the diagnostics model');
             assert.ok(!/FIXTURE.*key|apiKey"\s*:\s*"/i.test(text), 'no keys in the diagnostics model');
         } finally { await h.stop(); }
+    });
+});
+
+describe('TMDB key status follows Core (ADR-0026)', () => {
+    const diagLine = h => h.top().lines().filter(l => /tmdb key/.test(l[1])).map(l => l[1]).join('\n');
+    async function tmdbPane(h) {
+        h.app.openSection('settings'); await h.settle();
+        h.press('set:cat:tmdb'); await h.settle(); h.clk.advance(1);
+        return h.find('set:tmdb:hint').props.text;
+    }
+    it('built-in key: the built-in note, no clear row', async () => {
+        const h = await startHarness();
+        try {
+            assert.ok(/встроен/.test(await tmdbPane(h)));
+            assert.strictEqual(h.find('set:tmdb:clearKey'), null);
+        } finally { await h.stop(); }
+    });
+    it('no key in the build: Settings says so instead of "built in"', async () => {
+        const h = await startHarness({ builtinTmdbKey: false });
+        try {
+            const t = await tmdbPane(h);
+            assert.ok(/нет ключа TMDB/.test(t) && !/встроен в службу/.test(t), t);
+        } finally { await h.stop(); }
+    });
+    it('a damaged key file: Settings and Diagnostics say "damaged, reinstall", not "no key"', async () => {
+        const h = await startHarness({ builtinTmdbKey: false, builtinTmdbKeyError: 'invalid' });
+        try {
+            assert.ok(/повреждён/.test(await tmdbPane(h)));
+            h.app.open('diag'); await h.settle();
+            const l = diagLine(h);
+            assert.ok(/built-in key file invalid \(reinstall cinedrive-d\)/.test(l) && !/this build has no TMDB key/.test(l), l);
+        } finally { await h.stop(); }
+    });
+    it('a key stored by 0.1.0 without a built-in key: the note says so and the stored key can be removed', async () => {
+        const h = await startHarness({ builtinTmdbKey: false });
+        try {
+            await h.core.call('settings.set', { values: { 'tmdb.key': 'FIXTURE0old0' + '0'.repeat(20) } });
+            h.app.settings = (await h.core.call('settings.get', {})).values;
+            const t = await tmdbPane(h);
+            assert.ok(/прежней версией/.test(t), t);
+            assert.ok(h.find('set:tmdb:clearKey'), 'clear row');
+            h.press('set:tmdb:clearKey'); await h.settle(); h.clk.advance(1);
+            const v = (await h.core.call('settings.get', {})).values['tmdb.key'];
+            assert.strictEqual(v.set, false);
+            assert.strictEqual(h.find('set:tmdb:clearKey'), null, 'row gone after clearing');
+            assert.ok(/нет ключа TMDB/.test(h.find('set:tmdb:hint').props.text));
+        } finally { await h.stop(); }
+    });
+});
+
+describe('diag keySource text', () => {
+    const { keySource } = require('../screen_diag');
+    it('names every source and a damaged file', () => {
+        assert.strictEqual(keySource({ tmdbKeySource: 'builtin', tmdbKeyError: 'invalid' }), 'built-in');
+        assert.strictEqual(keySource({ tmdbKeySource: 'none' }), 'none: this build has no TMDB key');
+        assert.strictEqual(keySource({ tmdbKeySource: 'none', tmdbKeyError: 'unreadable' }), 'none: built-in key file unreadable (reinstall cinedrive-d)');
+        assert.strictEqual(keySource({ tmdbKeySource: 'user', tmdbKeyError: 'invalid' }), 'stored (no built-in key); built-in key file invalid (reinstall cinedrive-d)');
     });
 });
 

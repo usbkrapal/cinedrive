@@ -8,11 +8,19 @@
 //   CINEDRIVE_PLATFORM    mgu (default) | emu
 //   CINEDRIVE_APP_UID     the app's uid, the only accepted peer            required on mgu
 //   CINEDRIVE_LOG_LEVEL   TRACE..FATAL (default INFO)
-//   CINEDRIVE_VERSION     reported in hello/diag.status (default 0.1.0)
+//   CINEDRIVE_VERSION     reported in hello/diag.status (default 0.1.1)
 //   CINEDRIVE_IMG_DIR     decoded pictures for the UI (default <state>/img; on mgu /run/cinedrive/img,
 //                         group A, prepared by the supervisor)
 //   CINEDRIVE_CACHE_DIR   TMDB JSON cache (default <state>/cache)
 //   CINEDRIVE_PLAYER_CTL_SOCK  the player's player-ctl.sock (without it playback answers player_down)
+//   CINEDRIVE_TMDB_KEY    desk/emulator/e2e only: a TMDB key used like the built-in one when this tree
+//                         has no tmdb_builtin_key.json (ADR-0026). On the car the launcher rebuilds the
+//                         environment, so there the key comes only from the package file.
+//
+// Built-in TMDB key (ADR-0026): ./tmdb_builtin_key.json, written by release/build.py from the GitHub
+// Actions secret into the cinedrive-d package only. Loaded once here, registered with the log
+// redactor before anything else is logged, and handed to Core. Without it TMDB is "not configured"
+// unless a key stored by an earlier install exists; diag.status reports tmdbKeySource 'none'.
 //   CINEDRIVE_CORE_SOCK_MODE  octal mode for core.sock, 0600 (default) or 0660; on mgu the
 //                         supervisor sets 0660 so the app uid (group A) can connect. Core applies
 //                         it itself after every listen(), so restarts need no outside chmod. The
@@ -35,8 +43,12 @@ const path = require('path');
 const { createCore } = require('../../packages/core/core_service');
 const { createPeerCheck } = require('../../packages/ipc/ipc_peer');
 const { createLogger } = require('../../packages/log/log');
+const { addSecret } = require('../../packages/log/redact');
+const { loadBuiltinTmdbKey, FILE_NAME } = require('../../packages/core/builtin_tmdb_key');
 
 const env = process.env;
+const builtin = loadBuiltinTmdbKey({ file: path.join(__dirname, FILE_NAME), env: env });
+if (builtin.key) addSecret(builtin.key);
 const log = createLogger({ name: 'core' });
 
 function configError(msg) {
@@ -85,6 +97,8 @@ function main() {
     } else {
         checkPeer = createPeerCheck({ allowUnchecked: true, log: log });
     }
+    if (builtin.error) log.warn('built-in TMDB key ignored', { reason: builtin.error });
+    log.info('tmdb key', { builtin: builtin.origin });
     const core = createCore({
         stateDir: env.CINEDRIVE_STATE_DIR,
         socketPath: env.CINEDRIVE_CORE_SOCK,
@@ -92,12 +106,14 @@ function main() {
         checkPeer: checkPeer,
         allowAnyPeer: false,            // never from main: every connection goes through checkPeer
         log: log,
-        version: env.CINEDRIVE_VERSION || '0.1.0',
+        version: env.CINEDRIVE_VERSION || '0.1.1',
         platform: platform,
         imgDir: env.CINEDRIVE_IMG_DIR || undefined,
         cacheDir: env.CINEDRIVE_CACHE_DIR || undefined,
         playerCtlPath: env.CINEDRIVE_PLAYER_CTL_SOCK || undefined,
-        appUid: appUid
+        appUid: appUid,
+        builtinTmdbKey: builtin.key,
+        builtinTmdbKeyError: builtin.error   // diag.status tmdbKeyError: a damaged key file, not 'no key'
     });
     let stopping = false;
     const shutdown = sig => {

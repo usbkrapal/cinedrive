@@ -53,28 +53,47 @@ jobs:
           node tools/gen_paths.js --check
           sh release/docker_build.sh build/native
           sh native/launcher/test/run_docker.sh
+      # the player's built-in version string and BUILDINFO follow the tag (checked above)
       - name: Player release binary (player area)
+        env:
+          CD_RELEASE_VERSION: ${{ steps.version.outputs.version }}
         run: |
           if [ ! -f native/player/release/build_docker.sh ]; then
             echo "::error::native/player/release/build_docker.sh is missing: the glibc-2.27 release player is not built yet (docs/PLAYER.md, release/README.md)"
             exit 1
           fi
           sh native/player/release/build_docker.sh build/player
-      - name: Tool package, app package, catalog
+      # ADR-0026: the built-in TMDB key. The secret is passed to this one step only, as an environment
+      # variable (never on a command line, never echoed). GitHub masks secret values in logs; build.py
+      # fails when it is empty (no keyless release) and never prints it or the package contents.
+      # Secrets do not change the token: this job keeps contents: read.
+      - name: Tool package (with the built-in TMDB key)
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
         run: |
+          if [ -z "$TMDB_API_KEY" ]; then
+            echo "::error::The repository secret TMDB_API_KEY is empty or missing: refusing a release without the built-in TMDB key (ADR-0026)"
+            exit 1
+          fi
           out="$RUNNER_TEMP/out"
           mkdir -p "$out"
           python3 release/build.py --out "$out" --native build/native --player build/player/cinedrive-playerd
+      - name: App package (no key), catalog
+        run: |
+          out="$RUNNER_TEMP/out"
           mkdir "$RUNNER_TEMP/app"
           MGU_OUT="$RUNNER_TEMP/app" python3 tools/build_store.py --app cinedrive --version '${{ steps.version.outputs.version }}' --source apps/cinedrive --release-package
           cp "$RUNNER_TEMP"/app/cinedrive@*.tgz "$out/"
           python3 release/publish.py prepare --out "$out" --player-compliance build/player --version '${{ steps.version.outputs.version }}' --commit "$GITHUB_SHA" --repository "$GITHUB_REPOSITORY"
+      # cinedrive-d carries the built-in TMDB key (ADR-0026): keep the hand-over artifact only as long
+      # as the publish job needs it, not GitHub's default 90 days (it stays even if publishing fails)
       - name: Keep the built packages
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ steps.version.outputs.version }}
           path: ${{ runner.temp }}/out
           if-no-files-found: error
+          retention-days: 1
 
   # Publishes with the write token: only the publisher from a fresh checkout of the tagged commit;
   # the built files come in as data and are verified against the prepared record before upload.

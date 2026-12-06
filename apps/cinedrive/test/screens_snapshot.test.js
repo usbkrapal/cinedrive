@@ -79,7 +79,15 @@ describe('screen snapshots (FAKE Core, 1920x720, app area 108,82 1790x638)', fun
         h.press('set:cat:about');
         const l = await shot('settings_about');
         assert.ok(h.find('set:about:tmdb:ru') && /не одобрен/.test(h.find('set:about:tmdb:ru').props.text));
+        assert.ok(h.find('set:about:tmdb:en') && /uses TMDB and the TMDB APIs but is not endorsed, certified/.test(h.find('set:about:tmdb:en').props.text), 'TMDB attribution (EN)');
         assert.ok(l.length > 10);
+    });
+    it('Settings: TMDB has no key item (ADR-0026: the key is built into the service)', async () => {
+        reset(); h.app.openSection('settings'); await h.settle();
+        h.press('set:cat:tmdb'); await h.settle(); h.clk.advance(1);
+        assert.strictEqual(h.find('set:tmdb:key'), null, 'no key row');
+        assert.ok(h.find('set:tmdb:hint') && /встроен/.test(h.find('set:tmdb:hint').props.text), 'built-in note');
+        assert.ok(h.find('set:test:tmdb:'), 'the connection test stays');
     });
     it('Keyboard (URL mode)', async () => {
         reset(); h.app.open('keyboard', { title: 'URL', value: 'http://', mode: 'url', onDone() {} });

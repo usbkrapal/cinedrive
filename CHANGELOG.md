@@ -4,6 +4,24 @@
 All notable changes. Versions follow semver; the `0.x` line is experimental. **No version has been
 run on a car.** Every result below comes from a laptop (macOS, emulator) or Docker (linux/amd64).
 
+## 0.1.1 (experimental, not yet tagged)
+
+- **Built-in TMDB key** (ADR-0026): the release build writes the owner's TMDB v3 key from the GitHub
+  secret `TMDB_API_KEY` into the `cinedrive-d` package only (`services/cinedrive-core/tmdb_builtin_key.json`);
+  a release without the secret fails. Core prefers it over a key stored by 0.1.0, registers it with the
+  log redactor (masked anywhere in a log line, also in URL paths) and reports `tmdbKeySource`
+  (`builtin` / `user` / `none`) in `diag.status`. Desk and e2e runs use `CINEDRIVE_TMDB_KEY` with a FIXTURE key.
+- Settings → TMDB and the first-run wizard no longer ask for a TMDB key (no wizard step, no "TMDB key
+  later" hint); the wizard opens when no parser and no TorrServer are configured. Diagnostics shows
+  whether the build has a key, and a damaged key file (`tmdbKeyError`) as such. The Settings → TMDB note
+  follows the real key source; a key stored by 0.1.0 can be removed there.
+- Store texts (`app.json`, `cinedrive-d` description), README, INSTALL, UI and CAR_TEST_PLAN no longer
+  tell the user to get or type a TMDB key.
+- Release: the player binary is built with the tag's version (`CD_RELEASE_VERSION`; `build.sh` defaults
+  to `package.json`, no longer a fixed 0.1.0); the keyed hand-over artifact is kept 1 day.
+- Log redaction of registered literals is case-insensitive.
+- Versions 0.1.1 (`package.json`, `app.json`, `mgu-repo.json`, app fallback version, Core default).
+
 ## 0.1.0 (experimental, release tooling ready, not yet tagged)
 
 Tag only after a green merged tree, a player rebuilt from the current `native/player/src`, and the

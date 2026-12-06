@@ -159,8 +159,8 @@ describe('no keyboard or settings changes while moving', () => {
             h.app.core.call = function (name) { if (name === 'settings.set') sets++; return call.apply(null, arguments); };
             h.press('wz:lang:en'); await h.settle();
             assert.strictEqual(h.top().model.step, 'lang');
-            h.top().go('tmdb'); await h.settle();
-            h.press('wz:tmdb:key'); await h.settle();
+            h.top().go('parser'); await h.settle();
+            h.press('wz:p:url'); await h.settle();
             assert.strictEqual(h.top().id, 'wizard');
             h.top().go('two'); await h.settle();
             h.top().model.pUrl = 'http://192.0.2.1:9117'; h.top().model.tsUrl = 'http://192.0.2.2:8090';

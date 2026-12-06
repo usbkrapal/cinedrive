@@ -46,7 +46,7 @@ async function startHarness(o) {
         player = createFakePlayer({ sockPath: psock, ctlPath: ctl, shmDir: path.join(dir, 'shm'), durationMs: o.durationMs || 600000, stepMs: 0 });
         await player.start();
     }
-    const fake = createFakeCore({ socketPath: sock, imgDir: path.join(dir, 'img'), profile: o.profile || 'demo', latencyMs: 0, playerCtlPath: o.player ? ctl : undefined, seed: 1, clock: o.clock });
+    const fake = createFakeCore({ socketPath: sock, imgDir: path.join(dir, 'img'), profile: o.profile || 'demo', latencyMs: 0, playerCtlPath: o.player ? ctl : undefined, seed: 1, clock: o.clock, builtinTmdbKey: o.builtinTmdbKey, builtinTmdbKeyError: o.builtinTmdbKeyError });
     await fake.start();
     const core = await connectCore({ path: sock, version: 'test' });
     const k = fakeKitCtx(), clk = fakeClock(), link = new FakeLink(o.linkOpts || {});

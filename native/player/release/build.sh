@@ -4,7 +4,7 @@
 # ADR-0006, ADR-0023). Host needs: docker (linux/amd64), curl, sha256sum or shasum.
 #
 #   sh native/player/release/build.sh                 # -> dist/ (repo root)
-#   CD_RELEASE_VERSION=0.1.0 CD_DIST_DIR=/some/dir sh native/player/release/build.sh
+#   CD_RELEASE_VERSION=0.1.1 CD_DIST_DIR=/some/dir sh native/player/release/build.sh
 #   CD_FFMPEG_TARBALL=/path/ffmpeg-5.1.11.tar.xz sh ...   # use a local copy (hash still checked)
 #
 # Steps: fetch the pinned FFmpeg tarball (ffmpeg.lock) and check its SHA-256 -> build (or reuse) the
@@ -21,7 +21,10 @@ ROOT=$(cd "$HERE/../.." && pwd)
 REL="$HERE/release"
 # shellcheck disable=SC1091
 . "$REL/ffmpeg.lock"
-VERSION=${CD_RELEASE_VERSION:-0.1.0}
+# default: the repo's package.json version (release.yml also passes the tag's version explicitly)
+PKG_VERSION=$(sed -n 's/^  "version": "\([^"]*\)".*/\1/p' "$ROOT/package.json" | head -n 1)
+VERSION=${CD_RELEASE_VERSION:-$PKG_VERSION}
+[ -n "$VERSION" ] || { echo "build.sh: no version (CD_RELEASE_VERSION or package.json)" >&2; exit 2; }
 DIST=${CD_DIST_DIR:-$ROOT/dist}
 PLATFORM=linux/amd64
 CACHE="$HERE/build/release-cache"                # git-ignored

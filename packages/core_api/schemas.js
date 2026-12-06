@@ -307,7 +307,7 @@ const METHODS = {
             ok: { type: 'bool' }, version: T.text(64), proto: { type: 'int', min: 1, max: 1000 }, api: T.text(16),
             uptimeS: { type: 'int', min: 0, max: 4294967295 }, platform: { type: 'enum', values: ['mgu', 'emu', 'fake'] },
             net: obj({ state: NET_STATE, tmdb: NET_STATE }),
-            settings: obj({ loaded: { type: 'bool' }, error: opt(T.text(64)), tmdbKey: { type: 'bool' }, parsers: { type: 'int', min: 0, max: 8 }, torrservers: { type: 'int', min: 0, max: 4 } }),
+            settings: obj({ loaded: { type: 'bool' }, error: opt(T.text(64)), tmdbKey: { type: 'bool' }, tmdbKeySource: opt({ type: 'enum', values: ['builtin', 'user', 'none'] }), tmdbKeyError: opt({ type: 'enum', values: ['invalid', 'unreadable'] }), parsers: { type: 'int', min: 0, max: 8 }, torrservers: { type: 'int', min: 0, max: 4 } }),
             storage: obj({ readOnly: { type: 'bool' }, bookmarks: { type: 'int', min: 0, max: 100000 }, history: { type: 'int', min: 0, max: 100000 }, progress: { type: 'int', min: 0, max: 100000 } }),
             cache: obj({ imageBytes: { type: 'int', min: 0, max: Number.MAX_SAFE_INTEGER }, jsonBytes: { type: 'int', min: 0, max: Number.MAX_SAFE_INTEGER }, maxBytes: { type: 'int', min: 0, max: Number.MAX_SAFE_INTEGER } }),
             player: obj({ ctl: { type: 'enum', values: ['connected', 'down', 'unknown'] } })

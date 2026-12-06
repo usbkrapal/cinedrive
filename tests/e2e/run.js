@@ -11,7 +11,8 @@
 // Prowlarr, TorrServer streaming FILE with Range), the REAL Core (services/cinedrive-core/main.js) and a
 // player (REAL cinedrive-playerd with --player-bin, else the FAKE dev/fake_player.js), then drives the REAL
 // UI app (apps/cinedrive/cinedrive_app.js) headless on a FAKE renderer link with a FAKE park gate:
-// first-run wizard (typed on the on-screen keyboard) -> home -> search -> details -> sources -> play ->
+// first-run wizard (typed on the on-screen keyboard; the TMDB key is the build's own, here the FIXTURE key
+// passed to Core as CINEDRIVE_TMDB_KEY, ADR-0026) -> home -> search -> details -> sources -> play ->
 // pause -> progress saved -> Core restart -> «Продолжить» -> series -> settings (driving mode).
 // Every step asserts on the app's screens, the op stream, Core answers and the player's state; the
 // report lists each step with ok/FAIL and its evidence. Exit code 0 only when every step passed.
@@ -193,7 +194,7 @@ async function main() {
     };
     try {
         servers = await startServers({ dir: dir, mediaFile: o.media, certDir: o.certDir || undefined });
-        stack = await startStack({ dir: dir, certFile: servers.certFile, playerBin: o.playerBin || undefined, nodeBin: o.nodeBin || undefined });
+        stack = await startStack({ dir: dir, certFile: servers.certFile, tmdbKey: KEYS.tmdb, playerBin: o.playerBin || undefined, nodeBin: o.nodeBin || undefined });
         console.log('# player: ' + stack.kind + (o.playerBin ? ' (' + o.playerBin + ')' : ' (dev/fake_player.js)') + ', core: services/cinedrive-core/main.js, node ' + process.version);
         const M = servers.mocks;
         admin = await connectCore({ path: stack.paths.core, version: 'e2e' });
@@ -206,16 +207,16 @@ async function main() {
             await u.until(() => u.top() && u.top().id === 'wizard', 10000, 'wizard');
             return { top: u.top().id };
         });
-        await step('wizard: language, step-by-step, TMDB key typed on the keyboard', async () => {
+        await step('wizard: language, step-by-step; no TMDB key step (built-in key, ADR-0026)', async () => {
             u.press('wz:lang:ru'); await u.until(() => u.top().model.step === 'how', 5000, 'step how');
-            u.press('wz:full'); await u.settle();
-            u.press('wz:tmdb:key'); await u.settle();
-            await u.type(KEYS.tmdb);
-            u.press('wz:next'); await u.until(() => u.top().model.step === 'parser', 8000, 'step parser');
+            u.press('wz:full'); await u.until(() => u.top().model.step === 'parser', 8000, 'step parser');
+            assert.ok(!u.find('wz:tmdb:key'), 'no TMDB key field');
             const s = await admin.call('settings.get', {});
-            assert.ok(s.values['tmdb.key'] && s.values['tmdb.key'].set, 'key stored');
-            assert.ok(JSON.stringify(s).indexOf(KEYS.tmdb) < 0, 'settings.get never returns the key');
-            return { step: u.top().model.step, keyStored: true };
+            assert.deepStrictEqual(s.values['tmdb.key'], { set: false }, 'nothing stored: the key is built in');
+            const d = await admin.call('diag.status', {});
+            assert.strictEqual(d.settings.tmdbKeySource, 'builtin');
+            assert.ok(JSON.stringify(s).indexOf(KEYS.tmdb) < 0 && JSON.stringify(d).indexOf(KEYS.tmdb) < 0, 'no answer carries the key');
+            return { step: u.top().model.step, tmdbKeySource: d.settings.tmdbKeySource };
         });
         await step('wizard: Jackett parser (type, address, key) and TorrServer (address, login, password)', async () => {
             for (let i = 0; i < 3 && u.top().model.pType !== 'jackett'; i++) { u.press('wz:p:type'); await u.settle(1); }

@@ -24,7 +24,8 @@ function waitSocket(p, ms) {
 }
 
 /**
- * @param {{dir: string, certFile: string, playerBin?: string, nodeBin?: string, hw?: string, shmDir?: string}} o
+ * @param {{dir: string, certFile: string, playerBin?: string, nodeBin?: string, hw?: string, shmDir?: string, tmdbKey?: string}} o
+ *   tmdbKey: the FIXTURE TMDB key handed to Core as CINEDRIVE_TMDB_KEY (stands in for the built-in key, ADR-0026)
  *   shmDir: where the FAKE player writes its MGVF file (the emulator reads <repo>/.dev/shm); default <dir>/shm
  * @returns {Promise<{paths: object, env: object, startCore: Function, stopCore: Function, stop: Function, kind: string}>}
  */
@@ -59,7 +60,8 @@ async function startStack(o) {
 
     const coreEnv = Object.assign({}, process.env, {
         CINEDRIVE_PLATFORM: 'emu', CINEDRIVE_STATE_DIR: p.state, CINEDRIVE_CORE_SOCK: p.core,
-        CINEDRIVE_PLAYER_CTL_SOCK: p.ctl, CINEDRIVE_LOG_LEVEL: 'DEBUG', NODE_EXTRA_CA_CERTS: o.certFile
+        CINEDRIVE_PLAYER_CTL_SOCK: p.ctl, CINEDRIVE_LOG_LEVEL: 'DEBUG', NODE_EXTRA_CA_CERTS: o.certFile,
+        CINEDRIVE_TMDB_KEY: o.tmdbKey || ''
     });
     async function startCore() {
         try { if (fs.lstatSync(p.core).isSocket()) fs.unlinkSync(p.core); } catch (e) { /* none */ }

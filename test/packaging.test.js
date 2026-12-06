@@ -18,7 +18,15 @@ const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const sha = buf => crypto.createHash('sha256').update(buf).digest('hex');
 
 function python() { const r = cp.spawnSync('python3', ['--version'], { encoding: 'utf8' }); return !r.error && r.status === 0; }
-function py(args, env) { return cp.spawnSync('python3', args, { cwd: ROOT, encoding: 'utf8', env: Object.assign({}, process.env, env || {}) }); }
+// TMDB_API_KEY is never inherited from the developer's shell: a test passes it explicitly (ADR-0026)
+function py(args, env) {
+    const e = Object.assign({}, process.env);
+    delete e.TMDB_API_KEY;
+    return cp.spawnSync('python3', args, { cwd: ROOT, encoding: 'utf8', env: Object.assign(e, env || {}) });
+}
+// a per-run FIXTURE stand-in for the owner's TMDB v3 key (32 hex characters, generated, never written down)
+const fixtureTmdbKey = () => crypto.randomBytes(16).toString('hex');
+const KEY_FILE = 'files/services/cinedrive-core/tmdb_builtin_key.json';
 function pySkip(ctx) {
     if (!python()) return ctx.skip('python3 not available');
     if (process.getuid && process.getuid() === 0) return ctx.skip('release builds refuse root');
@@ -125,6 +133,8 @@ describe('release/build.py tool package (FIXTURE native placeholders)', function
             uninstallable: true
         });
         assert.ok(/[а-я]/i.test(meta.description) && /не входят/.test(meta.description));
+        // ADR-0026: the service package carries the TMDB key; its Store text must not say the user brings keys
+        assert.ok(/Ключ TMDB[^.]*встроен/.test(meta.description) && !/серверы и ключи не входят/.test(meta.description), meta.description);
         assert.ok(fs.existsSync(path.join(ROOT, 'units', meta.recmgr[0] + '.service')));
     });
     it('files[] lists every payload file with mode and sha256', () => {
@@ -169,7 +179,9 @@ describe('release/build.py tool package (FIXTURE native placeholders)', function
         assert.strictEqual(p.version, PKG.version);
         assert.strictEqual(p.dryRun, true);
         assert.deepStrictEqual(p.native, { fake: true });
-        assert.deepStrictEqual(p.incomplete, ['cinedrive-playerd', 'native']);
+        assert.deepStrictEqual(p.incomplete, ['cinedrive-playerd', 'native', 'tmdb-key']);
+        assert.deepStrictEqual(p.tmdbKey, { present: false });
+        assert.ok(!byName[KEY_FILE], 'no key file without TMDB_API_KEY');
         assert.strictEqual(p.identitySha256, sha(fs.readFileSync(path.join(ROOT, 'services/supervisor/identity.json'))));
     });
     it('publish.py prepare refuses it; --dry-run prepares a marked schema-2 catalog', () => {
@@ -177,6 +189,7 @@ describe('release/build.py tool package (FIXTURE native placeholders)', function
         let r = py(['-I', 'release/publish.py', 'prepare', '--out', out, '--version', PKG.version, '--commit', 'a'.repeat(40), '--repository', 'fixture-owner/fixture-repo']);
         assert.notStrictEqual(r.status, 0);
         assert.ok(/Not publishable/.test(r.stderr) && /dry-run/.test(r.stderr) && /cinedrive-playerd/.test(r.stderr), r.stderr);
+        assert.ok(/built-in TMDB key missing/.test(r.stderr), r.stderr);
         r = py(['-I', 'release/publish.py', 'prepare', '--out', out, '--version', PKG.version, '--commit', 'a'.repeat(40), '--dry-run'], { GITHUB_REPOSITORY: '' });
         assert.strictEqual(r.status, 0, r.stderr);
         const catalog = JSON.parse(fs.readFileSync(path.join(out, 'catalog.json'), 'utf8'));
@@ -246,6 +259,95 @@ describe('release/build.py tool package (FIXTURE native placeholders)', function
         assert.ok(/release\/publish\.py prepare .*--player-compliance build\/player/.test(wf));
         assert.ok(/app\.json'\)\.version"\)" = "\$version"/.test(wf) && /mgu-repo\.json'\)\.apps\.requires\['cinedrive-d'\]/.test(wf));
         assert.strictEqual(APP.version, PKG.version);
+    });
+    it('ADR-0026: TMDB_API_KEY is written only into the tool package (Core folder), never printed, provenance says only "present"', function () {
+        this.timeout(60000);
+        const key = fixtureTmdbKey(), out = path.join(dir, 'keyed');
+        const r = py(['release/build.py', '--out', out, '--fake-native', '--dry-run'], { TMDB_API_KEY: key + '\n' });
+        assert.strictEqual(r.status, 0, r.stderr);
+        assert.strictEqual((r.stdout + r.stderr).indexOf(key), -1, 'the key is never printed');
+        const tool = untgz(fs.readFileSync(path.join(out, ID.toolId + '@' + PKG.version + '.tgz')));
+        const holders = tool.filter(e => e.data.indexOf(key) >= 0).map(e => e.name);
+        assert.deepStrictEqual(holders, [KEY_FILE], 'exactly one file carries the key');
+        const entry = tool.filter(e => e.name === KEY_FILE)[0];
+        assert.deepStrictEqual(JSON.parse(entry.data.toString('utf8')), { schema: 1, tmdbApiKey: key });
+        assert.strictEqual(entry.mode, 0o644);
+        const comp = JSON.parse(tool.filter(e => e.name === 'component.json')[0].data);
+        assert.ok(comp.files.some(f => 'files/' + f.path === KEY_FILE && f.mode === '0644'));
+        fs.readdirSync(out).filter(n => !/\.tgz$/.test(n)).forEach(n => assert.strictEqual(fs.readFileSync(path.join(out, n), 'utf8').indexOf(key), -1, n));
+        const prov = JSON.parse(fs.readFileSync(path.join(out, 'tool-provenance.json'), 'utf8'));
+        assert.deepStrictEqual(prov.tmdbKey, { present: true });
+        assert.deepStrictEqual(prov.incomplete, ['cinedrive-playerd', 'native']);
+        // the loader Core uses accepts the packaged file
+        const tmpd = mkdtemp('cd-keyfile-');
+        try {
+            fs.writeFileSync(path.join(tmpd, 'k.json'), entry.data);
+            const { loadBuiltinTmdbKey } = require('../packages/core/builtin_tmdb_key');
+            assert.deepStrictEqual(loadBuiltinTmdbKey({ file: path.join(tmpd, 'k.json'), env: {} }), { key: key, origin: 'package', error: null });
+        } finally { rmrf(tmpd); }
+    });
+    it('ADR-0026: a release build (no --dry-run) fails without TMDB_API_KEY or with a malformed one, before building, without echoing it', () => {
+        const out = path.join(dir, 'nokey');
+        let r = py(['release/build.py', '--out', out, '--native', path.join(dir, 'none'), '--player', path.join(dir, 'none')]);
+        assert.ok(r.status !== 0 && /TMDB_API_KEY is empty/.test(r.stderr) && /keyless releases are refused/.test(r.stderr), r.stderr);
+        assert.ok(!fs.existsSync(out), 'nothing was written');
+        r = py(['release/build.py', '--out', out, '--native', path.join(dir, 'none'), '--player', path.join(dir, 'none')], { TMDB_API_KEY: '   ' });
+        assert.ok(r.status !== 0 && /TMDB_API_KEY is empty/.test(r.stderr), r.stderr);
+        const bad = 'FIXTUREnot0a0v3key0' + fixtureTmdbKey();
+        r = py(['release/build.py', '--out', out, '--native', path.join(dir, 'none'), '--player', path.join(dir, 'none')], { TMDB_API_KEY: bad });
+        assert.ok(r.status !== 0 && /not a TMDB v3 API key/.test(r.stderr), r.stderr);
+        assert.strictEqual((r.stdout + r.stderr).indexOf(bad), -1);
+        assert.ok(!fs.existsSync(out));
+    });
+    it('ADR-0026: publish.py refuses an app package that carries the key file or the key bytes', () => {
+        const key = fixtureTmdbKey(), work = path.join(dir, 'appkey');
+        let n = 0;
+        mkdirp(work);
+        const call = (name, text) => py(['-I', '-c', 'import sys, io, tarfile, pathlib; sys.path.insert(0, "release"); import publish\n' +
+            'p = pathlib.Path(sys.argv[1]); data = sys.argv[3].encode()\n' +
+            'with tarfile.open(str(p), "w:gz") as t:\n    i = tarfile.TarInfo(sys.argv[2]); i.size = len(data); t.addfile(i, io.BytesIO(data))\n' +
+            'publish.app_row(publish.identity(), sys.argv[4], p, "v" + sys.argv[4], sys.argv[5].encode())\nprint("accepted")',
+        path.join(work, 'app' + (++n) + '.tgz'), name, text, PKG.version, key]);
+        let r = call('javascript/app.js', 'FIXTURE app code');
+        assert.strictEqual(r.status, 0, r.stderr);
+        r = call('javascript/settings.js', 'const k = "' + key + '";');
+        assert.ok(r.status !== 0 && /contains the built-in TMDB key/.test(r.stderr), r.stderr);
+        assert.strictEqual(r.stderr.indexOf(key), -1);
+        r = call('javascript/tmdb_builtin_key.json', '{}');
+        assert.ok(r.status !== 0 && /contains a TMDB key file/.test(r.stderr), r.stderr);
+    });
+    it('release.yml builds the player with the tag version; build.sh defaults to package.json, not a fixed version', () => {
+        const wf = fs.readFileSync(path.join(ROOT, '.github/workflows/release.yml'), 'utf8');
+        const player = wf.split(/\n      - /).filter(st => /build_docker\.sh build\/player/.test(st));
+        assert.strictEqual(player.length, 1);
+        assert.ok(/env:\n\s+CD_RELEASE_VERSION: \$\{\{ steps\.version\.outputs\.version \}\}/.test(player[0]), player[0]);
+        const sh = fs.readFileSync(path.join(ROOT, 'native/player/release/build.sh'), 'utf8');
+        assert.ok(!/CD_RELEASE_VERSION:-\d/.test(sh), 'no hard-coded default version');
+        const m = /^PKG_VERSION=\$\(sed -n '([^']+)'/m.exec(sh);
+        assert.ok(m, 'build.sh reads package.json');
+        const r = cp.spawnSync('sed', ['-n', m[1], path.join(ROOT, 'package.json')], { encoding: 'utf8' });
+        assert.strictEqual(r.stdout.trim().split('\n')[0], PKG.version);
+    });
+    it('ADR-0026: the key-bearing hand-over artifact is kept one day, not the default 90', () => {
+        const wf = fs.readFileSync(path.join(ROOT, '.github/workflows/release.yml'), 'utf8');
+        const up = wf.split(/\n      - /).filter(st => /actions\/upload-artifact/.test(st));
+        assert.strictEqual(up.length, 1);
+        assert.ok(/\n\s+retention-days: 1\b/.test(up[0]), up[0]);
+    });
+    it('ADR-0026: release.yml passes the secret only to the tool packaging step, fails when it is empty, keeps the build job read-only', () => {
+        const wf = fs.readFileSync(path.join(ROOT, '.github/workflows/release.yml'), 'utf8');
+        assert.strictEqual(wf.split('secrets.TMDB_API_KEY').length - 1, 1, 'the secret is referenced once');
+        const steps = wf.split(/\n      - /);
+        const keyed = steps.filter(s => s.indexOf('secrets.TMDB_API_KEY') >= 0);
+        assert.strictEqual(keyed.length, 1);
+        assert.ok(/^name: Tool package/.test(keyed[0]) && /env:\n\s+TMDB_API_KEY: \$\{\{ secrets\.TMDB_API_KEY \}\}/.test(keyed[0]));
+        assert.ok(/if \[ -z "\$TMDB_API_KEY" \]; then[\s\S]*exit 1/.test(keyed[0]), 'empty secret fails the release');
+        assert.ok(/release\/build\.py --out "\$out" --native build\/native --player/.test(keyed[0]) && !/--dry-run/.test(keyed[0]));
+        assert.ok(!/build_store\.py/.test(keyed[0]), 'the app package is built in another step, without the secret');
+        assert.ok(!/echo[^\n]*\$\{?TMDB_API_KEY/.test(wf.replace(/if \[ -z "\$TMDB_API_KEY" \]/, '')), 'never echoed');
+        assert.ok(!/set -x|ACTIONS_STEP_DEBUG/.test(wf));
+        const build = wf.slice(wf.indexOf('\n  build:'), wf.indexOf('\n  publish:'));
+        assert.ok(/permissions:\n\s+contents: read/.test(build) && !/contents: write/.test(build), 'build job keeps a read-only token');
     });
     it('build.py refuses a non-empty output, a missing player without --dry-run, and a wrong version', () => {
         let r = py(['release/build.py', '--out', path.join(dir, 'out1'), '--fake-native', '--dry-run']);

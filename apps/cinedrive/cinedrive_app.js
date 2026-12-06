@@ -31,7 +31,7 @@ const { withCleared } = require('./settings_model');
 
 // Fallback only: the running version is the manifest's (ctx.spec.version, app.json). Kept equal to app.json
 // by apps/cinedrive/test/app.test.js, so a release bump changes package.json, app.json and this together.
-const APP_VERSION = '0.1.0';
+const APP_VERSION = '0.1.1';
 const MAIN = 'MAIN';
 const FRONT_CCU = 'de.bmw.infotainment.controlelements.FrontCCU';
 const SETTINGS = 'SETTINGS';            // the kit's settings screen (tracked by the kit when the app has settings)
@@ -54,11 +54,10 @@ function pressed(v) {
     return typeof pb === 'string' && /^(1|2|DREHGEBER_(KURZ|LANG)(_GEDRUECKT)?)$/i.test(pb.trim());
 }
 
-/** Settings say first-run: nothing configured at all (wizard). */
+/** Settings say first-run: no parser and no TorrServer (wizard). The TMDB key is built in (ADR-0026). */
 function unconfigured(values) {
     if (!values) return false;
-    const key = values['tmdb.key'];
-    return !(key && key.set) && !(values.parsers && values.parsers.length) && !(values.torrservers && values.torrservers.length);
+    return !(values.parsers && values.parsers.length) && !(values.torrservers && values.torrservers.length);
 }
 
 /**

@@ -6,8 +6,8 @@
 // emulator's video patch shows). Prints the environment for `node dev/emu.js` and waits for Ctrl-C.
 //
 //   node tests/e2e/serve.js --media FILE [--configure] [--write-env FILE]
-//     --configure  sets, through Core's settings.set, what a user would type in the wizard (TMDB key,
-//                  Jackett + JacRed + Prowlarr, TorrServer), so the emulator starts on Home; without it
+//     --configure  sets, through Core's settings.set, what a user would type in the wizard
+//                  (Jackett + JacRed + Prowlarr, TorrServer), so the emulator starts on Home; without it
 //                  the emulator starts in the first-run wizard
 //     --write-env   writes CINEDRIVE_CORE_SOCK=... / CINEDRIVE_PLAYER_SOCK=... lines there
 //   then:  env $(cat FILE) node dev/emu.js --no-open
@@ -36,13 +36,13 @@ async function main() {
     const o = parseArgs(process.argv.slice(2));
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cd-e2e-serve-'));
     const servers = await startServers({ dir: dir, mediaFile: o.media });
-    const stack = await startStack({ dir: dir, certFile: servers.certFile, shmDir: path.resolve(__dirname, '..', '..', '.dev', 'shm') });
+    const stack = await startStack({ dir: dir, certFile: servers.certFile, tmdbKey: KEYS.tmdb, shmDir: path.resolve(__dirname, '..', '..', '.dev', 'shm') });
     const admin = await connectCore({ path: stack.paths.core, version: 'e2e-serve' });
     const M = servers.mocks;
     const values = { 'tmdb.apiBase': servers.tmdbApiBase, 'tmdb.imageBase': servers.tmdbImageBase };
     if (o.configure) {
         Object.assign(values, {
-            'tmdb.key': KEYS.tmdb, 'ui.language': 'ru',
+            'ui.language': 'ru',
             parsers: [
                 { entryId: 'p-fixture-jackett', type: 'jackett', name: 'FIXTURE Jackett', url: M.jackett.origin, apiKey: KEYS.jackett, enabled: true, priority: 0 },
                 { entryId: 'p-fixture-jacred', type: 'jacred', name: 'FIXTURE JacRed', url: M.jacred.origin, enabled: true, priority: 1 },

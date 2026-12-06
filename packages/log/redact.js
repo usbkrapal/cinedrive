@@ -20,6 +20,10 @@
 //                        "...Key"/"..._key"), token, authorization, cookie, secret, passkey,
 //                        session, login, user, username, "tmdb.key", "torrserver.login" (last
 //                        dotted segment). Every `secret: true` setting name matches (tested).
+//   addSecret(value)  -> registers a literal secret (e.g. the build's TMDB key, ADR-0026): every
+//                        occurrence in any redacted string becomes "[REDACTED]", wherever it appears
+//                        (free text, URL path or query, JSON). Values shorter than 8 chars are ignored
+//                        (too likely to match ordinary text). Process-wide; clearSecrets() is for tests.
 //
 // Node 8 compatible. No dependencies.
 
@@ -100,7 +104,35 @@ const OPEN_PAIR_TAIL = new RegExp('("[^"\\n]*(?:pass|secret|token|api[_-]?key|ap
 // how much more than MAX_STRING is redacted before the cut (bounds regex cost on huge strings)
 const REDACT_SLACK = 1024;
 
+// literal secrets registered at process start (addSecret); longest first so a secret that contains
+// another is masked whole
+const LITERALS = [];
+const MIN_LITERAL = 8;
+
+/** @param {string} value literal secret to mask everywhere @returns {boolean} registered */
+function addSecret(value) {
+    if (typeof value !== 'string') return false;
+    const v = value.trim();
+    if (v.length < MIN_LITERAL) return false;
+    // matched case-insensitively (a hex key upper-cased by some path is still the key)
+    if (!LITERALS.some(l => l.value.toLowerCase() === v.toLowerCase())) {
+        LITERALS.push({ value: v, re: new RegExp(v.replace(/[.*+?^${}()|[\]\\\/-]/g, '\\$&'), 'gi') });
+        LITERALS.sort((a, b) => b.value.length - a.value.length);
+    }
+    return true;
+}
+function clearSecrets() { LITERALS.length = 0; }
+
+function maskLiterals(out) {
+    for (let i = 0; i < LITERALS.length; i++) {
+        LITERALS[i].re.lastIndex = 0;
+        out = out.replace(LITERALS[i].re, MASK);
+    }
+    return out;
+}
+
 function applyRules(out) {
+    out = maskLiterals(out);
     for (let i = 0; i < RULES.length; i++) out = out.replace(RULES[i][0], RULES[i][1]);
     return out;
 }
@@ -118,7 +150,7 @@ function redactString(s) {
         out = out.slice(0, MAX_STRING).replace(OPEN_PAIR_TAIL, '$1"' + MASK);
         out = applyRules(out) + '…[' + Math.max(0, total - MAX_STRING) + ' more]';
     }
-    return out;
+    return LITERALS.length ? maskLiterals(out) : out;
 }
 
 function redactError(e, seen, depth) {
@@ -172,4 +204,4 @@ function walk(v, seen, depth) {
 /** @param {*} v @returns {*} JSON-safe redacted copy */
 function redactValue(v) { return walk(v, [], 0); }
 
-module.exports = { redactString: redactString, redactValue: redactValue, isSecretKey: isSecretKey, MASK: MASK };
+module.exports = { redactString: redactString, redactValue: redactValue, isSecretKey: isSecretKey, addSecret: addSecret, clearSecrets: clearSecrets, MASK: MASK };

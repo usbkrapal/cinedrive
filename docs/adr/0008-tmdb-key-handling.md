@@ -1,6 +1,7 @@
 # ADR-0008: TMDB key handling — the user's own key, official hosts by default, no proxies shipped
 
-- Status: Proposed
+- Status: Proposed; superseded in part by [ADR-0026](0026-built-in-tmdb-key.md) from 0.1.1 (the build
+  carries the owner's own key; a key the user stored is used only when the build has none)
 - Date: 2026-12-05
 - Related: [FEATURE_PARITY.md](../FEATURE_PARITY.md) §2, §4
 

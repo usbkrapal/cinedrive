@@ -12,6 +12,10 @@ Inputs:
   --player FILE  the release build of cinedrive-playerd (player area; glibc <= 2.27 or static,
                  audited as 'program'). Required unless --dry-run.
   --fake-native  FIXTURE placeholders instead of native files (tests only, never publishable)
+  TMDB_API_KEY   (environment) the build's own TMDB v3 key (ADR-0026), from the GitHub Actions secret
+                 of the same name. Required unless --dry-run: a release without it fails. Written only
+                 into this tool package as files/services/cinedrive-core/tmdb_builtin_key.json, never
+                 into the app package, never printed, never in provenance (only "present").
 
 Writes into --out (must be empty): the tool .tgz, tool-provenance.json and components.json (the
 catalog row of the tool). release/publish.py turns them into catalog.json + SHA256SUMS and refuses
@@ -45,7 +49,8 @@ import elf_audit  # noqa: E402
 
 TITLE = 'CINEDRIVE — сервис (Core + плеер)'
 DESCRIPTION = ('Фоновый сервис приложения CINEDRIVE: каталог TMDB, поиск источников и плеер. '
-               'Экспериментальная версия. Контент, серверы и ключи не входят: их указывает пользователь.')
+               'Экспериментальная версия. Ключ TMDB для каталога встроен; контент, парсеры и серверы не входят: '
+               'их указывает пользователь.')
 # Store platform floors (MGU_COMPATIBILITY section 0 "Version floors"; ML release/build.py REQUIRES).
 TOOL_REQUIRES = {'mgu-uplink': '0.7.3', 'mgu-deploy': '0.7.17'}
 SUPERVISOR_FILES = ('identity.json', 'identity.js', 'setup.js', 'supervisor.js', 'activate.js', 'check.js')
@@ -55,6 +60,13 @@ PLAYER = 'bin/cinedrive-playerd'
 EXECUTABLES = {'bin/cinedrive-launch', PLAYER, 'check.sh'}
 REQUIRE_RE = re.compile(r"""\brequire\(\s*(['"])([^'"\n]+)\1\s*\)""")
 SEMVER = re.compile(r'(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)')
+# ADR-0026: the built-in TMDB key (read by services/cinedrive-core/main.js via
+# packages/core/builtin_tmdb_key.js). Mode 0644 like every payload file: the package is installed by
+# root and only modes travel in component.json, so a Core-only mode would make it unreadable for Core;
+# the same bytes are in the public release asset anyway (ADR-0026 "Risks").
+TMDB_KEY_ENV = 'TMDB_API_KEY'
+TMDB_KEY_FILE = 'services/cinedrive-core/tmdb_builtin_key.json'
+TMDB_V3_KEY = re.compile(r'[0-9a-fA-F]{32}')
 
 
 def sha(path):
@@ -192,6 +204,28 @@ def stage_player(files, player):
     return record
 
 
+def tmdb_key_from_env(dry_run, environ=None):
+    """The built-in TMDB key from $TMDB_API_KEY, or None in a dry run without it. Never echoes it."""
+    environ = os.environ if environ is None else environ
+    value = environ.get(TMDB_KEY_ENV, '').strip()
+    if not value:
+        if dry_run:
+            return None
+        raise SystemExit(TMDB_KEY_ENV + ' is empty: a release needs the built-in TMDB key (ADR-0026). '
+                         'Set the GitHub Actions secret ' + TMDB_KEY_ENV + '; keyless releases are refused.')
+    if not TMDB_V3_KEY.fullmatch(value):
+        raise SystemExit(TMDB_KEY_ENV + ' is not a TMDB v3 API key (32 hex characters); the value is not shown')
+    return value
+
+
+def stage_tmdb_key(files, key):
+    target = files / TMDB_KEY_FILE
+    if target.exists():
+        raise RuntimeError('Duplicate payload path: ' + TMDB_KEY_FILE)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps({'schema': 1, 'tmdbApiKey': key}) + '\n', encoding='ascii')
+
+
 def normalize_modes(stage):
     for file in stage.rglob('*'):
         if file.is_symlink():
@@ -225,7 +259,7 @@ def deterministic_tgz(stage, artifact):
         gz.write(raw.getvalue())
 
 
-def build_tool(work, output, version, native=None, player=None, fake_native=False, dry_run=False):
+def build_tool(work, output, version, native=None, player=None, fake_native=False, dry_run=False, tmdb_key=None):
     ident = identity()
     stage = Path(work) / 'tool'
     files = stage / 'files'
@@ -233,13 +267,16 @@ def build_tool(work, output, version, native=None, player=None, fake_native=Fals
     modules = stage_sources(files)
     native_record = stage_fake_native(files) if fake_native else stage_native(files, native)
     player_record = stage_player(files, player) if player else None
+    if tmdb_key:
+        stage_tmdb_key(files, tmdb_key)
     record = {
         'schema': 1, 'version': version, 'tool': ident['toolId'], 'dryRun': bool(dry_run),
         'identitySha256': sha(ROOT / 'services/supervisor/identity.json'),
         'modules': {m: sha(ROOT / m) for m in modules},
         'native': native_record,
         'player': player_record or {'present': False},
-        'incomplete': ([] if player_record else ['cinedrive-playerd']) + (['native'] if fake_native else []),
+        'tmdbKey': {'present': bool(tmdb_key)},
+        'incomplete': ([] if player_record else ['cinedrive-playerd']) + (['native'] if fake_native else []) + ([] if tmdb_key else ['tmdb-key']),
     }
     text = json.dumps(record, indent=2, sort_keys=True) + '\n'
     (files / 'build-provenance.json').write_text(text)
@@ -277,6 +314,7 @@ def main():
         parser.error('--fake-native needs --dry-run')
     if not args.player and not args.dry_run:
         parser.error('--player is required (or --dry-run)')
+    tmdb_key = tmdb_key_from_env(args.dry_run)
     if hasattr(os, 'geteuid') and os.geteuid() == 0:
         raise SystemExit('Refusing to build as root')
     version = args.version or package_version()
@@ -287,7 +325,7 @@ def main():
     if list(output.iterdir()):
         raise SystemExit('Release output must be empty')
     with tempfile.TemporaryDirectory(prefix='cinedrive-release-') as temporary:
-        entry = build_tool(Path(temporary), output, version, args.native, args.player, args.fake_native, args.dry_run)
+        entry = build_tool(Path(temporary), output, version, args.native, args.player, args.fake_native, args.dry_run, tmdb_key)
     (output / 'components.json').write_text(json.dumps([entry], indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
     print(json.dumps(entry, indent=2, ensure_ascii=False))
 

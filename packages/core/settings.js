@@ -10,6 +10,8 @@
 //                            ipcError('bad_args' | 'bad_state' | 'read_only', '<field>: <reason>')
 //   s.value(key)          -> stored value incl. secrets (Core-internal; never send it to the UI or a log)
 //   s.tmdbKey(), s.parsers(), s.torrservers(), s.primaryTorrServer()
+//   s.tmdbKeySource()     -> 'builtin' | 'user' | 'none' (ADR-0026)
+//   s.tmdbKeyError()      -> null | 'invalid' | 'unreadable': the built-in key file is damaged (only when no built-in key)
 //   s.exportDoc() / s.importDoc(doc) -> settings file without secrets, consent or arming (ADR-0020)
 //   s.status              -> {loaded, error: null | 'corrupt' | 'too_big' | 'unreadable' | 'newer_schema',
 //                            readOnly, migratedFrom}
@@ -26,6 +28,11 @@
 // A file that exists but cannot be read is NOT moved aside: defaults are served and set() refuses
 // with 'read_only' until a restart can read it.
 // Logs carry key names only, never values.
+// ADR-0026 (built-in TMDB key): opts.builtinTmdbKey is the build's own key (packages/core/
+// builtin_tmdb_key.js). tmdbKey() returns it when present; a stored `tmdb.key` (an earlier 0.1.0
+// install, or a client that still sets it) is used only when the build has none. The stored value
+// stays readable as {set} and is never exported (secret). The built-in key is never stored, never
+// exported and never part of publicView().
 // ADR-0020 (acceptance is asked again after an app reinstall): opts.appUid is the UI app's uid
 // (CINEDRIVE_APP_UID; a reinstall gets a new one). The file records it next to an accepted consent
 // ("consentUid"); on load with a known appUid, a consent recorded under another uid, or under none,
@@ -106,6 +113,8 @@ class Settings {
         this.log = opts.log || logSilent;
         this.clock = typeof opts.clock === 'function' ? opts.clock : Date.now;
         this.appUid = Number.isInteger(opts.appUid) && opts.appUid >= 0 ? opts.appUid : null;
+        this.builtinTmdbKey = typeof opts.builtinTmdbKey === 'string' ? opts.builtinTmdbKey.trim() : '';
+        this.builtinTmdbKeyError = !this.builtinTmdbKey && (opts.builtinTmdbKeyError === 'invalid' || opts.builtinTmdbKeyError === 'unreadable') ? opts.builtinTmdbKeyError : null;
         this.consentUid = null;         // app uid the stored consent was given under (file field)
         this.values = {};               // non-default values only (secrets included)
         this.status = { loaded: false, error: null, readOnly: false, migratedFrom: null };
@@ -230,7 +239,9 @@ class Settings {
         return clone(own(this.values, key) ? this.values[key] : S.SETTINGS[key].default);
     }
 
-    tmdbKey() { return this.value('tmdb.key') || ''; }
+    tmdbKey() { return this.builtinTmdbKey || this.value('tmdb.key') || ''; }
+    tmdbKeySource() { return this.builtinTmdbKey ? 'builtin' : this.value('tmdb.key') ? 'user' : 'none'; }
+    tmdbKeyError() { return this.builtinTmdbKeyError; }
     parsers() { return this.value('parsers') || []; }
     torrservers() { return this.value('torrservers') || []; }
     primaryTorrServer() { return this.torrservers().filter(t => t.primary)[0] || null; }
