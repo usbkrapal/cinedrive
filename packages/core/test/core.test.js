@@ -408,9 +408,17 @@ describe('core: service over core.sock', () => {
         assert.strictEqual(h.ok, true);
         assert.strictEqual(h.version, '0.1.0-test');
         assert.strictEqual(h.proto, 1);
-        assert.strictEqual(h.api, '1.0.0');
+        assert.strictEqual(h.api, '1.1.0');
         assert.strictEqual(h.platform, 'emu');
         assert.strictEqual(h.net.tmdb, 'unknown');
+        assert.strictEqual(h.net.cached, false);
+        assert.strictEqual(typeof h.net.lease, 'boolean');
+        assert.ok(h.net.dnsSource === 'lease' || h.net.dnsSource === 'system');
+        assert.ok(!isNaN(Date.parse(h.net.clock)));
+        assert.strictEqual(h.net.clockBehind, false);
+        assert.deepStrictEqual(h.net.errors, {});
+        assert.strictEqual(h.runtime.node, process.version);
+        assert.ok(client.hello.caps.indexOf('api/1.1') >= 0);
         assert.strictEqual(h.player.ctl, 'down');
         assert.ok(client.hello.caps.indexOf('catalog') >= 0);
         assert.deepStrictEqual(await client.request('cache.clear', { what: 'all' }), { freedBytes: 0 });

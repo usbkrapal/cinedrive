@@ -216,6 +216,47 @@ describe('fake core: playback without a player', () => {
         assert.strictEqual(parseArgs(['--no-builtin-key'], {}).builtinTmdbKey, false);
         c.close(); await core.stop(); tmp.rmrf(dir);
     });
+    it('net faults (contract 1.1): dns / cached / clock, strict replies and events', async () => {
+        const dir = tmp.mkdtemp('cd-fc-');
+        const run = async (fault, check) => {
+            const core = createFakeCore({ socketPath: path.join(dir, 'c.sock'), imgDir: path.join(dir, 'img'), netFault: fault });
+            await core.start();
+            const c = await connectCore({ path: path.join(dir, 'c.sock'), strict: true });
+            const ev = await new Promise(r => { if (c.netState) r(c.netState); c.on('event', (n, m) => { if (n === 'net.state') r(m); }); setTimeout(() => r(null), 500); });
+            try { await check(c, ev); } finally { c.close(); await core.stop(); }
+        };
+        await run('dns', async (c, ev) => {
+            const e = await rejectsWith(c.call('catalog.row', { rowId: 'popular_movie' }), 'dns');
+            assert.strictEqual(e.detail, 'tmdb');
+            assert.deepStrictEqual(await c.call('settings.test', { kind: 'tmdb' }), { kind: 'tmdb', status: 'dns', cause: 'ENOTFOUND', detail: 'ENOTFOUND' });
+            assert.strictEqual((await c.call('settings.test', { kind: 'parser', entryId: 'fake-jackett' })).status, 'dns');
+            assert.strictEqual((await c.call('settings.test', { kind: 'torrserver', entryId: 'fake-ts' })).status, 'ok');
+            const d = await c.call('diag.status');
+            assert.strictEqual(d.net.reason, 'dns');
+            assert.strictEqual(d.net.cached, false);
+            assert.strictEqual(d.net.errors.tmdb.cause, 'ENOTFOUND');
+            const n = await c.call('diag.net', {});
+            assert.strictEqual(n.dns.ok, false);
+            if (ev) { assert.strictEqual(ev.state, 'offline'); assert.strictEqual(ev.cached, false); }
+        });
+        await run('cached', async (c, ev) => {
+            assert.ok((await c.call('catalog.row', { rowId: 'popular_movie' })).items.length > 0, 'answers come from the cache');
+            assert.strictEqual((await c.call('diag.status')).net.cached, true);
+            if (ev) assert.strictEqual(ev.cached, true);
+        });
+        await run('clock', async c => {
+            const t = await c.call('settings.test', { kind: 'tmdb' });
+            assert.strictEqual(t.status, 'tls');
+            assert.strictEqual(t.clockSuspect, true);
+            const n = await c.call('diag.net', {});
+            assert.strictEqual(n.https.tls, true);
+            assert.strictEqual(n.clockSuspect, true);
+        });
+        assert.strictEqual(parseArgs(['--net-fault', 'tls'], {}).netFault, 'tls');
+        assert.strictEqual(parseArgs([], { CINEDRIVE_FAKE_NET: 'dns' }).netFault, 'dns');
+        assert.throws(() => parseArgs(['--net-fault', 'nope'], {}), /net-fault/);
+        tmp.rmrf(dir);
+    });
     it('CLI options: short socket paths enforced, profiles checked', () => {
         assert.throws(() => parseArgs(['--sock', '/' + 'a'.repeat(120)], {}), /too long/);
         assert.throws(() => parseArgs(['--profile', 'full'], {}), /profile/);

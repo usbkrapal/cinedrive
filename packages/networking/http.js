@@ -11,7 +11,13 @@
 //         ETIMEDOUT  the whole request (all redirects + body) took longer than timeoutMs
 //         ECANCELED  opts.signal aborted
 //         ETOOBIG    the body (after decompression) exceeds maxBytes
-//         ENET       connection failed/reset, DNS, TLS verification failed (err.tls = true)
+//         ENET       connection failed/reset, DNS, TLS verification failed. Extra fields:
+//                    err.cause  the low-level code when it is a plain code (/^[A-Z0-9_]{1,40}$/:
+//                               ENOTFOUND, EAI_AGAIN, ETIMEOUT, ECONNREFUSED, ECONNRESET,
+//                               EHOSTUNREACH, CERT_HAS_EXPIRED, UNABLE_TO_VERIFY_LEAF_SIGNATURE, ...)
+//                    err.tls    true for certificate / TLS handshake failures (judged from the
+//                               error's code, never from the host name)
+//                    err.dns    true when the name could not be resolved (lookup failed)
 //         EHTTP      invalid options or URL, malformed response, bad redirect, too many redirects,
 //                    https->http redirect, unsupported content encoding
 //       Error messages name the origin only (scheme://host:port), never paths, queries or headers.
@@ -20,7 +26,9 @@
 //   More options (all optional):
 //     followRedirects (true), maxRedirects (5), ca (extra trust anchors for self-hosted servers;
 //     verification stays on), sensitiveHeaders (extra header names to drop on cross-origin
-//     redirects; an array of strings, else EHTTP), decompress (true: asks for gzip/deflate and decodes), agent (tests only).
+//     redirects; an array of strings, else EHTTP), decompress (true: asks for gzip/deflate and decodes), agent (tests only),
+//     lookup (a dns.lookup-compatible function; default: the mgu-uplink lease resolver of
+//     ./uplink_dns.js, which falls back to the system resolver when there is no lease).
 //     `body` may be a string, a Buffer or a plain object/array (sent as JSON).
 //     rejectUnauthorized:false is refused (EHTTP): TLS verification is always on.
 //
@@ -36,14 +44,15 @@
 //       (the error is also kept in body.failed; no 'end' follows it).
 //
 //   requestWithRetry(opts, retryOpts) -> like request(); retries only idempotent methods (GET,
-//     HEAD, OPTIONS, PUT, DELETE, TRACE) or when opts.idempotent === true, on ENET, ETIMEDOUT and
+//     HEAD, OPTIONS, PUT, DELETE, TRACE) or when opts.idempotent === true, on ENET (not TLS, not
+//     ENOTFOUND), ETIMEDOUT and
 //     statuses 408, 429, 500, 502, 503, 504, with exponential backoff + full jitter; Retry-After
 //     is honoured: 0 retries at once, a value above retryOpts.maxMs is not retried (the 429/503
 //     response is returned to the caller). retryOpts: retries (2), baseMs (500), maxMs (10000).
 //
 //   createHttpClient({concurrency, ratePerSec, maxQueue, retry, defaults}) -> {request, stream}
 //     every attempt goes through one limiter; `defaults` (headers, timeoutMs, maxBytes, ca) are
-//     merged under each call's options.
+//     merged under each call's options. A call with `retry: false` makes one attempt only.
 //
 //   Redirects: 301/302/303/307/308 are followed. 303 (and 301/302 after POST) become GET without a
 //   body. When the origin changes, Authorization, Proxy-Authorization, Cookie, X-Api-Key (plus
@@ -51,6 +60,10 @@
 //   query parameters are removed from the new URL; a caller-set Host header is dropped. Userinfo in a Location is removed.
 //
 //   Keep-alive agents are shared (agents.http, agents.https); destroyAgents() closes idle sockets.
+//   Names are resolved through the uplink lease (uplink_dns.js; the car's own resolver answers no
+//   internet names); TLS still verifies the certificate against the host name (servername). When
+//   the lease changes (another Wi-Fi / hotspot), idle keep-alive sockets are closed.
+//   HTTPS asks for ecdhCurve 'auto' (Node 8's default offers only P-256).
 
 const http = require('http'), https = require('https'), zlib = require('zlib');
 const Transform = require('stream').Transform;
@@ -58,6 +71,7 @@ const URL = require('url').URL;
 const { onAbort, isSignal } = require('./cancel_token');
 const { retry, parseRetryAfter } = require('./backoff');
 const { createLimiter } = require('./limiter');
+const { defaultUplinkDns } = require('./uplink_dns');
 
 const MiB = 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 30000;
@@ -94,6 +108,25 @@ const agents = makeAgents();
 
 function destroyAgents() { agents.http.destroy(); agents.https.destroy(); }
 
+/** Closes idle keep-alive sockets only (in-use sockets finish or fail on their own). */
+function closeIdleSockets() {
+    [agents.http, agents.https].forEach(agent => {
+        const free = agent.freeSockets || {};
+        Object.keys(free).forEach(name => (free[name] || []).slice().forEach(s => { try { s.destroy(); } catch (e) { /* ignore */ } }));
+    });
+}
+
+let uplink = null;
+function defaultLookup() {
+    if (!uplink) uplink = defaultUplinkDns({ onLeaseChange: closeIdleSockets });
+    return uplink.lookup;
+}
+/** The shared resolver's status for diagnostics (no addresses). */
+function dnsStatus() {
+    defaultLookup();
+    return uplink.status();
+}
+
 function httpError(code, message, extra) {
     const e = new Error(message);
     e.code = code;
@@ -102,12 +135,32 @@ function httpError(code, message, extra) {
 }
 function originOf(u) { return u ? u.protocol + '//' + u.host : '(no url)'; }
 
+const TLS_CODE = /^(CERT_|UNABLE_TO_|SELF_SIGNED|DEPTH_ZERO|ERR_TLS|ERR_SSL|HOSTNAME_MISMATCH|INVALID_CA|INVALID_PURPOSE|PATH_LENGTH|EPROTO$)/;
+const DNS_CODE = { ENOTFOUND: 1, EAI_AGAIN: 1, EAI_FAIL: 1, EAI_NONAME: 1, ENODATA: 1, ESERVFAIL: 1, EREFUSED: 1, ETIMEOUT: 1, EBADNAME: 1, ENONAME: 1 };
+const DNS_SYSCALL = { getaddrinfo: 1, queryA: 1 };
+
+/**
+ * Transport failure -> ENET with {cause, tls, dns}. TLS is judged from the error's code; only an
+ * error without a code is judged by its message, with the host name removed first (a host such
+ * as "tls.example" or "ssl-proxy.lan" must not look like a certificate problem).
+ */
 function netError(e, u) {
-    const cause = e && e.code ? String(e.code) : '';
-    const text = cause + ' ' + (e && e.message ? e.message : '');
-    const tls = /CERT|SELF_SIGNED|UNABLE_TO_(GET|VERIFY)|ALTNAME|altnames|certificate|SSL|TLS|EPROTO/i.test(text);
-    return httpError('ENET', (tls ? 'TLS verification failed' : 'network error') + ' (' + originOf(u) + (cause ? ', ' + cause : '') + ')',
-        { cause: cause || undefined, tls: tls });
+    const raw = e && e.code ? String(e.code) : '';
+    let cause = /^[A-Z0-9_]{1,40}$/.test(raw) ? raw : '';
+    let tls = false;
+    if (cause) tls = TLS_CODE.test(cause);
+    else {
+        let msg = e && e.message ? String(e.message) : '';
+        const host = u && u.hostname ? u.hostname.replace(/^\[|\]$/g, '') : '';
+        if (host) msg = msg.split(host).join(' ');
+        msg = msg.replace(/[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+(:\d+)?/g, ' ');     // any other name or address
+        if (/altnames/i.test(msg)) { tls = true; cause = 'ERR_TLS_CERT_ALTNAME_INVALID'; }
+        else if (/certificate|\bSSL\b|\bTLS\b|handshake/i.test(msg)) { tls = true; cause = 'TLS'; }
+    }
+    const isDns = !tls && !!(e && (DNS_SYSCALL[e.syscall] || e.dnsSource || DNS_CODE[cause]));
+    const what = tls ? 'TLS verification failed' : isDns ? 'name lookup failed' : 'network error';
+    return httpError('ENET', what + ' (' + originOf(u) + (cause ? ', ' + cause : '') + ')',
+        { cause: cause || undefined, tls: tls, dns: isDns });
 }
 
 function parseUrl(value, label) {
@@ -145,6 +198,7 @@ function intOpt(v, def, min, max, name) {
 function normalize(opts, kind) {
     if (!opts || typeof opts !== 'object') throw httpError('EHTTP', 'options required');
     if (opts.rejectUnauthorized === false) throw httpError('EHTTP', 'TLS verification cannot be disabled');
+    if (opts.lookup !== undefined && opts.lookup !== null && typeof opts.lookup !== 'function') throw httpError('EHTTP', 'lookup must be a function');
     if (opts.signal !== undefined && opts.signal !== null && !isSignal(opts.signal)) throw httpError('EHTTP', 'signal must look like an AbortSignal');
     const o = {
         url: parseUrl(opts.url, 'url'),
@@ -156,6 +210,7 @@ function normalize(opts, kind) {
         maxRedirects: intOpt(opts.maxRedirects, 5, 0, 10, 'maxRedirects'),
         ca: opts.ca || null,
         agent: opts.agent || null,
+        lookup: opts.lookup || null,
         decompress: opts.decompress !== false,
         sensitive: SENSITIVE_HEADERS.slice()
     };
@@ -243,10 +298,12 @@ function open(o, state) {
                 path: (u.pathname || '/') + (u.search || ''),
                 method: method,
                 headers: headers,
-                agent: o.agent || (isHttps ? agents.https : agents.http)
+                agent: o.agent || (isHttps ? agents.https : agents.http),
+                lookup: o.lookup || defaultLookup()
             };
             if (isHttps) {
                 reqOpts.rejectUnauthorized = true;
+                reqOpts.ecdhCurve = 'auto';
                 if (o.ca) reqOpts.ca = o.ca;
                 if (!/^[\d.]+$|:/.test(reqOpts.hostname)) reqOpts.servername = reqOpts.hostname;
             }
@@ -484,7 +541,8 @@ function requestWithRetry(opts, retryOpts, send) {
         onRetry: r.onRetry,
         signal: opts && opts.signal,
         shouldRetry: (err, res) => {
-            if (err) return err.code === 'ENET' || err.code === 'ETIMEDOUT';
+            // a certificate failure or "no such name" will not change in a second: not retried
+            if (err) return (err.code === 'ENET' && !err.tls && err.cause !== 'ENOTFOUND') || err.code === 'ETIMEDOUT';
             if (!res || !RETRY_STATUS[res.status]) return false;
             const ra = parseRetryAfter(res.headers['retry-after']);
             if (ra === null) return true;
@@ -511,7 +569,8 @@ function createHttpClient(cfg) {
         limiter: limiter,
         request: opts => {
             const o = mergeOpts(defaults, opts);
-            return cfg.retry === false ? send(o) : requestWithRetry(o, cfg.retry, send);
+            // opts.retry === false: one attempt for this call only (diag.net keeps its time budget)
+            return cfg.retry === false || o.retry === false ? send(o) : requestWithRetry(o, cfg.retry, send);
         },
         stream: opts => stream(mergeOpts(defaults, opts))
     };
@@ -519,6 +578,7 @@ function createHttpClient(cfg) {
 
 module.exports = {
     request: request, stream: stream, requestWithRetry: requestWithRetry, createHttpClient: createHttpClient,
-    agents: agents, destroyAgents: destroyAgents, parseContentRange: parseContentRange,
+    agents: agents, destroyAgents: destroyAgents, closeIdleSockets: closeIdleSockets, dnsStatus: dnsStatus,
+    lookup: (host, o, cb) => defaultLookup()(host, o, cb), netError: netError, parseContentRange: parseContentRange,
     SENSITIVE_HEADERS: SENSITIVE_HEADERS, SENSITIVE_PARAMS: SENSITIVE_PARAMS, DEFAULT_MAX_BYTES: DEFAULT_MAX_BYTES
 };

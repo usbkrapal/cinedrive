@@ -19,8 +19,10 @@ const T = require('./core_api_types');
 const S = require('./core_api_settings');
 
 const PROTO = 1;                    // major: a mismatch closes the connection (error "proto")
-const API_VERSION = '1.0.0';        // semver of this table; minor = additive (new methods/fields)
-const CAPS = ['settings', 'catalog', 'image', 'sources', 'playback', 'library', 'diag', 'cancel', 'api/1.0'];
+const API_VERSION = '1.1.0';        // semver of this table; minor = additive (new methods/fields)
+// 1.1: settings.test status `dns` + cause/clockSuspect, error code `dns`, net.state cached/reason/
+// cause/clockSuspect, diag.status net details + runtime, diag.net (docs/CORE_API.md §2.1, §9)
+const CAPS = ['settings', 'catalog', 'image', 'sources', 'playback', 'library', 'diag', 'cancel', 'api/1.0', 'api/1.1'];
 
 const LIMITS = {
     maxLineBytes: 65536,            // ARCHITECTURE §4.1: a longer line closes the connection
@@ -53,8 +55,9 @@ const ERRORS = {
     canceled: 'canceled by `cancel {target}` or connection close',
     not_configured: 'needed setting missing; detail = tmdb | parsers | torrserver',
     auth: 'remote rejected the credentials (401/403); detail = tmdb | parser:<entryId> | torrserver:<entryId>',
-    unreachable: 'connect/DNS/TLS failure; detail = which service, never a URL',
-    tls: 'certificate check failed',
+    unreachable: 'connection failure (refused, reset, no route); detail = which service, never a URL',
+    tls: 'certificate check or TLS handshake failed; detail = which service',
+    dns: 'the host name could not be resolved (1.1; on the car: no uplink lease or its DNS not answering); detail = which service',
     rate_limited: 'remote asked to slow down beyond our retry window (Retry-After > max)',
     upstream: 'remote answered with something we cannot use',
     not_found: 'unknown TMDB id / sourceId / searchId / image path',
@@ -69,7 +72,10 @@ const EMPTY = {};
 
 const IMAGE_SIZES = ['w92', 'w154', 'w185', 'w300', 'w342', 'w500', 'w780', 'w1280', 'original'];
 const NET_STATE = { type: 'enum', values: ['unknown', 'ok', 'offline', 'degraded'] };
-const TEST_STATUS = { type: 'enum', values: ['ok', 'auth', 'unreachable', 'timeout', 'tls', 'rate_limited', 'bad_response', 'not_configured', 'not_found'] };
+const TEST_STATUS = { type: 'enum', values: ['ok', 'auth', 'unreachable', 'timeout', 'tls', 'dns', 'rate_limited', 'bad_response', 'not_configured', 'not_found'] };
+const CAUSE = { type: 'string', max: 40, pattern: /^[A-Z0-9_]{1,40}$/ };     // ENOTFOUND, CERT_NOT_YET_VALID, ... never a URL
+const NET_REASON = { type: 'enum', values: ['dns', 'tls', 'unreachable', 'timeout', 'rate_limited', 'upstream'] };
+const SERVICE_ERROR = obj({ kind: NET_REASON, cause: opt(CAUSE), at: T.EPOCH_MS, okAt: opt(T.EPOCH_MS) });
 
 const LIBRARY_ENTRY = obj({
     key: { type: 'string', max: 64 },
@@ -125,7 +131,9 @@ const METHODS = {
             status: TEST_STATUS,
             latencyMs: opt({ type: 'int', min: 0, max: 600000 }),
             version: opt(T.text(64)),          // e.g. TorrServer version string, parser flavour
-            detail: opt(T.text(200))           // never a URL, key or body
+            detail: opt(T.text(200)),          // never a URL, key or body; the cause code when nothing more specific
+            cause: opt(CAUSE),                 // 1.1: low-level code of a failure (ENOTFOUND, EAI_AGAIN, CERT_HAS_EXPIRED, ...)
+            clockSuspect: opt({ type: 'bool' }) // 1.1: a certificate date error while the clock is behind this build
         }),
         timeoutMs: 20000
     },
@@ -306,12 +314,35 @@ const METHODS = {
         reply: obj({
             ok: { type: 'bool' }, version: T.text(64), proto: { type: 'int', min: 1, max: 1000 }, api: T.text(16),
             uptimeS: { type: 'int', min: 0, max: 4294967295 }, platform: { type: 'enum', values: ['mgu', 'emu', 'fake'] },
-            net: obj({ state: NET_STATE, tmdb: NET_STATE }),
+            net: obj({
+                state: NET_STATE, tmdb: NET_STATE,
+                // 1.1 (all optional for older/fake Cores)
+                cached: opt({ type: 'bool' }), reason: opt(NET_REASON), cause: opt(CAUSE), clockSuspect: opt({ type: 'bool' }),
+                lease: opt({ type: 'bool' }), dnsServers: opt({ type: 'int', min: 0, max: 8 }),
+                dnsSource: opt({ type: 'enum', values: ['lease', 'system'] }), leaseUpdated: opt(T.text(40)),
+                dnsError: opt(obj({ cause: CAUSE, at: T.EPOCH_MS })),
+                errors: opt(obj({ tmdb: opt(SERVICE_ERROR), images: opt(SERVICE_ERROR), parser: opt(SERVICE_ERROR), torrserver: opt(SERVICE_ERROR) })),
+                clock: opt(T.text(40)), clockBehind: opt({ type: 'bool' }), buildFloor: opt(T.text(10))
+            }),
+            runtime: opt(obj({ node: T.text(32), openssl: T.text(32) })),
             settings: obj({ loaded: { type: 'bool' }, error: opt(T.text(64)), tmdbKey: { type: 'bool' }, tmdbKeySource: opt({ type: 'enum', values: ['builtin', 'user', 'none'] }), tmdbKeyError: opt({ type: 'enum', values: ['invalid', 'unreadable'] }), parsers: { type: 'int', min: 0, max: 8 }, torrservers: { type: 'int', min: 0, max: 4 } }),
             storage: obj({ readOnly: { type: 'bool' }, bookmarks: { type: 'int', min: 0, max: 100000 }, history: { type: 'int', min: 0, max: 100000 }, progress: { type: 'int', min: 0, max: 100000 } }),
             cache: obj({ imageBytes: { type: 'int', min: 0, max: Number.MAX_SAFE_INTEGER }, jsonBytes: { type: 'int', min: 0, max: Number.MAX_SAFE_INTEGER }, maxBytes: { type: 'int', min: 0, max: Number.MAX_SAFE_INTEGER } }),
             player: obj({ ctl: { type: 'enum', values: ['connected', 'down', 'unknown'] } })
         })
+    },
+    'diag.net': {
+        summary: '1.1: resolve the TMDB API host like every request (uplink lease or system) and make one HTTPS request without a key',
+        args: { target: { type: 'enum', values: ['tmdb'], default: 'tmdb' } },
+        reply: obj({
+            target: { type: 'enum', values: ['tmdb'] },
+            dns: obj({ ok: { type: 'bool' }, ms: { type: 'int', min: 0, max: 600000 }, source: { type: 'enum', values: ['lease', 'system', 'literal'] },
+                addresses: { type: 'int', min: 0, max: 64 }, cause: opt(CAUSE) }),
+            https: obj({ ok: { type: 'bool' }, ms: { type: 'int', min: 0, max: 600000 }, status: opt({ type: 'int', min: 100, max: 599 }),
+                cause: opt(CAUSE), tls: opt({ type: 'bool' }) }),
+            clockSuspect: opt({ type: 'bool' })
+        }),
+        timeoutMs: 20000
     },
     'cache.clear': {
         summary: 'delete cached TMDB JSON and/or decoded images (FEATURE_PARITY §2 "Clear TMDB cache")',
@@ -330,7 +361,9 @@ const ALIASES = { 'progress.save': 'library.progress.save', 'progress.get': 'lib
 
 const EVENTS = {
     'settings.changed': obj({ keys: arr({ type: 'string', max: 64 }, 64), values: S.VALUES_SPEC }),
-    'net.state': obj({ state: NET_STATE, tmdb: NET_STATE, since: T.EPOCH_MS }),
+    // 1.1: cached = a TMDB answer was served from the cache since `since`; reason/cause/clockSuspect
+    // only while offline/degraded
+    'net.state': obj({ state: NET_STATE, tmdb: NET_STATE, since: T.EPOCH_MS, cached: opt({ type: 'bool' }), reason: opt(NET_REASON), cause: opt(CAUSE), clockSuspect: opt({ type: 'bool' }) }),
     'sources.partial': obj({
         searchId: T.REQ_ID,
         providerId: T.PROVIDER_ID,

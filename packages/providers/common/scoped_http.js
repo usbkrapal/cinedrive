@@ -101,7 +101,11 @@ function createScopedHttp(cfg) {
                 });
             } catch (err) {
                 const pe = fromTransport(err, curMethod + ' ' + U.redactUrl(target), providerId);
-                log('warn', 'provider request failed', { provider: providerId, url: U.redactUrl(target), code: pe.code, ms: Date.now() - started });
+                const f = { provider: providerId, url: U.redactUrl(target), code: pe.code, ms: Date.now() - started };
+                if (pe.causeCode) f.cause = pe.causeCode;
+                if (pe.tls) f.tls = true;
+                if (pe.dns) f.dns = true;
+                log('warn', 'provider request failed', f);
                 throw pe;
             }
             const status = res.status | 0;

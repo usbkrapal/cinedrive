@@ -6,7 +6,7 @@
 const cp = require('child_process'), fs = require('fs'), path = require('path');
 const tmp = require('../../../test/lib/tmp');
 
-const CONFIG = [
+const CONFIG_LINES = [
     '[req]',
     'distinguished_name = dn',
     'x509_extensions = v3',
@@ -15,15 +15,20 @@ const CONFIG = [
     'CN = 127.0.0.1',
     'O = cinedrive fake test server',
     '[v3]',
-    'subjectAltName = IP:127.0.0.1',
+    'subjectAltName = IP:127.0.0.1@DNS@',
     'basicConstraints = critical,CA:TRUE',
     'keyUsage = digitalSignature,keyEncipherment,keyCertSign',
     'extendedKeyUsage = serverAuth',
     ''
-].join('\n');
+];
 
-/** @returns {?{key: Buffer, cert: Buffer, dir: string}} */
-function makeFakeCert() {
+/**
+ * @param {string[]} [dnsNames] extra DNS names in subjectAltName (FIXTURE names such as fake-tls.test)
+ * @returns {?{key: Buffer, cert: Buffer, dir: string}}
+ */
+function makeFakeCert(dnsNames) {
+    const extra = (dnsNames || []).filter(n => /^[a-z0-9.-]+$/.test(n)).map(n => ',DNS:' + n).join('');
+    const CONFIG = CONFIG_LINES.join('\n').replace('@DNS@', extra);
     const dir = tmp.mkdtemp('cinedrive-fake-tls-');
     const cfg = path.join(dir, 'fake.cnf'), key = path.join(dir, 'fake_key.pem'), cert = path.join(dir, 'fake_cert.pem');
     fs.writeFileSync(cfg, CONFIG);

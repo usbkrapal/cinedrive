@@ -59,6 +59,7 @@ capping, a `MemAvailable` fetch pause, any car measurement.
 | `native/player/src/state.[ch]` | state enum, event enum, transition table (pure) |
 | `native/player/src/json.[ch]` | bounded strict JSON reader (UTF-8, depth 8, 32 members, 64 KiB, raw text of nested values) + writer |
 | `native/player/src/http.[ch]` | HTTP/1.1 Range client (URL parse without userinfo, Basic auth from fields, timeouts, abort) |
+| `native/player/src/dns.[ch]` | host names through the mgu-uplink lease's DNS servers (lease parse, UDP A query/answer, timeout, abort, small cache) |
 | `native/player/src/source.[ch]` | file / HTTP byte source with reconnect + backoff, used by the AVIO callbacks |
 | `native/player/src/mgvf.[ch]` | MGVF writer (header, slot/seq order, no symlinks, monotonic seq) |
 | `native/player/src/adts.[ch]` | AudioSpecificConfig parser, ADTS header builder |
@@ -112,6 +113,7 @@ cinedrive-playerd --socket /tmp/p.sock --ctl-socket /tmp/pc.sock --mgvf /dev/shm
 #          --mfx-lib P --va-lib P --va-drm-lib P --dri-node P --msdk-plugins-cfg P
 #          --vq-max-ms N --vq-max-bytes N --buffer-ms N --audio-chunk-ms N --audio-max-bytes N
 #          --net-retry-ms N --suspend-timeout-ms N --orphan-ms N --threads N --idle-close-ms N
+#          --dns-lease PATH (default /run/mgu-uplink/lease.json; "" = system resolver only)
 # numbers are parsed strictly (whole value, range-checked: e.g. --peer-uid 0..2^31-2, --threads 1..8,
 # --orphan-ms / --suspend-timeout-ms 0..86400000); a bad value exits 2 (no atol: "abc" is not uid 0)
 ```
@@ -175,10 +177,31 @@ player does exactly that instead of FFmpeg's `http` protocol (no ADR deviation n
   A connection closed before the end of a 206 or of a 200 with `Content-Length` is a dropped link
   (retry). A 200 **without** `Content-Length` that closes early cannot be told from the end of the
   file and is taken as the end (gap; TorrServer sends `Content-Length`, API_COMPATIBILITY §1.4).
-- DNS: `getaddrinfo` runs in a detached helper thread with a 10 s timeout; the caller waits in
-  100 ms slices and gives up on abort (stop, new open, suspend timeout, orphan stop) or timeout
-  (retriable `network` path). At most 4 lookups may be outstanding; a stuck one is abandoned and
-  frees itself when it returns. So a hung resolver never blocks the control socket.
+- DNS (lease DNS added after 0.1.1): the stream URL carries the user's TorrServer address as Core
+  has it, so a TorrServer set by **host name** is looked up by the player itself (uid 3942). On the
+  head unit the system resolver (`/etc/resolv.conf` → 127.0.0.1) answers no internet names;
+  mgu-uplink routes our uid but leaves name lookup to each process, through the `dns` servers of
+  `/run/mgu-uplink/lease.json` (mgu-uplink README; same model as Core, ADR-0027). So, for a name
+  that is not an IP literal or `localhost`/`*.localhost`:
+  1. `src/dns.c` reads the lease file again on every lookup (it changes with every Wi-Fi/phone
+     switch; at most 16 KiB): `dns` entries `"a.b.c.d"` or `"a.b.c.d:port"`, up to 4, IPv4 only
+     (the uplink lets only IPv4 out; IPv6 entries are skipped).
+  2. With servers: an A query over UDP (RFC 1035, RD, random id, connected socket so only the
+     server's answers arrive; a reply with another id or question is ignored), each server in turn
+     (1.5 s, then a second round at 3 s), within 3/4 of the 10 s DNS budget, abort checked every
+     100 ms. CNAME chains inside the answer are followed (up to 8). NXDOMAIN or no A record is an
+     answer. The addresses are tried in order (connect timeout each); the request keeps the name in
+     `Host`. The answer is cached (one entry, TTL clamped to 5..300 s, dropped when the lease's
+     servers change), so a seek's reconnect does not ask again.
+  3. Lease servers give no address: logged (host only) and the system resolver gets the rest of the
+     budget. No lease file, or no usable server in it (desk, Docker, `--dns-lease ""`): the system
+     resolver as before.
+  The system resolver: `getaddrinfo` runs in a detached helper thread with a 10 s timeout; the
+  caller waits in 100 ms slices and gives up on abort (stop, new open, suspend timeout, orphan stop)
+  or timeout (retriable `network` path). At most 4 lookups may be outstanding; a stuck one is
+  abandoned and frees itself when it returns. So a hung resolver never blocks the control socket.
+  Nothing else in the player resolves names or fetches anything: no subtitles, no https, no
+  redirects (see "Not done" below).
 - Retry schedule 1, 2, 4, 8 s, then every 15 s within `--net-retry-ms` (120 s default, PLAYER_RESEARCH
   §5.6); then `network` (retriable). While retrying, the `flags.reconnecting` bit is set; if the
   queue runs dry the state becomes `Reconnecting`.
@@ -451,6 +474,27 @@ components present. Binary 3 844 312 bytes, SHA-256 `8df23bde…c2ca8ede` (after
 the first build was `d00c0357…d355d486`). The packaging audit
 `python3 -I release/elf_audit.py program dist/cinedrive-playerd-x86_64` accepts it (exit 0).
 
+**Lease DNS** (2026-12-06, after adding `src/dns.c`):
+
+- Dev build `sh native/player/test/run_docker.sh`: ctest `100% tests passed, 0 tests failed out of
+  6` (new `dns`: lease parsing, query/response wire format incl. CNAME chains, loops, forward
+  pointers, every truncation; FAKE loopback DNS servers: dead/SERVFAIL/silent servers skipped,
+  a reply with another id ignored, NXDOMAIN final, overall timeout, abort within 300 ms, lease
+  re-read with a cache dropped on a server change); `integration: pass 34, fail 0 (158.2s)`. New
+  integration test `lease_dns_resolves_stream_host`: a FAKE lease (pretty-printed, an IPv6 entry
+  first) and a FAKE DNS server; the stream host is `media.fixture-slow-dns.invalid`, on which the
+  LD_PRELOAD shim's `getaddrinfo` would hang for 30 s, and plays in 0.12 s (so the system resolver
+  is not touched); `Host` keeps the name; a seek reconnect uses the cached answer; an unknown name
+  ends in the retriable `network` error with the lease miss logged; the log holds no path/query.
+- `CD_PLAYER_SANITIZE=1`: ctest 6/6, `integration: pass 34, fail 0 (161.7s)`.
+- Release build: unit tests 6/6 with gcc 7.5 (`test_dns: 79 checks, 0 failed`), audit `PASS`
+  (max `GLIBC_2.17`, NEEDED unchanged), binary 3853032 bytes, SHA-256 `9e5fc124…c4164033`.
+- `test_release.sh`: Debian 12 `integration: pass 34, fail 0 (152.3s)`; Ubuntu 18.04 (glibc 2.27,
+  no shims; the lease test then uses `media.fixture-lease.invalid`) `integration: pass 34, fail 0
+  (123.1s)`. `sh tests/e2e/run_docker.sh` with this binary: `e2e: pass 19, fail 0`.
+- Not on a car: that uid 3942 may read `/run/mgu-uplink/lease.json` and send UDP to its servers is
+  from the mgu-uplink README, not measured.
+
 **Release binary under test** `sh native/player/release/test_release.sh`:
 
 - Debian 12 dev image with the FAKE MSDK and slow-DNS shims: `integration: pass 32, fail 0 (148.5s)`.
@@ -501,7 +545,8 @@ unit (glibc 2.27, loader path); everything about MSDK/VA-API (library ABI, HEVC 
 access for the player uid, real `DecodeFrameAsync` behaviour: the loop was only run against
 `fake_msdk.c`); software decode CPU on Apollo Lake; the renderer accepting our MGVF file
 (owner/mode U-V4); the MediaPlayer playing our ADTS files, their rotation gap and the clock path;
-end-to-end A/V offset; memory on the unit; network behaviour through mgu-uplink.
+end-to-end A/V offset; memory on the unit; network behaviour through mgu-uplink, including the
+lease DNS path (§4.1: lease file readable by uid 3942, UDP to the lease's servers allowed).
 
 Gaps:
 

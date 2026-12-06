@@ -104,7 +104,8 @@ function createProviderRegistry(deps) {
     function status(e, role, ok, err, r, started) {
         return { providerId: e.adapter.id, configId: e.cfg.id, role: role, ok: ok, code: err ? err.code : null,
             message: err ? err.message : null, count: r ? r.results.length : 0, warnings: r ? r.warnings : [],
-            ms: now() - started, meta: r ? r.meta : null };
+            ms: now() - started, meta: r ? r.meta : null,
+            cause: err && err.causeCode ? err.causeCode : null, tls: !!(err && err.tls), dns: !!(err && err.dns) };
     }
 
     async function withFailover(primary, query, signal, onPartial) {

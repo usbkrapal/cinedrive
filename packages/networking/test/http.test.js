@@ -271,6 +271,18 @@ describe('networking/http: retry', () => {
         const rs = await Promise.all([client.request({ url: a.origin + '/echo', method: 'POST', body: '1' }), client.request({ url: a.origin + '/echo', method: 'POST', body: '2' })]);
         rs.forEach(r => assert.strictEqual(JSON.parse(r.body.toString()).headers['x-default'], 'd'));
     });
+
+    it('createHttpClient: a call with retry: false makes one attempt (the client still retries others)', async () => {
+        const client = H.createHttpClient({ concurrency: 2, retry: { retries: 3, baseMs: 1, random: () => 0 } });
+        a.flaky = 0;
+        const one = await client.request({ url: a.origin + '/flaky', retry: false });
+        assert.strictEqual(one.status, 503);
+        assert.strictEqual(a.flaky, 1, 'one attempt only');
+        a.flaky = 0;
+        const many = await client.request({ url: a.origin + '/flaky' });
+        assert.strictEqual(many.status, 200);
+        assert.strictEqual(a.flaky, 3);
+    });
 });
 
 describe('networking/http: stream with Range', () => {

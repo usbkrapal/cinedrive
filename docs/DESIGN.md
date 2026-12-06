@@ -45,7 +45,7 @@ components:
   button-secondary: { backgroundColor: "{colors.surface-high}", textColor: "{colors.text}", typography: "{typography.body-strong}", rounded: "{rounded.pill}", padding: "0 32px", height: "88px" }
   button-secondary-focused: { backgroundColor: "{colors.outline}", textColor: "{colors.text}" }
   rail-item: { textColor: "{colors.text-dim}", typography: "{typography.body}", rounded: "{rounded.md}", padding: "0 16px", height: "72-88px" }
-  rail-item-selected: { backgroundColor: "{colors.accent-tint}", textColor: "{colors.accent-hi}", typography: "{typography.body-strong}" }
+  rail-item-selected: { backgroundColor: "#3166B5", textColor: "{colors.text}", typography: "{typography.body-strong}" }   # kit.SELECTED (focused: #356DBD)
   list-row: { backgroundColor: "{colors.surface-high}", textColor: "{colors.text}", typography: "{typography.body}", rounded: "{rounded.md}", padding: "8px 24px", height: "88px" }
   poster-card: { backgroundColor: "{colors.surface-raised}", rounded: "{rounded.md}", width: "2:3 of height" }
   badge: { typography: "{typography.secondary}", rounded: "{rounded.sm}", padding: "4px 12px" }
@@ -117,9 +117,10 @@ accent accentTint/accentHi, neutral surfaceHigh/textDim.
 
 Badges: ok 5.90, warn 7.38, bad 4.95, accent 6.48, neutral 5.88. Text over the scrim with the worst picture
 under it (white): text 12.87, textDim 4.97 (it was 4.04 with the old 80 % scrim; raised to alpha 0xDB = 85.9 %
-in this review). Rail selection (non-text): accentTint on surface 1.27, accentTintHi on surfaceHigh 1.42, the
-selected label accentHi against an unselected textDim label 1.24: **below the 3:1 of WCAG 1.4.11**; the cue
-is carried by hue, the bold weight and the fill together (see §10, open).
+in this review). Rail and Settings-category selection (non-text, WCAG 1.4.11): the app's own selection fill
+`kit.SELECTED` #3166B5 on surface 3.25 and on bg 3.49, focused #356DBD 3.58 / 3.84; the white bold label on
+them 5.29 / 4.80 (tests in `design_review.test.js`). Until the 0.1.2 work the rail used accentTint (1.27 on
+surface, below 3:1).
 
 Rules that follow from the table:
 
@@ -191,7 +192,8 @@ choiceRow, chipRows, buttonRow, messageBox, dialog).
 |---|---|---|
 | default | variant fill (primary accent, secondary surfaceHigh, rail none, card none) | label bodyStrong |
 | focused | **focus ring**: 4 px accentHi, 4 px outside the target (on poster cards: around the poster only, U-18); fill lightens (primary → accentHi, secondary → outline, rail → surfaceHigh) | always ring + fill change; focus never acts |
-| selected | chips / seasons / radio rows: accent fill with bg text and «●»; rail section: accentTint fill, bold accentHi label; settings category: surfaceRaised fill, accentHi label | selection is never colour alone: fill + weight or the «●/○» mark |
+| selected | chips / seasons: accent fill with bg text; radio rows: accent fill with a drawn radio (`kit.radio`: ring, ring with dot); rail section and settings category: `kit.SELECTED` fill (≥ 3:1), bold white label | selection is never colour alone: fill + weight or the radio mark |
+| disabled | `kit.button({disabled})`: no fill, 2 px outline border, textDisabled label; not focusable | must not look like an enabled button |
 | pressed | the action runs on release; screens change in the next frame | no press animation (frame budget, restraint) |
 | disabled | `disabled: true`: not focusable, label and value textDim | file picker non-video files; settings while moving show a note instead; rail sections locked while moving: label textDisabled, still focusable, a press shows «Во время движения недоступно» |
 | loading | Skeleton boxes in the final layout (rows, hero, episodes), «Загрузка…» message on whole-screen loads, Sources «Ищем…» with the count | no spinners (no animation) |
@@ -266,6 +268,13 @@ from the op-stream tests). Fixed in this review (tests in `design_review.test.js
 | 14 | (QA) Pressing «Порядок» before the first result: focus then jumped to `src:0` (next press starts a source) | the press makes the focus the user's own |
 | 15 | (QA) Rail highlight fell back to «Главная» when a deep chain evicted the section screen | `fromSection` on screens opened by `app.open` |
 | 16 | (QA) While moving, the highlighted «Поиск» looked usable but only showed a toast | locked sections in textDisabled while moving |
+| 17 | Rail selection tint below 3:1 (non-text) | `kit.SELECTED` fill #3166B5 / focused #356DBD, white bold label |
+| 18 | Settings categories had a weaker selection than the rail | same `kit.SELECTED` fill |
+| 19 | «○» read like a Latin «O» before «Только звук» | drawn radio (36 px ring, 18 px dot), textDim ring when off |
+| 20 | Settings title clipped when the category list scrolled | title above the category ScrollView |
+| 21 | Disabled buttons («Выше» on the first parser) looked enabled | `kit.button`: no fill, outline, textDisabled |
+| 22 | (car, 0.1.1) Editors focused the rail «Главная»; the parser editor's buttons were under the 638 px edge | initialFocus on the first field; buttons in the title row |
+| 23 | (car, 0.1.1) «Проверка: Сервер недоступен» cut at the pane's right edge, no cause | own line under the buttons, 2 lines, cause words + code (contract 1.1) |
 
 Open (not fixed; proposals):
 
@@ -273,14 +282,7 @@ Open (not fixed; proposals):
   neutral tone would vanish on the focused row instead.
 - Settings: tilting right from a category does not enter the pane (controller only; touch works). Needs a
   focus-engine look (packages/ui/focus.js «left/right only reach rects that overlap»).
-- The settings category column has no selection fill as strong as the rail's; consider accentTint there too.
 - Poster captions at 119 px width truncate most titles («The Gen…»); the hero and Details carry the full title.
 - Search chip «Всё» vs Browse chip «Все»: both correct Russian, but one word would be calmer.
 - Wizard shows an unset TMDB key in accentHi, Settings in warning; align when the wizard is next touched.
-- Rail selection tint is below 3:1 as a non-text cue (accentTint on surface 1.27; §2). A tint strong enough for
-  3:1 against surface would drop accentHi text on it below 4.5:1, so a fix needs a second cue or a new label
-  colour; **unverified on a car** (sunlight).
-- «○» at body size in Settings → «Режим вождения» reads much like a Latin «O» before «Только звук»; a heavier
-  ring or a smaller mark would read better (screen_settings.js, not in this review's files).
-- The Settings title «Настройки» is clipped at the top of the layer in 08 (category column scroll); was worse
-  before, still open (screen_settings.js).
+- The new selection fill (#17-18) is **unverified on a car** (sunlight).

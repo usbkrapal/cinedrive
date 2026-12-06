@@ -50,6 +50,9 @@ int cd_http_open(cd_http *h, int64_t off);
 /* Resolves host:port with a timeout (helper thread; abandoned on timeout or abort, so a hung DNS
  * lookup never blocks the caller). 0 and *res, or CD_HTTP_E_NET / CD_HTTP_E_ABORT. */
 int cd_http_resolve(const char *host, const char *port, int timeout_ms, volatile int *abort, struct addrinfo **res);
+/* 0 for IP literals and localhost (the system resolver, no DNS server needed), else 1: the name is
+ * looked up through the mgu-uplink lease's DNS servers first (dns.h), then the system resolver. */
+int cd_http_needs_dns(const char *host);
 /* Reads body bytes: >0 count, 0 end of body, <0 error code above. */
 long cd_http_read(cd_http *h, uint8_t *dst, size_t n);
 void cd_http_close(cd_http *h);

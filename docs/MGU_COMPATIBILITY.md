@@ -450,6 +450,20 @@ come from mgu-deploy, which we do not have. Notes:
   it to `state/internet-uids`. VERIFIED.
   - **Consequence:** every process of ours that talks to the user's parsers or TorrServer, or to TMDB,
     must run under a registered non-root uid. INFERRED.
+  - **No system resolver through the uplink (found in the first car test of 0.1.1).** mgu-uplink
+    routes the registered uids but does not provide name resolution: the unit's `/etc/resolv.conf`
+    (reportedly `127.0.0.1`) does not answer internet names. Allowed processes must resolve names
+    themselves through the `dns` servers in `/run/mgu-uplink/lease.json` (mgu-store
+    `native/mgu-uplink/README.md`; the file is `0644` in a `0755` folder, present only while online,
+    rewritten on every Wi-Fi or hotspot change, `dns` entries `ip` or `ip:port`). Only IPv4 leaves
+    through the uplink (nft allows `nfproto ipv4`). Peers do this on Node 8 in real cars: RideTube
+    `uplinkLookup` (`native/jap-ridetube-d/ytd.js`), mgu-media-client `apps/media/dns.js`,
+    mgu-updater `fetch.js` `lookupVia`. CINEDRIVE: Core `packages/networking/uplink_dns.js` and the
+    player `native/player/src/dns.c` (ADR-0027). Symptom in 0.1.1: TorrServer by IP address worked,
+    TMDB and parsers by host name showed «Сервер недоступен».
+    **Car status:** the root cause is INFERRED from the README and the symptom; CINEDRIVE has not
+    measured the lease or the resolver on a car, and the 0.1.2 fix is UNVERIFIED ON CAR. Also
+    unverified: that uids 3941 and 3942 can read the lease file and send UDP to its DNS servers.
   - **UNKNOWN:** whether the uplink is needed at all when the car is on the user's home Wi-Fi via the
     Store's uplink, versus a LAN-only TorrServer. The head unit has **no internet route of its own**;
     BMW traffic goes through the TCB (`IA/README.md` §4.7).

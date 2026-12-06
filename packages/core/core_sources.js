@@ -18,6 +18,7 @@ const { createCancelSource } = require('../networking/cancel_token');
 const { ipcError } = require('../ipc/ipc_server');
 const E = require('../selection/selection_engine');
 const api = require('../core_api/schemas');
+const { networkKind } = require('./core_errors');
 const logSilent = require('../log/log').silent;
 
 const MAX_RECORDS = 2000;
@@ -63,6 +64,9 @@ function createSources(opts) {
     const records = new Map();
     const clock = opts.clock || Date.now;
 
+    // provider lines (redacted URLs only, scoped_http) into Core's log
+    const providerLog = (lvl, msg, f) => { const fn = log[lvl] || log.debug; fn.call(log, msg, f); };
+
     function mode() {
         // `sources.mode` is not in contract v1 (requested); until then the engine runs in 'auto'
         const m = Object.prototype.hasOwnProperty.call(api.SETTINGS, 'sources.mode') ? settings.value('sources.mode') : 'auto';
@@ -80,7 +84,7 @@ function createSources(opts) {
         if (s.ok) { st.status = s.count > 0 ? 'ok' : 'empty'; delete st.error; return; }
         if (s.code === 'TIMEOUT') st.status = 'timeout';
         else if (s.code === 'CANCELED') st.status = 'canceled';
-        else { st.status = 'error'; st.error = ERR[s.code] || 'upstream'; }
+        else { st.status = 'error'; st.error = s.code === 'NETWORK' ? networkKind(s) : (ERR[s.code] || 'upstream'); }
     }
 
     async function find(a, ctx) {
@@ -89,7 +93,7 @@ function createSources(opts) {
         if (!parsers.length) throw ipcError('not_configured', 'parsers');
         const info = await catalog.titleInfo(a.tmdbType, a.tmdbId, ctx.signal);
         const timeoutMs = (settings.value('parser.timeoutS') || 15) * 1000;
-        const registry = createProviderRegistry({ http: http, log: (lvl, msg, f) => { const fn = log[lvl] || log.debug; fn.call(log, msg, f); } });
+        const registry = createProviderRegistry({ http: http, log: providerLog });
         try {
             registry.configure(parsers.map(p => ({ id: p.entryId, type: p.type, baseUrl: p.url, apiKey: p.apiKey || '', enabled: true, priority: p.priority, timeoutMs: timeoutMs })));
         } catch (e) { throw ipcError('not_configured', 'parsers'); }
@@ -192,7 +196,7 @@ function createSources(opts) {
         },
         /** settings.test kind parser */
         probe: async (entry, signal) => {
-            const registry = createProviderRegistry({ http: http });
+            const registry = createProviderRegistry({ http: http, log: providerLog });
             registry.configure([{ id: entry.entryId, type: entry.type, baseUrl: entry.url, apiKey: entry.apiKey || '', enabled: true, timeoutMs: 15000 }]);
             const started = clock();
             const r = await registry.probe(entry.entryId, { signal: signal });

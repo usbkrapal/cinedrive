@@ -90,7 +90,11 @@ your own parser and your own TorrServer.
   аппаратное декодирование (MSDK проверено только против заглушки; программное декодирование H.264
   может не справляться с нагрузкой процессора), датчик стоянки.
 - HEVC и разрешение выше 1080p ограничены; звук AC3/DTS может не воспроизводиться.
-- Интернет для сервиса идёт только через mgu-uplink (uid сервиса 3941 и 3942).
+- Интернет для сервиса идёт только через mgu-uplink (uid сервиса 3941 и 3942). У mgu-uplink нет
+  своего DNS: в 0.1.1 имена TMDB и парсеров на машине не находились (работали только IP-адреса).
+  В 0.1.2 имена ищутся через DNS-серверы mgu-uplink; **на автомобиле не проверено**. Если
+  «Проверить» всё ещё пишет про DNS, убедитесь, что mgu-uplink в сети, или укажите парсер и
+  TorrServer по IP-адресу.
 - Неожиданное падение приложения стирает его папку на устройстве (правило MainApp); поэтому всё
   важное хранится в сервисе.
 
@@ -108,7 +112,7 @@ your own parser and your own TorrServer.
 
 ### Install
 
-1. Once the first release is published (there is none yet), add in MGU Store the source **`usbkrapal/cinedrive`** as **Releases** (the repository's GitHub
+1. In MGU Store add the source **`usbkrapal/cinedrive`** as **Releases** (the repository's GitHub
    Releases). Keep the official Store source: it provides mgu-uplink, mgu-render and
    mgu-deploy.
 2. Install **CINEDRIVE**. The Store installs the `cinedrive-d` tool and the platform components.
@@ -161,7 +165,11 @@ Remove **CINEDRIVE** in the Store, then **cinedrive-d** if nothing else needs it
   sync (no automatic run checks audio at all), hardware decode (MSDK was only tested against a fake;
   software H.264 may exceed the CPU budget), the park-gate signals.
 - HEVC and above-1080p are gated; AC3/DTS audio may not play.
-- The service reaches the internet only through mgu-uplink (service uids 3941 and 3942).
+- The service reaches the internet only through mgu-uplink (service uids 3941 and 3942). mgu-uplink
+  provides no name resolver, so 0.1.1 could not resolve TMDB and parser host names on the car (only
+  IP addresses worked). 0.1.2 resolves names through the uplink's lease DNS; **not verified on a
+  car**. If «Проверить» still shows «DNS», check that mgu-uplink is online, or enter parser and
+  TorrServer by IP address.
 - An unexpected app crash wipes the app folder on the unit (MainApp rule); durable data lives in
   the service.
 

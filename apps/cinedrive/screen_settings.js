@@ -50,9 +50,9 @@ function settingsScreen(app, args) {
     }
     function test(kind, entryId) {
         const k = kind + ':' + (entryId || '');
-        m.tests[k] = app.t('settings.test.running');
+        m.tests[k] = { text: app.t('settings.test.running'), ok: null };
         refresh();
-        SM.runTest(app, kind, entryId).then(s => { m.tests[k] = s; refresh(); });
+        SM.runTestResult(app, kind, entryId).then(r => { m.tests[k] = r; refresh(); });
     }
     function onOff(b) { return app.t(b ? 'common.on' : 'common.off'); }
 
@@ -72,6 +72,8 @@ function settingsScreen(app, args) {
         const stored = v('tmdb.key');
         if (stored && stored.set) p.add(kit.choiceRow(ctx, 'set:tmdb:clearKey', app.t('settings.tmdbClearStored'), app.t('common.set'), guard(() => set({ 'tmdb.key': '' }))));
         p.add(testRow(ctx, 'tmdb', null));
+        const tl = testLine(ctx, 'tmdb', null, paneW(ctx));
+        if (tl) p.add(tl);
         ['tmdb.apiBase', 'tmdb.imageBase'].forEach(k => {
             const cur = v(k);
             p.add(kit.choiceRow(ctx, 'set:' + k, app.t(k === 'tmdb.apiBase' ? 'settings.tmdbApiBase' : 'settings.tmdbImageBase'), cur ? SM.hostOf(cur) : app.t('settings.officialHost'), guard(() => keyboard(app.t(k === 'tmdb.apiBase' ? 'settings.tmdbApiBase' : 'settings.tmdbImageBase'), cur, 'url', val => {
@@ -82,10 +84,17 @@ function settingsScreen(app, args) {
     }
     function testRow(ctx, kind, entryId) {
         const t = ctx.theme, k = kind + ':' + (entryId || '');
-        const r = ui.Row({ key: 'set:test:' + k, gap: t.space(2), align: 'center' });
-        r.add(ui.Button({ key: 'set:testbtn:' + k, label: app.t('common.test'), variant: 'secondary', onPress: () => test(kind, entryId) }, t));
-        if (m.tests[k]) r.add(ui.Text({ key: 'set:testres:' + k, text: m.tests[k], style: t.type.secondary, color: /^Работает|^Works/.test(m.tests[k]) ? t.colors.success : t.colors.textDim, width: paneW(ctx) - 300 }));
-        return r;
+        return ui.Row({ key: 'set:test:' + k, gap: t.space(2), align: 'center' })
+            .add(ui.Button({ key: 'set:testbtn:' + k, label: app.t('common.test'), variant: 'secondary', onPress: () => test(kind, entryId) }, t));
+    }
+    /**
+     * The result of «Проверить» on its own line under the row, the full width of the box, wrapped to two
+     * lines (it was cut at the pane's right edge on the car beside four buttons). null before a test.
+     */
+    function testLine(ctx, kind, entryId, width) {
+        const t = ctx.theme, k = kind + ':' + (entryId || ''), r = m.tests[k];
+        if (!r) return null;
+        return ui.Text({ key: 'set:testres:' + k, text: r.text, style: t.type.secondary, color: r.ok === true ? t.colors.success : r.ok === false ? t.colors.warning : t.colors.textDim, maxLines: 2, width: width });
     }
     function moveParser(list, i, d) {
         const a = list.map(SM.writable), j = i + d;
@@ -102,10 +111,12 @@ function settingsScreen(app, args) {
             box.add(kit.choiceRow(ctx, 'set:p' + i + ':edit', (it.name || it.type) + ' · ' + it.type + ' · ' + SM.hostOf(it.url), onOff(it.enabled), guard(() => app.open('editParser', { item: it }))));
             const r = ui.Row({ key: 'set:p' + i + ':btns', gap: t.space(1.5), align: 'center', focusScope: 'set:p' + i + ':btns' });
             r.add(ui.Button({ key: 'set:p' + i + ':toggle', label: app.t(it.enabled ? 'common.off' : 'common.on'), variant: 'secondary', onPress: guard(() => set({ parsers: list.map(x => (x.entryId === it.entryId ? Object.assign(SM.writable(x), { enabled: !x.enabled }) : SM.writable(x))) })) }, t));
-            r.add(ui.Button({ key: 'set:p' + i + ':up', label: app.t('settings.parser.up'), variant: 'secondary', disabled: i === 0, onPress: guard(() => moveParser(list, i, -1)) }, t));
-            r.add(ui.Button({ key: 'set:p' + i + ':down', label: app.t('settings.parser.down'), variant: 'secondary', disabled: i === list.length - 1, onPress: guard(() => moveParser(list, i, 1)) }, t));
+            r.add(kit.button(ctx, { key: 'set:p' + i + ':up', label: app.t('settings.parser.up'), disabled: i === 0, onPress: guard(() => moveParser(list, i, -1)) }));
+            r.add(kit.button(ctx, { key: 'set:p' + i + ':down', label: app.t('settings.parser.down'), disabled: i === list.length - 1, onPress: guard(() => moveParser(list, i, 1)) }));
             r.add(testRow(ctx, 'parser', it.entryId));
             box.add(r);
+            const tl = testLine(ctx, 'parser', it.entryId, paneW(ctx) - 2 * t.space(1.5));
+            if (tl) box.add(tl);
             p.add(box);
         });
         if (list.length < 8) p.add(ui.Button({ key: 'set:parsers:add', label: app.t('settings.parsers.add'), variant: 'primary', alignSelf: 'start', onPress: guard(() => app.open('editParser', { item: null })) }, t));
@@ -122,6 +133,8 @@ function settingsScreen(app, args) {
             if (!it.primary) r.add(ui.Button({ key: 'set:t' + i + ':primary', label: app.t('settings.ts.makePrimary'), variant: 'secondary', onPress: guard(() => set({ torrservers: list.map(x => Object.assign(SM.writable(x), { primary: x.entryId === it.entryId })) })) }, t));
             r.add(testRow(ctx, 'torrserver', it.entryId));
             box.add(r);
+            const tl = testLine(ctx, 'torrserver', it.entryId, paneW(ctx) - 2 * t.space(1.5));
+            if (tl) box.add(tl);
             p.add(box);
         });
         if (list.length < 4) p.add(ui.Button({ key: 'set:ts:add', label: app.t('settings.ts.add'), variant: 'primary', alignSelf: 'start', onPress: guard(() => app.open('editTs', { item: null })) }, t));
@@ -150,7 +163,10 @@ function settingsScreen(app, args) {
         [['pause', 'settings.drive.pauseHint'], ['audioOnly', 'settings.drive.audioHint'], ['videoForPassengers', 'settings.drive.vimHint']].forEach(x => {
             const on = mode === x[0];
             const b = ui.Button({ key: 'set:drive:' + x[0], variant: on ? 'primary' : 'secondary', radius: t.radius.md, direction: 'column', align: 'start', justify: 'center', padding: [t.space(1), t.space(3)], gap: 2, onPress: x[0] === 'pause' ? () => setMode('pause') : guard(() => setMode(x[0])) }, t);
-            b.add(ui.Text({ key: 'set:drive:' + x[0] + ':l', text: (on ? '● ' : '○ ') + app.t('settings.drive.' + x[0]), style: t.type.body, color: on ? t.colors.bg : t.colors.text }));
+            // a drawn radio mark (ring / ring with dot), not the «○» glyph that read like a Latin «O»
+            b.add(ui.Row({ key: 'set:drive:' + x[0] + ':head', gap: t.space(2), align: 'center' }).add(
+                kit.radio(ctx, 'set:drive:' + x[0] + ':radio', on, on ? t.colors.bg : t.colors.textDim),
+                ui.Text({ key: 'set:drive:' + x[0] + ':l', text: app.t('settings.drive.' + x[0]), style: t.type.body, color: on ? t.colors.bg : t.colors.text })));
             b.add(ui.Text({ key: 'set:drive:' + x[0] + ':h', text: app.t(x[1]), style: t.type.secondary, color: on ? t.colors.bg : t.colors.textDim }));
             p.add(b);
         });
@@ -164,6 +180,14 @@ function settingsScreen(app, args) {
     }
     function network(ctx, p) {
         p.add(kit.choiceRow(ctx, 'set:net:state', app.t('settings.network.state', { v: app.t('settings.net.' + (app.net.state || 'unknown')) }), 'TMDB: ' + app.t('settings.net.' + (app.net.tmdb || 'unknown')), () => {}));
+        // contract 1.1: why it is offline (DNS / TLS / ...), the low-level code and what to check
+        const why = kit.netBannerText(app, app.net);
+        if (why) {
+            const n = app.net, extra = [];
+            if (n.cause && /^[A-Z0-9_]{1,40}$/.test(n.cause)) extra.push(app.t('settings.test.code', { c: n.cause }));
+            if (n.reason === 'dns') extra.push(app.t('net.dnsHint'));
+            p.add(kit.para(ctx, 'set:net:why', why + (extra.length ? ' · ' + extra.join(' · ') : ''), { width: paneW(ctx), color: ctx.theme.colors.warning, style: ctx.theme.type.secondary, maxLines: 2 }));
+        }
         p.add(kit.choiceRow(ctx, 'set:net:timeout', app.t('settings.parserTimeout', { n: v('parser.timeoutS') }), '', guard(() => set({ 'parser.timeoutS': SM.cycle('parser.timeoutS', v('parser.timeoutS')) }))));
     }
     function cache(ctx, p) {
@@ -194,14 +218,20 @@ function settingsScreen(app, args) {
     scr.build = function (ctx) {
         const t = ctx.theme;
         const body = ui.Row({ key: 'set:body', grow: 1, align: 'stretch' });
-        const cats = ui.ScrollView({ key: 'set:cats', direction: 'y', width: catW(ctx), padding: [t.space(3), t.space(2)], gap: t.space(1), align: 'stretch', focusScope: 'set:cats', background: t.colors.bg });
-        cats.add(ui.Text({ key: 'set:title', text: app.t('settings.title'), style: t.type.section, color: t.colors.text }));
-        CATS.forEach(c => cats.add(ui.Button({ key: 'set:cat:' + c, label: app.t('settings.cat.' + c), variant: 'rail', background: m.cat === c ? t.colors.surfaceRaised : undefined, labelColor: m.cat === c ? t.colors.accentHi : t.colors.text, padding: [0, t.space(2)], onPress: () => { m.cat = c; m.dialog = null; refresh(); } }, t)));
+        // the title stays above the category list: scrolling to «О программе» no longer cuts it at the top
+        const catCol = ui.Column({ key: 'set:catcol', width: catW(ctx), align: 'stretch', background: t.colors.bg, padding: [t.space(2), 0, 0, 0] });
+        catCol.add(ui.Container({ key: 'set:titlebox', padding: [0, t.space(2)] }).add(ui.Text({ key: 'set:title', text: app.t('settings.title'), style: t.type.section, color: t.colors.text })));
+        const cats = ui.ScrollView({ key: 'set:cats', direction: 'y', grow: 1, padding: [t.space(1), t.space(2), t.space(2), t.space(2)], gap: t.space(1), align: 'stretch', focusScope: 'set:cats' });
+        CATS.forEach(c => {
+            const on = m.cat === c;
+            cats.add(ui.Button({ key: 'set:cat:' + c, label: app.t('settings.cat.' + c), variant: 'rail', background: on ? kit.SELECTED.fill : undefined, focusBackground: on ? kit.SELECTED.focusFill : undefined, labelColor: on ? t.colors.text : t.colors.textDim, padding: [0, t.space(2)], onPress: () => { m.cat = c; m.dialog = null; refresh(); } }, t));
+        });
+        catCol.add(cats);
         const pane = kit.page(ctx, 'set:pane', { gap: t.space(1.5), props: { focusScope: 'set:pane' } });
         pane.add(kit.heading(ctx, 'set:pane:title', app.t('settings.cat.' + m.cat), t.type.bodyStrong));
         if (!app.settings && m.cat !== 'about' && m.cat !== 'diag') pane.add(kit.para(ctx, 'set:loading', app.core.up ? app.t('common.loading') : app.t('core.down')));
         else PANES[m.cat](ctx, pane);
-        body.add(cats, pane);
+        body.add(catCol, pane);
         const layers = [];
         if (m.dialog === 'audioWarn') layers.push(kit.dialog(ctx, 'set:dlg', app.t('settings.drive.audioOnly'), app.t('settings.drive.audioWarn'), [
             { key: 'set:dlg:ok', label: app.t('settings.drive.audioConfirm'), variant: 'primary', onPress: guard(() => { m.dialog = null; set({ 'playback.drivingMode': 'audioOnly' }); }) },
@@ -220,7 +250,8 @@ function entryEditor(app, kind, args) {
     const orig = args.item;
     const e = orig ? SM.writable(orig) : (isP ? { entryId: SM.newEntryId('p'), type: 'jacred', name: '', url: '', enabled: true, priority: 0 } : { entryId: SM.newEntryId('ts'), name: '', url: '', user: '', primary: false });
     let secret;                    // undefined: keep; string: new value ('' clears)
-    const scr = { id: 'edit:' + kind, initialFocus: null };
+    // focus starts on the first field, not on the rail («Главная») as before
+    const scr = { id: 'edit:' + kind, initialFocus: isP ? 'ed:type' : 'ed:name' };
     const refresh = () => app.host.refresh(scr);
     // ADR-0020: no settings changes while moving; an editor left open when the car starts shows a note
     const onDrive = () => refresh();
@@ -259,8 +290,15 @@ function entryEditor(app, kind, args) {
     scr.setSecret = s => { secret = s; };
     scr.save = saveEntry;
     scr.build = function (ctx) {
-        const t = ctx.theme, pg = kit.page(ctx, 'ed:page', { gap: t.space(1.5) });
-        pg.add(kit.heading(ctx, 'ed:title', app.t(isP ? 'settings.edit.parser' : 'settings.edit.ts')));
+        // compact: the title shares its row with Сохранить / Удалить / Отмена, so the parser editor (five
+        // fields) fits the 638 px layer and the buttons are never below its edge
+        const t = ctx.theme, pg = kit.page(ctx, 'ed:page', { gap: t.space(1), padding: [t.space(2), t.space(4)] });
+        const btns = [{ key: 'ed:save', label: app.t('common.save'), variant: 'primary', onPress: saveEntry }];
+        if (orig) btns.push({ key: 'ed:delete', label: app.t('common.delete'), onPress: remove });
+        btns.push({ key: 'ed:cancel', label: app.t('common.cancel'), onPress: () => app.host.back('button') });
+        pg.add(ui.Row({ key: 'ed:head', gap: t.space(3), align: 'center', justify: 'spaceBetween' }).add(
+            kit.heading(ctx, 'ed:title', app.t(isP ? 'settings.edit.parser' : 'settings.edit.ts')),
+            kit.buttonRow(ctx, 'ed:buttons', btns)));
         if (app.drive.moving()) pg.add(ui.Text({ key: 'ed:moving', text: app.t('settings.editMoving'), style: t.type.secondary, color: t.colors.warning }));
         if (isP) pg.add(kit.choiceRow(ctx, 'ed:type', app.t('settings.parser.type'), e.type, guard(() => { const types = ['jackett', 'jacred', 'prowlarr']; e.type = types[(types.indexOf(e.type) + 1) % types.length]; refresh(); })));
         pg.add(kit.choiceRow(ctx, 'ed:name', app.t('settings.parser.name'), e.name || app.t('common.notSet'), () => kb(app.t('settings.parser.name'), e.name, 'text', v => { e.name = v.slice(0, 64); }, 64)));
@@ -275,10 +313,6 @@ function entryEditor(app, kind, args) {
             pg.add(kit.choiceRow(ctx, 'ed:user', app.t('settings.ts.user'), e.user || app.t('common.notSet'), () => kb(app.t('settings.ts.user'), e.user, 'url', v => { e.user = v.slice(0, 128); }, 128)));
             pg.add(kit.choiceRow(ctx, 'ed:secret', app.t('settings.ts.password'), secret !== undefined ? (secret ? app.t('common.set') : app.t('common.notSet')) : app.t(had ? 'common.set' : 'common.notSet'), () => kb(app.t('settings.ts.password'), '', 'secret', v => { secret = v; }, 256)));
         }
-        const btns = [{ key: 'ed:save', label: app.t('common.save'), variant: 'primary', onPress: saveEntry }];
-        if (orig) btns.push({ key: 'ed:delete', label: app.t('common.delete'), onPress: remove });
-        btns.push({ key: 'ed:cancel', label: app.t('common.cancel'), onPress: () => app.host.back('button') });
-        pg.add(kit.buttonRow(ctx, 'ed:buttons', btns));
         return kit.frame(ctx, 'settings', pg);
     };
     return scr;

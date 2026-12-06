@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: MIT -->
-# CINEDRIVE Core API (UI ↔ Core on `core.sock`), proto 1, API 1.0.0
+# CINEDRIVE Core API (UI ↔ Core on `core.sock`), proto 1, API 1.1.0
 
 The contract between the UI app and `cinedrive-core`. The **code is the normative table**:
 [`packages/core_api/schemas.js`](../packages/core_api/schemas.js) (methods, events, errors, limits),
@@ -27,7 +27,7 @@ Status (0.1.0): **implemented by the real Core** (`services/cinedrive-core` + `p
   connection with `{"ev":"error","code":"too_long"}`).
 - First message `{"cmd":"hello","proto":1,"app":"cinedrive","version":"0.1.0"}`; reply event
   `{"ev":"hello","proto":1,"version":"…","caps":[…]}`. `caps` contains the families
-  `settings catalog image sources playback library diag cancel` and `api/1.0`. A command before
+  `settings catalog image sources playback library diag cancel`, `api/1.0` and (since 1.1) `api/1.1`. A command before
   hello or a different `proto` → `{"ev":"error","code":"proto"}` and close (UI: "update required").
 - Request `{"id":<u32>,"cmd":"<method>", …args}`; reply `{"ev":"reply","id","ok":true,"data"}` or
   `{"ev":"reply","id","ok":false,"err","detail"?}`; events `{"ev":"<name>","seq":n, …}` (`seq`
@@ -42,6 +42,23 @@ Status (0.1.0): **implemented by the real Core** (`services/cinedrive-core` + `p
 `PROTO` (1) is the wire major: bump = incompatible, connection refused. `API_VERSION` (semver)
 describes this table: a minor bump adds methods/fields/events/enum values a 1.0 client can ignore;
 removing or changing anything is a major bump (new `PROTO`).
+
+**1.1.0** (0.1.2, additive; network diagnostics after the first car test, where TMDB and a parser
+showed «Сервер недоступен» while a TorrServer by IP address worked; the inferred cause is name
+resolution, see §9.1):
+
+- `settings.test` status `dns` and reply fields `cause`, `clockSuspect` (§4);
+- reply error code `dns` (§2.3); `tls` is now really sent for certificate failures of TMDB and
+  parsers (1.0 Cores reported them as `unreachable`);
+- `net.state` fields `cached`, `reason`, `cause`, `clockSuspect` (§9);
+- `diag.status.net` details and `diag.status.runtime` (§9); new method `diag.net` (§9).
+
+A 1.0 UI is **not** fully compatible with a 1.1 Core: its `core_client` validates every reply
+against its own schema, whose `settings.test` status enum has no `dns`, so such a reply is rejected
+as `bad_reply` (checked against the 0.1.1 schema: `data.status: not one of the allowed values`).
+App and Core must therefore be updated together; `mgu-repo.json` pins `requires["cinedrive-d"]` to
+the app version, which enforces this for Store installs. Error *codes* are not validated by the 1.0
+client: an unknown reply error code such as `dns` reaches the 1.0 UI as a generic error.
 
 ### 2.2 Timeouts and cancellation
 
@@ -59,9 +76,14 @@ removing or changing anything is a major bump (new `PROTO`).
 
 `err` codes (`schemas.ERRORS`): envelope `unknown_cmd`, `bad_args` (detail `field: reason`),
 `bad_state`, `busy`, `timeout`, `too_large`, `internal`, `read_only`; domain `canceled`,
-`not_configured` (detail `tmdb` | `parsers` | `torrserver`), `auth`, `unreachable`, `tls`,
+`not_configured` (detail `tmdb` | `parsers` | `torrserver`), `auth`, `unreachable`, `tls`, `dns` (1.1),
 `rate_limited`, `upstream`, `not_found`, `expired`, `no_video`, `player_down`, `consent_required`.
-`detail` names a service or field, never a URL, key, header or body (ARCHITECTURE §9.2). Client-side
+`detail` names a service or field, never a URL, key, header or body (ARCHITECTURE §9.2).
+Network failures: `dns` = the host name could not be resolved (on the car: no uplink lease, or the
+lease's DNS server did not answer); `tls` = certificate or TLS handshake failure; `unreachable` =
+anything else at connection level (refused, reset, no route). The low-level code is not in the error
+envelope; it is in `net.state.cause` (TMDB), `diag.status.net.errors` (per service) and in
+`settings.test.cause`. Client-side
 codes: `bad_args` (refused before sending), `bad_reply`/`bad_event` (Core broke the contract),
 `ETIMEDOUT`, `ECLOSED`.
 
@@ -102,7 +124,7 @@ in this order: recommendations, crew, cast, then the overview.
 `{values, changed:[keys]}` (all-or-nothing, emits `settings.changed {keys, values}` to every
 connection); `settings.schema` → `{schemaVersion, consentVersion, keys:[{key, type, default, group,
 values?, min?, max?, pattern?, secret?, fields?, of?}]}` for building forms;
-`settings.test {kind, entryId?}` → `{kind, entryId?, status, latencyMs?, version?, detail?}`.
+`settings.test {kind, entryId?}` → `{kind, entryId?, status, latencyMs?, version?, detail?, cause?, clockSuspect?}`.
 
 | Key | Type / default | Notes |
 |---|---|---|
@@ -138,7 +160,17 @@ Rules:
   parked (ADR-0020 "only while parked"); Core stores. Import never carries consent or `vimArmed`.
   Unverified on car: the whole park gate and drive lock.
 - `settings.test` probes the **saved** entry (the UI cannot send secrets it cannot read):
-  `status` ∈ `ok auth unreachable timeout tls rate_limited bad_response not_configured not_found`.
+  `status` ∈ `ok auth unreachable timeout tls dns rate_limited bad_response not_configured not_found`.
+  1.1: for a failure `cause` is the low-level code when there is one (`ENOTFOUND`, `EAI_AGAIN`,
+  `ETIMEOUT` (lease DNS query), `ESERVFAIL`, `ECONNREFUSED`, `ECONNRESET`, `EHOSTUNREACH`,
+  `ENETUNREACH`, `ETIMEDOUT`, `CERT_HAS_EXPIRED`, `CERT_NOT_YET_VALID`,
+  `UNABLE_TO_VERIFY_LEAF_SIGNATURE`, `DEPTH_ZERO_SELF_SIGNED_CERT`, `SELF_SIGNED_CERT_IN_CHAIN`,
+  `ERR_TLS_CERT_ALTNAME_INVALID`, `EPROTO`, ...; always `^[A-Z0-9_]{1,40}$`), and `detail` repeats it
+  unless something more specific applies (`not TorrServer MatriX`, `redirect to another host`,
+  `HTTP <status>`). `clockSuspect: true` when the failure is a certificate date error and the head
+  unit's clock is before this build's date (`packages/core/clock_floor.js`), or the certificate is
+  "not yet valid" at all. A JacRed whose `/api/v1.0/conf` answers only `{"apikey": bool}` (classic
+  JacRed) is accepted as JacRed (1.1; before, such servers were `bad_response` "unsupported server").
 
 ## 5. Catalog and images
 
@@ -241,17 +273,50 @@ Changes emit `library.changed {what: bookmarks|history|progress, key?}`.
 
 ## 9. Diagnostics, cache, events
 
-- `diag.status` → `{ok, version, proto, api, uptimeS, platform: mgu|emu|fake, net:{state, tmdb},
+- `diag.status` → `{ok, version, proto, api, uptimeS, platform: mgu|emu|fake, net:{state, tmdb, …1.1 fields below},
   settings:{loaded, error?, tmdbKey, tmdbKeySource?: builtin|user|none, tmdbKeyError?: invalid|unreadable, parsers, torrservers}, storage:{readOnly, bookmarks, history,
   progress}, cache:{imageBytes, jsonBytes, maxBytes}, player:{ctl: connected|down|unknown}}`. No
   URLs or secrets. `tmdbKeySource` (ADR-0026): `builtin` = the build's key, `user` = a stored key (no
   built-in one), `none` = this build has no TMDB key. `tmdbKeyError` (only when the build's key is
   not in use): the package's key file is there but damaged (`invalid`) or cannot be read
   (`unreadable`); reinstalling the service fixes it.
+- 1.1 `diag.status.net` (all optional in the schema; the real Core sends them all, no addresses,
+  no host names): `cached`, `reason?`, `cause?`, `clockSuspect?` (as in `net.state`); `lease`
+  (an mgu-uplink lease file is present), `dnsServers` (count of its usable DNS servers),
+  `dnsSource` (`lease` | `system`: where names are resolved), `leaseUpdated?` (the lease's
+  `updated` text), `dnsError? {cause, at}` (last lease-DNS failure), `errors {tmdb?, images?,
+  parser?, torrserver?: {kind: dns|tls|unreachable|timeout|rate_limited|upstream, cause?, at,
+  okAt?}}` (last transport failure per service; `okAt` = a later success), `clock` (Core's wall
+  clock, ISO), `clockBehind` (before the build date), `buildFloor` (`YYYY-MM-DD`).
+  `diag.status.runtime {node, openssl}`: `process.version`, `process.versions.openssl` of Core.
+- 1.1 `diag.net {target: tmdb}` → `{target, dns:{ok, ms, source: lease|system|literal, addresses,
+  cause?}, https:{ok, ms, status?, cause?, tls?}, clockSuspect?}`: resolves the TMDB API host the
+  way every request does and makes one HTTPS `GET /configuration` **without the key**; any HTTP
+  status (401 expected) means DNS, route and TLS work. Timeout 20 s; Core keeps inside it: lookup at
+  most 10 s (`dns.cause` `ETIMEOUT`), then one HTTPS attempt without retries for the time left (at
+  most 8 s, `https.cause` `ETIMEDOUT` when spent). No host or URL in the reply.
 - `cache.clear {what: tmdb|images|all}` → `{freedBytes}` (FEATURE_PARITY §2 "Clear TMDB cache").
-- Events: `settings.changed`, `net.state {state, tmdb, since}` (once after hello, then on change;
-  `unknown|ok|offline|degraded`), `sources.partial`, `sources.done`, `playback.progress`,
-  `library.changed`.
+- Events: `settings.changed`, `net.state {state, tmdb, since, cached?, reason?, cause?,
+  clockSuspect?}` (once after hello, then on change; `unknown|ok|offline|degraded`),
+  `sources.partial`, `sources.done`, `playback.progress`, `library.changed`.
+  1.1: `cached` = since `since` at least one TMDB answer was served from the cache (the UI shows
+  «Нет связи: показаны сохранённые данные» only then, else «Нет связи с TMDB»); `reason`
+  (`dns|tls|unreachable|timeout|rate_limited|upstream`), `cause` (code) and `clockSuspect` only
+  while `offline`/`degraded`. A `sources.partial/done` provider `error` may now be `dns` or `tls`.
+
+### 9.1 Name resolution on the car (1.1, ADR-0027)
+
+The head unit's resolver answers no internet names (INFERRED from the first car test and from the
+mgu-uplink README; not measured by CINEDRIVE). Every outbound request of Core (TMDB, images,
+parsers, TorrServer control and probes) resolves names through
+`packages/networking/uplink_dns.js`: the DNS servers of the mgu-uplink lease
+`/run/mgu-uplink/lease.json` (0644, written by mgu-uplink while online; `dns` entries `ip` or
+`ip:port`, IPv4 only), re-read when it changes (Wi-Fi/hotspot switch), answers cached by TTL
+(30 s..5 min); each lease server has its own resolver per query: the first is asked at once, the
+next one when the previous failed or after 1.5 s without an answer (deadline 4 s + 1.5 s per extra
+server, at most 8 s; "no such name" is final); without a lease the system resolver (desk, Docker, LAN). IP literals
+and `localhost` never use the lease. TLS still verifies the certificate against the host name.
+Desk tests can point Core at a FIXTURE lease with `CINEDRIVE_UPLINK_LEASE=/abs/path`.
 - Aliases Core may keep for ADR-0012 clients: `progress.save/get` → `library.progress.*`,
   `health` → `diag.status`. The UI uses only canonical names.
 
@@ -268,6 +333,8 @@ npm run emu -- --fake-core [--fake-profile demo|empty]     # both, plus the app 
   titles and names, ids 900001+/950001+/990001+, image paths `/fake_*.png`, generated posters.
 - `demo` profile fills settings with FIXTURE values on reserved `.invalid` hosts that are never
   contacted; `empty` is the first-run state (UI onboarding).
+- 1.1 `--net-fault none|dns|cached|tls|clock|refused` (or `CINEDRIVE_FAKE_NET`): TMDB and parsers
+  fail that way (`cached`: TMDB answers still come, `net.state.cached` true); TorrServer keeps working.
 - Knobs: query `fake:error` → `unreachable`; `fake:slow` → 5 s (cancel); tmdbId divisible by 7 →
   no sources; a non-JacRed parser without key → provider `error auth`; one source per provider
   needs keyed-link consent; the BDRip source is a two-part movie (`choose_file`).

@@ -209,6 +209,27 @@ describe('contract: JacRed adapter', () => {
         }).then(() => m2.close(), e => m2.close().then(() => { throw e; }));
     });
     it('empty results', () => make().search({ query: 'nothing' }).then(r => assert.strictEqual(r.results.length, 0)));
+    it('classic JacRed conf ({"apikey": bool} only) is JacRed too: open server ok, keyed via ?apikey=, bad key AUTH', () => {
+        let m3;
+        return startMock('jacred', { confLegacy: true }).then(m => {
+            m3 = m;
+            return createJacredAdapter({ id: 'r3', baseUrl: m3.base }, { http: createNodeHttpAdapter() }).probe();
+        }).then(r => {
+            assert.deepStrictEqual(r, { ok: true, kind: 'jacred', configured: null, version: null });
+            return m3.close();
+        }).then(() => startMock('jacred', { apiKey: JACRED_KEY, confLegacy: true, confQueryOnly: true })).then(m => {
+            m3 = m;
+            return createJacredAdapter({ id: 'r4', baseUrl: m3.base, apiKey: JACRED_KEY }, { http: createNodeHttpAdapter() }).probe();
+        }).then(r => {
+            assert.strictEqual(r.ok, true);
+            assert.strictEqual(m3.requests.length, 2, 'header first, then the documented ?apikey= form');
+            return rejects(createJacredAdapter({ id: 'r5', baseUrl: m3.base, apiKey: 'FIXTURE-bad' }, { http: createNodeHttpAdapter() }).probe(), 'AUTH');
+        }).then(() => m3.close(), e => m3.close().then(() => { throw e; }));
+    });
+    it('a server whose conf is neither shape is UNSUPPORTED', () => {
+        const http = { request: () => Promise.resolve({ status: 200, headers: {}, body: Buffer.from('{"hello":"FIXTURE"}'), url: 'http://fake-jacred.invalid/api/v1.0/conf' }) };
+        return rejects(createJacredAdapter({ id: 'r6', baseUrl: 'http://fake-jacred.invalid' }, { http: http }).probe(), 'UNSUPPORTED');
+    });
 });
 
 describe('contract: Prowlarr adapter', () => {

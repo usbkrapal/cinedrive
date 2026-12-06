@@ -164,14 +164,17 @@ function createJackettAdapter(cfg, deps) {
             // works, while a header-reading server never sees the key in a URL (ADR-0016).
             const conf = withQueryKey => http.request({ method: 'GET', path: '/api/v1.0/conf',
                 query: withQueryKey ? { apikey: key } : null, signal: o.signal, timeoutMs: 5000 }).then(res => res.data);
+            // A current JacRed answers {"jacred": true, "configured", "apikey", "version"}; a classic one
+            // (still common on public instances) only {"apikey": bool}. Either is JacRed; anything else is not.
+            const isConf = d => !!d && typeof d === 'object' && (d.jacred === true || typeof d.apikey === 'boolean');
             let d = await conf(false);
-            if (!d || d.jacred !== true) throw new ProviderError('UNSUPPORTED', 'not a JacRed server (no "jacred": true)', { providerId: providerId });
+            if (!isConf(d)) throw new ProviderError('UNSUPPORTED', 'not a JacRed server (no "jacred": true or "apikey")', { providerId: providerId });
             if (d.apikey === false && key) {
                 d = await conf(true);
-                if (!d || d.jacred !== true) throw new ProviderError('UNSUPPORTED', 'not a JacRed server (no "jacred": true)', { providerId: providerId });
+                if (!isConf(d)) throw new ProviderError('UNSUPPORTED', 'not a JacRed server (no "jacred": true or "apikey")', { providerId: providerId });
             }
             if (d.apikey === false) throw new ProviderError('AUTH', 'JacRed rejected the API key', { providerId: providerId });
-            return { ok: true, kind: 'jacred', configured: d.configured === true, version: cleanText(d.version).slice(0, 64) || null };
+            return { ok: true, kind: 'jacred', configured: d.jacred === true ? d.configured === true : null, version: cleanText(d.version).slice(0, 64) || null };
         }
         const r = await search({ query: o.query || 'test' }, { signal: o.signal });
         return { ok: true, kind: r.meta.kind, count: r.results.length, warnings: r.warnings.length };

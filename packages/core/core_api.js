@@ -11,14 +11,22 @@
 // Nothing here depends on the park gate: Core stores and serves data whether or not the car is
 // moving; consent and arming are sent by the UI only while its gate says parked (ADR-0020).
 
+const URL = require('url').URL;
+const isIP = require('net').isIP;
 const api = require('../core_api/schemas');
 const S = require('../core_api/core_api_settings');
 const { ipcError } = require('../ipc/ipc_server');
-const { toIpcError, isNetworkFailure } = require('./core_errors');
+const { toIpcError, isNetworkFailure, networkKind, causeOf } = require('./core_errors');
+const { clockBehind, clockSuspect, BUILD_FLOOR } = require('./clock_floor');
+const { OFFICIAL_API_BASE } = require('../providers/tmdb/tmdb_client');
+const { timeoutSource, anySignal } = require('../networking/cancel_token');
 const M = require('../catalog/catalog_map');
 const L = require('./library');
 
 const LIB_ROWS = ['continue', 'bookmarks', 'history'];
+// diag.net time budget (its contract timeout is 20 s): lookup <= 10 s (lease DNS <= 8 s + the 1.5 s
+// system fallback), then one HTTPS try <= 8 s, everything inside 18.5 s.
+const DIAG_DNS_MS = 10000, DIAG_HTTPS_MS = 8000, DIAG_BUDGET_MS = 18500;
 
 /**
  * @param {{settings, library, catalog, images, sources, playback, imageStore, jsonCache, net, version, platform,
@@ -62,14 +70,33 @@ function buildCommands(d) {
             if (r && r.version) out.version = M.text(r.version, 64);
         } catch (e) {
             if (e && e.ipcCode === 'not_configured') { out.status = 'not_configured'; return out; }
-            const code = e && e.code;
-            out.status = code === 'AUTH' || (code === 'HTTP' && e.status === 403) ? 'auth' : code === 'TIMEOUT' ? 'timeout' : code === 'RATE_LIMITED' ? 'rate_limited'
-                : code === 'NETWORK' ? 'unreachable' : code === 'CANCELED' ? 'timeout' : 'bad_response';
-            if (code === 'UNSUPPORTED') out.detail = a.kind === 'torrserver' ? 'not TorrServer MatriX' : 'unsupported server';
-            if (code === 'REDIRECT') out.detail = 'redirect to another host';
+            testFailure(out, e, a.kind);
+            log.info('settings.test failed', { kind: a.kind, status: out.status, cause: out.cause || null });
         }
         return out;
     };
+
+    /**
+     * settings.test failure -> status + detail. Contract 1.1: `dns` (name not resolved) besides
+     * `tls` and `unreachable`; `cause` = the low-level code (ENOTFOUND, CERT_NOT_YET_VALID, ...),
+     * also the detail when nothing more specific applies; `clockSuspect` when a certificate date
+     * error and the clock is behind this build (or "not yet valid").
+     */
+    function testFailure(out, e, kind) {
+        const code = e && e.code;
+        const net = code === 'NETWORK' || code === 'ENET';
+        out.status = code === 'AUTH' || (code === 'HTTP' && e.status === 403) ? 'auth'
+            : code === 'TIMEOUT' || code === 'ETIMEDOUT' || code === 'CANCELED' ? 'timeout'
+            : code === 'RATE_LIMITED' ? 'rate_limited'
+            : net ? networkKind(e) : 'bad_response';
+        const cause = causeOf(e);
+        if (cause && cause !== 'ENET') out.cause = cause;
+        if (code === 'UNSUPPORTED') out.detail = kind === 'torrserver' ? 'not TorrServer MatriX' : 'unsupported server';
+        else if (code === 'REDIRECT') out.detail = 'redirect to another host';
+        else if (code === 'HTTP' && typeof e.status === 'number') out.detail = 'HTTP ' + e.status + (out.cause && out.cause !== 'EHTTP' ? ' ' + out.cause : '');
+        else if (out.cause) out.detail = out.cause;
+        if (out.cause && clockSuspect(out.cause, clock())) out.clockSuspect = true;
+    }
 
     // --- catalog
     H['catalog.home'] = () => d.catalog.home({ hasContinue: d.library.hasContinue(), hasBookmarks: d.library.counts().bookmarks > 0, hasHistory: d.library.counts().history > 0 });
@@ -132,16 +159,103 @@ function buildCommands(d) {
         const out = {
             ok: !d.library.readOnly() && !st.error, version: d.version, proto: api.PROTO, api: api.API_VERSION,
             uptimeS: Math.max(0, Math.floor((clock() - startedAt) / 1000)), platform: d.platform === 'mgu' ? 'mgu' : 'emu',
-            net: { state: net.state, tmdb: net.tmdb },
+            net: netDiag(net),
             settings: { loaded: st.loaded, tmdbKey: !!d.settings.tmdbKey(), tmdbKeySource: d.settings.tmdbKeySource(), parsers: d.settings.parsers().length, torrservers: d.settings.torrservers().length },
             storage: { readOnly: d.library.readOnly(), bookmarks: counts.bookmarks, history: counts.history, progress: counts.progress },
             cache: { imageBytes: d.imageStore.bytes(), jsonBytes: d.jsonCache.bytes(), maxBytes: (d.settings.value('cache.maxMB') || 128) * 1048576 },
             player: { ctl: d.playback.ctlState() }
         };
+        out.runtime = { node: M.text(process.version, 32), openssl: M.text((process.versions && process.versions.openssl) || '', 32) };
         if (st.error) out.settings.error = st.error;
         if (d.settings.tmdbKeyError && d.settings.tmdbKeyError()) out.settings.tmdbKeyError = d.settings.tmdbKeyError();
         return out;
     };
+    /** diag.status `net`: TMDB state + where names come from + last failure per service + clock. */
+    function netDiag(net) {
+        const o = { state: net.state, tmdb: net.tmdb, cached: !!net.cached };
+        if (net.reason) o.reason = net.reason;
+        if (net.cause) o.cause = net.cause;
+        if (net.clockSuspect) o.clockSuspect = true;
+        let ds = null;
+        try { ds = typeof d.dnsStatus === 'function' ? d.dnsStatus() : null; } catch (e) { ds = null; }
+        if (ds) {
+            o.lease = !!ds.lease;
+            o.dnsServers = Math.max(0, Math.min(8, ds.dnsServers | 0));
+            o.dnsSource = ds.source === 'lease' ? 'lease' : 'system';
+            if (ds.updated) o.leaseUpdated = M.text(ds.updated, 40);
+            if (ds.lastError && /^[A-Z0-9_]{1,40}$/.test(String(ds.lastError.code))) o.dnsError = { cause: ds.lastError.code, at: ds.lastError.at };
+        }
+        const errs = d.net.errors ? d.net.errors() : {};
+        o.errors = {};
+        Object.keys(errs).forEach(k => {
+            const r = errs[k], x = { kind: r.kind, at: r.at };
+            if (r.cause) x.cause = r.cause;
+            if (r.okAt) x.okAt = r.okAt;
+            o.errors[k] = x;
+        });
+        const now = clock();
+        o.clock = new Date(now).toISOString();
+        o.clockBehind = clockBehind(now);
+        o.buildFloor = BUILD_FLOOR.slice(0, 10);
+        return o;
+    }
+
+    // diag.net: resolve the TMDB API host the way every request does (uplink lease or system) and
+    // make one HTTPS request without a key: any HTTP answer (401 expected) proves DNS, routing and
+    // TLS. Never sends the key, never returns the host or a URL.
+    // Time budget: the whole method stays under its 20 s contract timeout so the UI always gets the
+    // per-step result: the lookup gets at most DIAG_DNS_MS, then ONE request (no retries) with the
+    // time left (at most 8 s), aborted when the budget is spent (cause ETIMEDOUT).
+    H['diag.net'] = async (a, ctx) => {
+        const ms = Object.assign({ dns: DIAG_DNS_MS, https: DIAG_HTTPS_MS, total: DIAG_BUDGET_MS }, d.diagNetMs || {});
+        const budgetEnd = Date.now() + ms.total;
+        const base = d.settings.value('tmdb.apiBase') || OFFICIAL_API_BASE;
+        let u;
+        try { u = new URL(String(base).replace(/\/+$/, '') + '/configuration'); } catch (e) { throw ipcError('bad_state', 'tmdb.apiBase'); }
+        const out = { target: a.target, dns: { ok: false, ms: 0, source: 'system', addresses: 0 }, https: { ok: false, ms: 0 } };
+        const host = u.hostname.replace(/^\[|\]$/g, '');
+        const lookup = typeof d.lookup === 'function' ? d.lookup : require('../networking/http').lookup;   // lazy: tests inject theirs
+        let ds = null;
+        try { ds = typeof d.dnsStatus === 'function' ? d.dnsStatus() : null; } catch (e) { ds = null; }
+        let t0 = clock();
+        if (isIP(host)) { out.dns = { ok: true, ms: 0, source: 'literal', addresses: 1 }; } else {
+            out.dns.source = ds && ds.source === 'lease' ? 'lease' : 'system';
+            await new Promise(resolve => {
+                let done = false;
+                const end = (err, list) => {
+                    if (done) return;
+                    done = true;
+                    clearTimeout(timer);
+                    out.dns.ms = Math.max(0, Math.min(600000, clock() - t0));
+                    if (err) { out.dns.cause = /^[A-Z0-9_]{1,40}$/.test(String(err.code)) ? String(err.code) : 'EAI_FAIL'; }
+                    else { out.dns.ok = true; out.dns.addresses = Math.min(64, Array.isArray(list) ? list.length : 1); }
+                    resolve();
+                };
+                const timer = setTimeout(() => end({ code: 'ETIMEOUT' }), ms.dns);
+                try { lookup(host, { all: true }, end); } catch (e) { end(e); }
+            });
+        }
+        if (!out.dns.ok) return out;
+        t0 = clock();
+        const left = Math.max(Math.min(500, ms.https), Math.min(ms.https, budgetEnd - Date.now()));
+        const budget = timeoutSource(left + 250);
+        try {
+            const r = await d.http.request({ method: 'GET', url: u.href, headers: { Accept: 'application/json', 'User-Agent': 'CINEDRIVE' }, timeoutMs: left, maxBytes: 65536, followRedirects: false, retry: false,
+                signal: anySignal([ctx.signal, budget.token]) });
+            out.https = { ok: true, ms: Math.max(0, Math.min(600000, clock() - t0)), status: Math.max(100, Math.min(599, r.status | 0)) };
+        } catch (e) {
+            if (ctx.signal && ctx.signal.aborted) throw ipcError('canceled');
+            out.https.ms = Math.max(0, Math.min(600000, clock() - t0));
+            if (budget.token.aborted || (e && e.code === 'ECANCELED')) { out.https.cause = 'ETIMEDOUT'; return out; }
+            const c = causeOf(e) || (e && /^[A-Z0-9_]{1,40}$/.test(String(e.code)) ? String(e.code) : null);
+            if (c) out.https.cause = c;
+            if (e && e.tls) out.https.tls = true;
+            if (c && clockSuspect(c, clock())) out.clockSuspect = true;
+        }
+        budget.clear();
+        return out;
+    };
+
     H['cache.clear'] = a => {
         let freed = 0;
         if (a.what !== 'images') freed += d.jsonCache.clear();

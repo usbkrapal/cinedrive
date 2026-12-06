@@ -28,8 +28,8 @@ the temp state dir of that run.
 |---|---|
 | 01_wizard.png | first-run wizard, step 3 (TMDB key) |
 | 01a_wizard_language.png | first-run wizard, step 1: the language choice with the baked «●» mark |
-| 02_home.png | Home: hero strip, a full row and half of the next one; all eight rail items fit the layer |
-| 02b_home_focus_row.png | Home with focus on a poster: the ring wraps the poster only, the caption stays outside (U-18) |
+| 02_home.png | Home: hero strip, a full row and half of the next one; all eight rail items fit the layer; the selected «Главная» with the 3:1 selection fill and a white bold label (re-shot 0.1.2 work) |
+| 02b_home_focus_row.png | Home with focus on a poster: the ring wraps the poster only, the caption stays outside (U-18) (re-shot 0.1.2 work) |
 | 03_search_keyboard.png | on-screen keyboard (EN) with «General» typed |
 | 03b_search_results.png | Search results (rail: «Поиск») |
 | 04_details_movie.png | movie Details opened from Search: the rail keeps «Поиск» |
@@ -38,14 +38,30 @@ the temp state dir of that run.
 | 06b_file_picker.png | file picker of a multi-file release: videos first in natural order, file names without the folder, focus on the first video |
 | 07_player_fake_frames.png | player with the FAKE player's frames (op 19) and the OSD |
 | 07b_real_player_frame_mgvf.png | NOT an emulator screenshot: a 1280x720 frame the REAL release player decoded from the synthetic clip, read from its MGVF file in Docker (`tests/e2e/run_docker.sh`); not re-shot in the design review |
-| 08_settings_driving_mode.png | Settings → Видеоплеер: «Воспроизведение в движении» with the baked «●/○» marks |
+| 08_settings_driving_mode.png | Settings → Видеоплеер: «Воспроизведение в движении» with drawn radio marks (ring, ring with dot) instead of the «○» glyph; the «Настройки» title stays above the scrolled category list (re-shot 0.1.2 work) |
 | 09_consent.png | consent page for «Видео в движении (для пассажиров)» |
-| 10_diagnostics.png | Diagnostics (UI, park gate, Core, player-ctl) |
+| 10_diagnostics.png | Diagnostics in two columns (UI, park gate, player, service runtime Node/OpenSSL | Core, network: name resolution, lease, Core clock vs build date, last error per service with its cause) after «Проверить связь с TMDB» (DNS literal here: the MOCK TMDB is 127.0.0.1) (re-shot 0.1.2 work) |
+| 11_settings_parsers_test.png | Settings → Парсеры: «Проверить» on a FIXTURE parser at `http://nonexistent.invalid` → «Не найден адрес сервера (DNS) · код ENOTFOUND» on its own line inside the box (REAL Core, contract 1.1), a working parser in green; «Выше» of the first parser in the disabled look |
+| 12_editor_parser.png | parser editor: focus on «Тип» (not the rail), Сохранить / Удалить / Отмена in the title row, all five fields inside the 638 px layer |
+| 13_editor_torrserver.png | TorrServer editor: focus on «Название», buttons in the title row |
+| 14_offline_banner_dns.png | FAKE Core with `CINEDRIVE_FAKE_NET=dns` (`node dev/emu.js --fake-core`): banner «Нет связи с TMDB (DNS)» (no claim of saved data: nothing was cached), rows name the DNS reason |
 
 Fixed since the 0.1.0 capture: the rail ran off the 638 px layer («Настройки» invisible); Home showed one row
 under a tall hero; the radio marks were not baked (placeholder box); the rail showed «Главная» on screens
 opened from Search or a section; Sources and the file picker put focus on the rail; provider chips ran into
 the right edge; TV Details without a poster showed an empty box.
+
+Fixed in the 0.1.2 work (after the first car test of 0.1.1): settings.test lines name the real cause (DNS, TLS,
+refused, ...) with the code and wrap inside the box instead of running off the pane's right edge; the banner
+says «показаны сохранённые данные» only when Core served cached answers; Diagnostics shows the network
+details of contract 1.1; the editors focus their first field and show their buttons in the title row; a drawn
+radio mark; the Settings title no longer scrolls away; rail and category selection fill ≥ 3:1 (non-text);
+disabled buttons look disabled. 02, 02b, 08 and 10-14 were shot on 2026-12-06 on port 8095 (agent-browser
+session `cd012`); 11-13 with the REAL Core of `tests/e2e/serve.js --configure` plus a FIXTURE parser at
+`http://nonexistent.invalid` added through settings.set, 14 with the FAKE Core.
+
+Not re-shot: 03b, 04, 05, 06 and 06b still show the earlier rail selection tint (dark blue `#14294A` with a
+blue label); the app now draws `#3166B5` with a white bold label there. Their layout is unchanged.
 
 Still visible: `07_player_fake_frames.png` shows the FAKE frame counter «84» under the title bar (part of the
 FAKE pattern, not the UI).

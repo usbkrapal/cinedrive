@@ -31,7 +31,7 @@ const { withCleared } = require('./settings_model');
 
 // Fallback only: the running version is the manifest's (ctx.spec.version, app.json). Kept equal to app.json
 // by apps/cinedrive/test/app.test.js, so a release bump changes package.json, app.json and this together.
-const APP_VERSION = '0.1.1';
+const APP_VERSION = '0.1.2';
 const MAIN = 'MAIN';
 const FRONT_CCU = 'de.bmw.infotainment.controlelements.FrontCCU';
 const SETTINGS = 'SETTINGS';            // the kit's settings screen (tracked by the kit when the app has settings)
@@ -138,8 +138,7 @@ function start(ctx, kitObjs, opts) {
     app.toast = (msg, ms) => kit.toast(host, msg, ms);
     app.bannerText = () => {
         if (app.core.state === 'down' && app.settings) return app.t('core.lost');
-        if (app.net.state === 'offline') return app.t('common.offlineCached');
-        return '';
+        return kit.netBannerText(app, app.net);
     };
 
     // park gate + drive lock (ADR-0020): persisted arming goes through Core settings
@@ -196,7 +195,26 @@ function start(ctx, kitObjs, opts) {
         if (!wizardShown && unconfigured(r.values)) { wizardShown = true; app.open('wizard'); }
         else app.refreshTop();
     }, e => log.warn('settings.get: ' + (e && (e.code || e.message))));
-    app.core.on('up', () => { app.pics.resetBackoff(); loadSettings(); app.emit('core', 'up'); });
+    // net.state: Core sends one right after hello, which can arrive before this link listens (same data
+    // chunk as the hello reply). So after every connect the state is also read from diag.status, unless a
+    // net.state event came first (events are newer than that snapshot).
+    let netEvents = 0;
+    function setNet(ev) {
+        const was = kit.netBannerText(app, app.net) + '|' + app.net.state;
+        app.net = ev;
+        if (was !== kit.netBannerText(app, ev) + '|' + ev.state) app.refreshTop();
+    }
+    const loadNet = () => {
+        const seen = netEvents;
+        return app.call('diag.status', {}).then(r => {
+            const n = r && r.net;
+            if (!n || netEvents !== seen) return;
+            const ev = { state: n.state, tmdb: n.tmdb, since: Date.now() };
+            ['cached', 'reason', 'cause', 'clockSuspect'].forEach(k => { if (n[k] !== undefined) ev[k] = n[k]; });
+            setNet(ev);
+        }, e => log.warn('diag.status: ' + (e && (e.code || e.message))));
+    };
+    app.core.on('up', () => { app.pics.resetBackoff(); loadSettings(); loadNet(); app.emit('core', 'up'); });
     app.core.on('down', () => { app.emit('core', 'down'); app.refreshTop(); });
     app.core.on('settings.changed', ev => {
         if (!app.settings) return;
@@ -206,7 +224,8 @@ function start(ctx, kitObjs, opts) {
         app.drive.update(values);
         app.emit('settings', app.settings, ev.keys || []);
     });
-    app.core.on('net.state', ev => { const was = app.net.state; app.net = ev; if (was !== ev.state) app.refreshTop(); });
+    // a new banner text (state, cached, reason, clock hint): redraw the screen on top
+    app.core.on('net.state', ev => { netEvents++; setNet(ev); });
     app.core.on('library.changed', ev => app.emit('library', ev));
     // the rail shows the sections locked while moving (ADR-0020) as such: rebuild the screen on top
     app.drive.onChange((d, parked) => { app.emit('drive', d, parked); app.refreshTop(); });
@@ -249,7 +268,7 @@ function start(ctx, kitObjs, opts) {
     }
 
     if (!opts.link) link.connect();
-    if (opts.core) loadSettings(); else app.core.start();
+    if (opts.core) { loadSettings(); loadNet(); } else app.core.start();
     log.info('CINEDRIVE UI ' + version + ' started (theme ' + ui.theme.name + ')');
     return { host: host, link: link, images: images, text: text, app: app, screens: screens };
 }

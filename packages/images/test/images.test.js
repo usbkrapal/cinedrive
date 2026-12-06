@@ -281,6 +281,16 @@ describe('images/image_service over loopback HTTP', () => {
         base = 'https://img.fixture.invalid/t/p';
         assert.strictEqual((await s.get(a)).key, r.key);
     });
+    it('network failures keep their kind: dns, tls, unreachable (contract 1.1)', async () => {
+        const store = createImageStore({ dir: path.join(dir, 'img-netkind') });
+        store.open();
+        let fail = null;
+        const s = createImageService({ store: store, http: { request: () => Promise.reject(fail) }, imageBase: () => 'https://img.fixture.invalid/t/p' });
+        const kind = async f => { fail = f; return s.get({ path: '/fixtureNet.jpg', size: 'w342', fit: 'cover' }).then(() => null, e => e.ipcCode); };
+        assert.strictEqual(await kind(Object.assign(new Error('lookup'), { code: 'ENET', dns: true, cause: 'ENOTFOUND' })), 'dns');
+        assert.strictEqual(await kind(Object.assign(new Error('cert'), { code: 'ENET', tls: true, cause: 'CERT_HAS_EXPIRED' })), 'tls');
+        assert.strictEqual(await kind(Object.assign(new Error('refused'), { code: 'ENET', cause: 'ECONNREFUSED' })), 'unreachable');
+    });
     it('a host that never answers: work is bounded (busy beyond maxJobs, ≤ maxFetches requests) and aborted when the last waiter leaves', async () => {
         const store = createImageStore({ dir: path.join(dir, 'img-hang') });
         store.open();

@@ -271,7 +271,7 @@ Field names above are VERIFIED from `ReleaseResource.cs`. The exact shape of `ca
 | GET | `/torznab/api`, `/api/v2.0/indexers/{indexer}/results/torznab/api`, `/api/v1/indexer/{indexer}/newznab` | Torznab XML | `Controllers/TorznabController.cs` |
 | GET | `/api/v2.0/indexers`, `/api/v1/indexer`, `/api/v1/indexer/{id}` | indexer lists (Jackett/Prowlarr style) | `TorznabController.cs` |
 | GET | `/api/v1/search` | Prowlarr-compatible search feed (`404` when Torznab XML is disabled) | `TorznabController.ProwlarrSearch` |
-| GET | `/api/v1.0/conf?apikey=` | **public** probe: `{"jacred":true,"configured":bool,"apikey":bool(valid or not required),"version":"…"}` | `Controllers/HealthController.cs` |
+| GET | `/api/v1.0/conf?apikey=` | **public** probe: `{"jacred":true,"configured":bool,"apikey":bool(valid or not required),"version":"…"}`; a classic JacRed answers only `{"apikey":bool}` (seen on a public instance, 2026-12-06, desk curl) and is accepted as JacRed too | `Controllers/HealthController.cs` |
 | GET | `/health`, `/version`, `/lastupdatedb` | public health | `HealthController.cs` |
 
 ### 4.2 Auth (VERIFIED, `Infrastructure/Security/JacRedEndpointRegistry.cs`, `JacRedAccessEvaluator.cs`, `JacRedKeyValidators.cs`)

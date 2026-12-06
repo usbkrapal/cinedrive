@@ -30,7 +30,7 @@ class ProviderError extends Error {
     /**
      * @param {ProviderErrorCode} code
      * @param {string} message  must not contain secrets
-     * @param {{status?: number, providerId?: string, cause?: *}} [info]
+     * @param {{status?: number, providerId?: string, cause?: *, tls?: boolean, dns?: boolean}} [info]
      */
     constructor(code, message, info) {
         super(message);
@@ -38,9 +38,23 @@ class ProviderError extends Error {
         this.code = CODES.indexOf(code) >= 0 ? code : 'HTTP';
         this.status = info && typeof info.status === 'number' ? info.status : null;
         this.providerId = info && info.providerId ? info.providerId : null;
-        // `cause` is kept only as a code string so no transport object (which may hold headers) leaks.
-        this.causeCode = info && info.cause && info.cause.code ? String(info.cause.code) : null;
+        // `cause` is kept only as a code string so no transport object (which may hold headers) leaks:
+        // the low-level code (ENOTFOUND, CERT_HAS_EXPIRED, ...) when the transport gave one, else the
+        // transport's own code (ENET, ETIMEDOUT, ...). Only plain codes pass (causeCodeOf).
+        this.causeCode = causeCodeOf(info && info.cause);
+        this.tls = !!(info && (info.tls || (info.cause && info.cause.tls === true)));
+        this.dns = !this.tls && !!(info && (info.dns || (info.cause && info.cause.dns === true)));
     }
+}
+
+const CODE_RE = /^[A-Z0-9_]{1,40}$/;
+
+/** A transport error's low-level code if it is a plain code, else its own code, else null. */
+function causeCodeOf(err) {
+    if (!err) return null;
+    if (typeof err.cause === 'string' && CODE_RE.test(err.cause)) return err.cause;
+    if (err.code !== undefined && err.code !== null && CODE_RE.test(String(err.code))) return String(err.code);
+    return null;
 }
 
 // Transport contract (packages/networking/http.js): err.code in ETIMEDOUT, ECANCELED, ETOOBIG, ENET, EHTTP.
@@ -63,4 +77,4 @@ function isFailoverWorthy(err) {
     return !(err && err.code === 'CANCELED');
 }
 
-module.exports = { ProviderError: ProviderError, fromTransport: fromTransport, isFailoverWorthy: isFailoverWorthy, CODES: CODES };
+module.exports = { ProviderError: ProviderError, fromTransport: fromTransport, isFailoverWorthy: isFailoverWorthy, causeCodeOf: causeCodeOf, CODES: CODES };

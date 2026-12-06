@@ -1,8 +1,42 @@
 # CINEDRIVE status
 
-Updated 2026-12-06 (0.1.1 built-in TMDB key round; the 0.1.0 sections below are older). Everything below was run on a laptop (macOS arm64) or in
+Updated 2026-12-06 (0.1.2 lease DNS round after the first car test of 0.1.1; 0.1.1 built-in TMDB key round; the 0.1.0 sections below are older). Everything below was run on a laptop (macOS arm64) or in
 Docker (linux/amd64 under emulation in colima). **No car results exist.** Emulator and Docker results
 say nothing about the head unit.
+
+## 0.1.2: lease DNS and real error causes (ADR-0027), 2026-12-06
+
+**Desk: done. Car: not run.** First car test of 0.1.1 (BMW iDrive 7): TorrServer by IP address
+«Проверить» worked; TMDB and a Jackett parser by host name showed «Сервер недоступен». Diagnosis
+(INFERRED from the mgu-uplink README and peer projects, not measured on the car): mgu-uplink has no
+resolver and the unit's resolver does not answer internet names; names must go through the lease
+`dns` servers. Node 8 TLS to both hosts was tested in Docker (8.16.2, 8.9.4) and works.
+
+Done on the desk: Core lease DNS (`packages/networking/uplink_dns.js`, ADR-0027); player lease DNS
+(`native/player/src/dns.c`, `--dns-lease`); error causes kept end to end (contract API 1.1.0: status
+`dns`, `tls`, `cause`, `clockSuspect`, `net.state` `cached`/`reason`, `diag.status.net`/`runtime`,
+`diag.net`); JacRed classic `conf` accepted; UI for all of it (Settings result lines, banner,
+Diagnostics, `diag.net` button); UI fixes (editor focus and clipped buttons, radio mark, Settings
+title, selection fill, disabled buttons); versions 0.1.2.
+
+| Run | Result |
+|---|---|
+| `npm test` (node v23.7.0) | pass 1977, fail 0, skip 0 |
+| `sh test/node8.sh` (Node 8.16.2, Docker) | pass 1949, fail 0, skip 28 (27 Python packaging tests, 1 non-root test) |
+| `CINEDRIVE_NODE8_IMAGE=node:8.9.4-slim sh test/node8.sh` | pass 1912, fail 0, skip 28, run before the last fix-up round; not re-run after it |
+| player `run_docker.sh` (plain and ASan+UBSan), `release/build.sh`, `test_release.sh` (Debian 12, Ubuntu 18.04) | ctest 6/6; integration pass 34, fail 0; release audit PASS (GLIBC ≤ 2.17) |
+| `sh tests/e2e/run_docker.sh` (real player, Node 8.16.2) | pass 19, fail 0 |
+| Docker proof, real Core, resolver deliberately dead (`--dns 127.0.0.1`), FIXTURE lease | with lease: TMDB answered 401, parser `ok`; without lease: status `dns`, cause `EAI_AGAIN` (8.16.2) / `ENOTFOUND` (8.9.4) |
+
+Not run: anything on a car; release.yml on GitHub; emulator screenshots after the last Diagnostics
+layout change (`docs/screenshots/10_diagnostics.png` is out of date; 03b, 04, 05, 06, 06b still show
+the old rail colour). Unverified on the car: that uids 3941/3942 can read `/run/mgu-uplink/lease.json`
+and reach the lease DNS servers over UDP; the new selection colour and radio mark in sunlight.
+Without mgu-uplink online TMDB and parsers still fail, now reported as `dns`.
+
+Open: Home hero stays an empty box when TMDB fails with no cache; `errors.parser` in `diag.status`
+has no parser id; a TorrServer name with only an AAAA record cannot be reached through the lease;
+`BUILD_FLOOR` (`packages/core/clock_floor.js`) must move with each release.
 
 ## 0.1.1: built-in TMDB key (ADR-0026), 2026-12-06
 

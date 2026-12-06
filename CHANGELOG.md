@@ -4,6 +4,69 @@
 All notable changes. Versions follow semver; the `0.x` line is experimental. **No version has been
 run on a car.** Every result below comes from a laptop (macOS, emulator) or Docker (linux/amd64).
 
+## 0.1.2 (experimental, not yet tagged)
+
+Fix round after the first car test of 0.1.1 (BMW iDrive 7 MGU, reported by a human): TorrServer by IP
+address passed «Проверить», but TMDB (`api.themoviedb.org`) and a Jackett/JacRed parser by host name
+both showed «Сервер недоступен». The cause below is INFERRED from mgu-uplink's documentation and
+peer projects; **it has not been observed or confirmed on a car, and 0.1.2 has not been run on a car.**
+Every result comes from a laptop (macOS, emulator) or Docker (linux/amd64).
+
+### Fixed
+
+- **Names are resolved through the mgu-uplink lease DNS** (ADR-0027). mgu-uplink routes the service
+  uids but provides no resolver; the head unit's system resolver does not answer internet names.
+  Core now resolves host names itself through the `dns` servers of `/run/mgu-uplink/lease.json`
+  (IPv4, `ip` or `ip:port`, one resolver per server, TTL cache, re-read when the lease changes), and
+  falls back to the system resolver when there is no lease. IP literals and `localhost` skip it.
+  Expected effect: TMDB and parsers by host name work when mgu-uplink is online. Not verified on a car.
+- **The player resolves TorrServer host names the same way** (`native/player/src/dns.c`, option
+  `--dns-lease`; system resolver as fallback). A TorrServer given by IP address was never affected.
+- **JacRed probe**: a classic JacRed whose `/api/v1.0/conf` answers only `{"apikey": true|false}`
+  (for example `jac.black`) is accepted; before, «Проверить» reported `bad_response`.
+- **Retries** skip TLS failures and `ENOTFOUND`; the TLS-versus-other classification no longer looks
+  at the host name in the error text (it could match); Node 8 TLS offers the full curve list
+  (`ecdhCurve: 'auto'`).
+- **Banner**: «Нет связи: показаны сохранённые данные» appears only when TMDB answers were really
+  served from the cache (`net.state.cached`). Otherwise it reads «Нет связи с TMDB (DNS)» (or another
+  reason), or «TMDB отвечает с перебоями» when degraded.
+- UI: editors start with focus on the first field (not on the rail); Save / Delete / Cancel moved into
+  the title row, so nothing is clipped at the 638 px edge; a drawn radio mark replaces the «○» glyph;
+  the Settings title stays fixed above the category list; the rail and Settings selection has a
+  stronger fill with a white label (contrast checked by tests); disabled buttons have an outline and
+  grey text instead of a fill; the test result line has its own wrapped line under the buttons.
+
+### Added
+
+- **Real error causes in «Проверить»** (contract API 1.1.0, additive, `PROTO` stays 1): new status
+  `dns`, TLS failures of TMDB and parsers reported as `tls` (0.1.1 said `unreachable`), plus `cause`
+  (for example `ENOTFOUND`, `EAI_AGAIN`, `ECONNREFUSED`, `CERT_NOT_YET_VALID`) and `clockSuspect`
+  (certificate date error while the clock is behind the build date). The UI shows the cause and a
+  hint to check the date and time. A 1.0 UI cannot read the `dns` status (`bad_reply`), so app and
+  Core are released together (see CORE_API.md §2.1).
+- **Diagnostics**: name resolution (via mgu-uplink with N DNS / system DNS), lease yes/no and its
+  update time, the last DNS error, Core clock («отстают» when behind) and build date, Node and
+  OpenSSL of the service, the last transport error per service (TMDB, images, parser, TorrServer),
+  and a button «Проверить связь с TMDB» (new method `diag.net`: DNS and one HTTPS request without the
+  key; HTTPS 401 is the normal good result). Core logs one «name lookup» line at start.
+  `net.state` and `diag.status.net` carry `cached`, `reason`, `cause`, `clockSuspect`.
+- Dev: fake Core option `--net-fault none|dns|cached|tls|clock|refused`; env `CINEDRIVE_UPLINK_LEASE`
+  points Core at a FIXTURE lease on the desk or in Docker.
+
+### Tests (desk)
+
+`npm test` (Node 23.7.0): pass 1977, fail 0. `sh test/node8.sh` (Node 8.16.2, Docker): pass 1949,
+fail 0, skip 28. Player (Docker, Ubuntu 18.04 and Debian 12): ctest 6/6, integration pass 34, fail 0;
+e2e with the real player pass 19, fail 0. In Docker with the system resolver deliberately broken
+(`--dns 127.0.0.1`) and a FIXTURE lease, TMDB answered 401 and a parser answered `ok`; without a
+lease the result was `dns`. These do not prove anything about the head unit.
+
+### Versions and release notes
+
+- Versions 0.1.2 (`package.json`, `app.json`, `mgu-repo.json`, app fallback version, Core default).
+- `BUILD_FLOOR` in `packages/core/clock_floor.js` (2026-12-06) must be moved to the release date at
+  each release; it is not yet in the release checklist (open item in TASKS.md).
+
 ## 0.1.1 (experimental, not yet tagged)
 
 - **Built-in TMDB key** (ADR-0026): the release build writes the owner's TMDB v3 key from the GitHub

@@ -252,7 +252,7 @@ function createPlayback(opts) {
         /** best-effort connect (learns the player caps); never throws */
         warmup: () => { connectCtlNow(1500).then(() => {}, () => {}); },
         probe: async (entry, signal) => {
-            const c = createTorrServerClient({ id: entry.entryId, baseUrl: entry.url, user: entry.user || '', password: entry.password || '' }, { http: http, ownership: own });
+            const c = createTorrServerClient({ id: entry.entryId, baseUrl: entry.url, user: entry.user || '', password: entry.password || '' }, { http: http, ownership: own, log: (lvl, msg, f) => { const fn = log[lvl] || log.debug; fn.call(log, msg, f); } });
             const started = Date.now();
             const r = await c.probe({ signal: signal });
             return { latencyMs: Date.now() - started, version: r.version || undefined };

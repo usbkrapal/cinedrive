@@ -12,9 +12,11 @@ BMW iDrive 7 (головное устройство MGU). Без браузер�
 карточка с актёрами, сезонами и сериями, поиск раздач через ваш парсер, просмотр через ваш
 TorrServer во встроенном плеере, «Продолжить», закладки и история, настройки, режим движения.
 
-### Статус: экспериментальная версия 0.1.0
+### Статус: экспериментальная версия 0.1.2
 
-> **Ничего не проверено на автомобиле.** Версия 0.1.0 собрана и проверена только на компьютере
+> **Версия 0.1.2 на автомобиле не проверена.** При первой поездке с 0.1.1 имена TMDB и парсеров не
+> находились (у mgu-uplink нет DNS); 0.1.2 ищет имена через DNS mgu-uplink, но это ещё предстоит
+> проверить на машине. Остальное тоже: версия собрана и проверена только на компьютере
 > (эмулятор, Docker, тестовые серверы-заглушки). Как она поведёт себя на головном устройстве —
 > датчики стоянки, звук через динамики, аппаратное декодирование, сеть, установка через Store —
 > никто ещё не измерял. Всё, что зависит от машины, написано по документации платформы и при
@@ -96,9 +98,11 @@ It offers a TMDB catalogue (home, movies, series, cartoons, anime), search with 
 details with cast, seasons and episodes, source search through your parser, playback through your
 TorrServer in the built-in player, continue watching, bookmarks, history, settings and a driving mode.
 
-### Status: experimental 0.1.0
+### Status: experimental 0.1.2
 
-> **Nothing has been verified on a car.** 0.1.0 was built and tested only on a laptop (emulator,
+> **0.1.2 has not been run on a car.** The first car test of 0.1.1 showed that TMDB and parser host
+> names did not resolve (mgu-uplink has no DNS); 0.1.2 resolves names through the uplink lease DNS,
+> which still has to be checked on the car. Everything else is unverified too: the code was built and tested only on a laptop (emulator,
 > Docker, mock servers). Its behaviour on the head unit (park signals, car audio, hardware decoding,
 > network, Store install) has not been measured. Everything car-specific is written to the
 > documented platform facts and fails safe (no picture, software decode, an error message). Install

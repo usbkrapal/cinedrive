@@ -35,7 +35,8 @@ function fakeKitCtx() {
 }
 
 /**
- * @param {{profile?: 'demo'|'empty', player?: boolean, parked?: boolean, xready?: object, screen?: object}} [o]
+ * @param {{profile?: 'demo'|'empty', player?: boolean, parked?: boolean, xready?: object, screen?: object, netFault?: string}} [o]
+ * netFault: dev/fake_core.js --net-fault (none|dns|cached|tls|clock|refused)
  */
 async function startHarness(o) {
     o = o || {};
@@ -46,7 +47,7 @@ async function startHarness(o) {
         player = createFakePlayer({ sockPath: psock, ctlPath: ctl, shmDir: path.join(dir, 'shm'), durationMs: o.durationMs || 600000, stepMs: 0 });
         await player.start();
     }
-    const fake = createFakeCore({ socketPath: sock, imgDir: path.join(dir, 'img'), profile: o.profile || 'demo', latencyMs: 0, playerCtlPath: o.player ? ctl : undefined, seed: 1, clock: o.clock, builtinTmdbKey: o.builtinTmdbKey, builtinTmdbKeyError: o.builtinTmdbKeyError });
+    const fake = createFakeCore({ socketPath: sock, imgDir: path.join(dir, 'img'), profile: o.profile || 'demo', latencyMs: 0, playerCtlPath: o.player ? ctl : undefined, seed: 1, clock: o.clock, builtinTmdbKey: o.builtinTmdbKey, builtinTmdbKeyError: o.builtinTmdbKeyError, netFault: o.netFault });
     await fake.start();
     const core = await connectCore({ path: sock, version: 'test' });
     const k = fakeKitCtx(), clk = fakeClock(), link = new FakeLink(o.linkOpts || {});

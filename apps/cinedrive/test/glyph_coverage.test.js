@@ -41,7 +41,7 @@ function collect() {
 describe('glyph coverage of every UI string (baked Inter atlases)', () => {
     it('finds the strings (sanity)', () => {
         const all = collect().join('');
-        assert.ok(all.indexOf('Главная') >= 0 && all.indexOf('●') >= 0 && all.indexOf('○') >= 0);
+        assert.ok(all.indexOf('Главная') >= 0 && all.indexOf('●') >= 0);
     });
     it('no character falls back to the .notdef box in any face or size', () => {
         const faces = ui.defaultFaces(), eng = new ui.TextEngine(faces);
@@ -56,6 +56,7 @@ describe('glyph coverage of every UI string (baked Inter atlases)', () => {
         }));
         assert.deepStrictEqual(missing, [], 'unbaked glyphs (add them to CHARSET in tools/bake_fonts.js):\n' + missing.join('\n'));
     });
+    // «○» is no longer used in Settings (a drawn radio, kit.radio), but stays baked for the wizard's «●»
     it('the radio marks are real glyphs, not look-alikes', () => {
         const faces = ui.defaultFaces();
         ['regular', 'bold'].forEach(w => faces[w].sizes.forEach(e => [0x25CF, 0x25CB].forEach(cp => assert.ok(e.glyphs[cp], w + '@' + e.size + ' U+' + cp.toString(16)))));

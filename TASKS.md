@@ -1,4 +1,4 @@
-# CINEDRIVE tasks (phases 1-5 and releases 0.1.0, 0.1.1)
+# CINEDRIVE tasks (phases 1-5 and releases 0.1.0, 0.1.1, 0.1.2)
 
 Source of scope: [docs/ROADMAP.md](docs/ROADMAP.md). Areas (owners): **ui**, **emulator**, **player**,
 **providers**, **core**; **scaffold** for repo-wide infrastructure. Every task also meets the
@@ -7,6 +7,21 @@ SPDX, notices). `[desk]` = laptop/Docker only; `[car]` = needs the car and a hum
 
 Status markers: `[ ]` open, `[~]` in progress, `[x]` done (desk acceptance met; evidence noted). `[x]`
 never means anything was checked on the car.
+
+## Release 0.1.2: lease DNS and error causes (ADR-0027) [desk], then [car]
+
+- [x] **REL-11 Lease DNS in Core and player, contract API 1.1.0, UI and fixes** (core + player + ui):
+  names resolved through `/run/mgu-uplink/lease.json`; causes kept; Diagnostics and `diag.net`;
+  editor, radio, title, contrast and disabled-button fixes; versions 0.1.2. *Evidence:* STATUS
+  "0.1.2" (npm test 1977, node8 1949, player integration 34/34, e2e 19/19). Desk only.
+- [ ] **REL-12 Car re-test of DNS and TLS** (human) [car]: CAR_TEST_PLAN C3 «Проверка DNS и TLS».
+  Confirms or refutes the lease-DNS diagnosis; photos of Diagnostics «Имена», the TMDB connection
+  button, and all «Проверить» lines.
+- [ ] **REL-13 Add `BUILD_FLOOR` to the release checklist** (release): `packages/core/clock_floor.js`
+  moves to the release date at each release (now 2026-12-06).
+- [ ] **REL-14 Re-shoot screenshots 03b, 04, 05, 06, 06b, 10** (ui): still show the old rail colour
+  or the old Diagnostics layout.
+- [ ] **REL-15 Tag and publish 0.1.2** (owner/lead): needs the `TMDB_API_KEY` secret (REL-7, REL-8).
 
 ## Release 0.1.1: built-in TMDB key (ADR-0026) [desk], then [car]
 

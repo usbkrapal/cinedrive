@@ -13,7 +13,7 @@ Anything not labelled is a design decision, not a fact.
 | C2 | Each app runs as its own uid (12203 and up). An unexpected exit wipes the app's data folder; a second one uninstalls the app (CorruptAppsHandler) | VERIFIED (maintainer statement), MGU_COMPATIBILITY §6 |
 | C3 | Drawing goes through mgu-render's socket: draw ops, glyph atlases (no text engine), pictures ≤ 1024 px, 32 MiB of pictures per app, an app silent for 3 s is hidden | VERIFIED in the `1d9dfec` copy; INFERRED for 0.6.21, MGU_COMPATIBILITY §4 |
 | C4 | Video: a separate program writes I420 frames into `/dev/shm/mgu-video-<name>` (MGVF); the file must be owned by the app uid, root or `nobody`; the app draws op 19 | VERIFIED, `CD/cauliflowermossgrape_idrive7-apps/kit/renderd/PROTOCOL.md` "Video" |
-| C5 | The head unit has no internet route of its own; mgu-uplink lets out only uids registered by tools via `component.json` `internet`/`uids`, never root | VERIFIED, MGU_COMPATIBILITY §10.4 |
+| C5 | The head unit has no internet route of its own; mgu-uplink lets out only uids registered by tools via `component.json` `internet`/`uids`, never root, and it provides no DNS resolver: names are resolved through the lease `dns` servers (ADR-0027) | VERIFIED (uplink) / INFERRED (resolver), MGU_COMPATIBILITY §10.4 |
 | C6 | glibc 2.27, x86-64, loader `/lib/ld-linux-x86-64.so.2`; native code targets glibc ≤ 2.27 or is fully static | VERIFIED, MGU_COMPATIBILITY §1 |
 | C7 | Hardware H.264/VP9 decode via the unit's Intel MSDK is car-proven; HEVC is UNKNOWN | MGU_COMPATIBILITY §9, PLAYER_RESEARCH §1 |
 | C8 | The only car-proven audio path is BMW MediaPlayer `playFile` on a local file | PLAYER_RESEARCH §2.1-2.2 |
@@ -171,6 +171,15 @@ audioAppend, time, buffer, video, stats, ended, error`), with one change: `open`
 token is issued by Core (§5.3).
 
 ## 5. Data and control flows
+
+### 5.0 Name resolution (ADR-0027)
+
+mgu-uplink gives the service uids a route but no resolver. Every outbound request of Core goes
+through `packages/networking/http.js` with `lookup` = `packages/networking/uplink_dns.js`: it resolves
+IPv4 names through the `dns` servers of `/run/mgu-uplink/lease.json` (re-read when the lease
+changes), falls back to the system resolver when there is no lease, and skips IP literals and
+`localhost`. The player does the same for TorrServer host names (`native/player/src/dns.c`). Failures
+keep a cause (`dns`, `tls`, `cause`) up to the UI (CORE_API.md §9.1). Not verified on a car.
 
 ### 5.1 Browse
 

@@ -74,17 +74,47 @@ function save(app, patch, opts) {
     });
 }
 
-/** settings.test of a saved entry -> a short localized result line. */
-function testText(app, r) {
-    if (r.status === 'ok') return app.t('settings.test.ok', { ms: r.latencyMs != null ? r.latencyMs : '?' }) + (r.version ? ' · ' + r.version : '');
-    const named = app.t('settings.test.' + r.status);
-    const msg = named !== 'settings.test.' + r.status ? named : kit.errorText(app, { code: r.status });
-    return app.t('settings.test.fail', { msg: msg });
+// contract 1.1: cause is a low-level code (ENOTFOUND, CERT_HAS_EXPIRED, ...), never a URL
+const CAUSE_RE = /^[A-Z0-9_]{1,40}$/;
+/** A key of `app.t` or null when the table has no such key. */
+function known(app, key) { const s = app.t(key); return s !== key ? s : null; }
+/** Core's English detail -> localized words, or '' when it only repeats the cause / is not safe to show. */
+function detailText(app, r) {
+    const d = typeof r.detail === 'string' ? r.detail.trim() : '';
+    if (!d || d === r.cause || CAUSE_RE.test(d)) return '';
+    if (/^not TorrServer MatriX$/i.test(d)) return app.t('settings.test.detail.notMatrix');
+    if (/^unsupported server$/i.test(d)) return app.t('settings.test.detail.unsupported');
+    if (/^redirect to another host$/i.test(d)) return app.t('settings.test.detail.redirect');
+    if (/^HTTP \d{3}$/.test(d)) return d;
+    // anything else only when it cannot be a URL or a key (short words, no ':' '/' '@' '=' '?')
+    return /^[A-Za-z0-9 ._-]{1,40}$/.test(d) && /[a-z] [a-z]/i.test(d) ? d : '';
 }
-function runTest(app, kind, entryId) {
+/**
+ * settings.test reply -> {text, ok, cause}: a short localized line (Settings rows, the wizard). The cause
+ * code (1.1) names what really failed (DNS, TLS, refused) instead of a bare «Сервер недоступен»; a 1.0
+ * Core sends no cause and gets the plain status text.
+ */
+function testResult(app, r) {
+    if (r.status === 'ok') return { ok: true, text: app.t('settings.test.ok', { ms: r.latencyMs != null ? r.latencyMs : '?' }) + (r.version ? ' · ' + r.version : '') };
+    const cause = typeof r.cause === 'string' && CAUSE_RE.test(r.cause) ? r.cause : '';
+    const byCause = cause && (r.status === 'unreachable' || r.status === 'tls' || r.status === 'timeout') ? known(app, 'settings.test.cause.' + cause) : null;
+    let msg = byCause || known(app, 'settings.test.' + r.status) || kit.errorText(app, { code: r.status });
+    const extra = [];
+    const det = detailText(app, r);
+    if (det) extra.push(det);
+    if (cause) extra.push(app.t('settings.test.code', { c: cause }));
+    if (r.clockSuspect === true) extra.push(app.t('settings.test.clock'));
+    if (extra.length) msg += ' · ' + extra.join(' · ');
+    return { ok: false, text: app.t('settings.test.fail', { msg: msg }), cause: cause || null };
+}
+/** settings.test of a saved entry -> a short localized result line. */
+function testText(app, r) { return testResult(app, r).text; }
+/** Runs settings.test; resolves to {text, ok} (never rejects). */
+function runTestResult(app, kind, entryId) {
     const a = { kind: kind };
     if (entryId) a.entryId = entryId;
-    return app.call('settings.test', a).then(r => testText(app, r), e => app.t('settings.test.fail', { msg: kit.errorText(app, e) }));
+    return app.call('settings.test', a).then(r => testResult(app, r), e => ({ ok: false, text: app.t('settings.test.fail', { msg: kit.errorText(app, e) }) }));
 }
+function runTest(app, kind, entryId) { return runTestResult(app, kind, entryId).then(r => r.text); }
 
-module.exports = { withCleared: withCleared, cycle: cycle, value: value, urlProblem: urlProblem, hostOf: hostOf, newEntryId: newEntryId, writable: writable, save: save, testText: testText, runTest: runTest, SETTINGS: S.SETTINGS, CONSENT_VERSION: S.CONSENT_VERSION };
+module.exports = { withCleared: withCleared, cycle: cycle, value: value, urlProblem: urlProblem, hostOf: hostOf, newEntryId: newEntryId, writable: writable, save: save, testText: testText, testResult: testResult, runTest: runTest, runTestResult: runTestResult, SETTINGS: S.SETTINGS, CONSENT_VERSION: S.CONSENT_VERSION };

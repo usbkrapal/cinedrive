@@ -14,7 +14,12 @@
 //   share is also capped at opts.imgRamCapBytes (default IMG_RAM_CAP_MGU = 32 MiB; UNVERIFIED ON CAR
 //   whether that is affordable next to MainApp and the player). On emu the image dir is on disk.
 // - http: the transport for TMDB, parsers, TorrServer and images (default packages/networking/http.js
-//   through one limiter: 8 concurrent). Tests pass a loopback adapter.
+//   through one limiter: 8 concurrent). Tests pass a loopback adapter. Names resolve through the
+//   mgu-uplink lease (packages/networking/uplink_dns.js). Each consumer gets the transport wrapped
+//   with its service name so the last transport failure per service (tmdb, images, parser,
+//   torrserver) shows in diag.status. dnsStatus (optional): () -> uplink_dns status() for
+//   diag.status (default: the shared resolver's); lookup (optional): the resolver diag.net uses;
+//   diagNetMs (tests only): {dns, https, total} overrides diag.net's time budget.
 // - playerCtlPath: the player's player-ctl.sock (CINEDRIVE_PLAYER_CTL_SOCK); without it
 //   playback.prepare answers player_down.
 // - The socket is chmod'ed to opts.socketMode (default 0600) after every listen(); `checkPeer`
@@ -51,6 +56,20 @@ function defaultHttp() {
     return { request: o => client.request(o) };
 }
 
+function defaultDnsStatus() {
+    return require('../networking/http').dnsStatus();
+}
+
+/** The transport as one service sees it: transport failures are recorded in net (diag.status). */
+function serviceHttp(http, net, service) {
+    return {
+        request: o => http.request(o).then(r => { net.ok(service); return r; }, e => {
+            if (e && (e.code === 'ENET' || e.code === 'ETIMEDOUT')) net.fail(service, e);
+            throw e;
+        })
+    };
+}
+
 /** Image share of `cache.maxMB` bytes: 3/4, capped on mgu where the image dir is tmpfs (RAM). */
 function imageBudget(totalBytes, o) {
     const share = totalBytes - Math.floor(totalBytes / 4);
@@ -78,11 +97,11 @@ function createCore(opts) {
     const net = createNetState({ clock: clock, onChange: v => broadcast('net.state', v) });
     const jsonCache = createJsonCache({ dir: opts.cacheDir || path.join(opts.stateDir, 'cache'), clock: clock, log: log.child('cache') });
     const imageStore = createImageStore({ dir: opts.imgDir || path.join(opts.stateDir, 'img'), log: log.child('img') });
-    const catalog = createCatalog({ settings: settings, http: http, cache: jsonCache, net: net, log: log.child('tmdb') });
-    const images = createImageService({ store: imageStore, http: http, imageBase: () => settings.value('tmdb.imageBase'), log: log.child('img') });
+    const catalog = createCatalog({ settings: settings, http: serviceHttp(http, net, 'tmdb'), cache: jsonCache, net: net, log: log.child('tmdb') });
+    const images = createImageService({ store: imageStore, http: serviceHttp(http, net, 'images'), imageBase: () => settings.value('tmdb.imageBase'), log: log.child('img') });
     let playback = null;
-    const sources = createSources({ settings: settings, catalog: catalog, http: http, history: history, caps: () => playback.caps(), clock: clock, log: log.child('sources') });
-    playback = createPlayback({ settings: settings, sources: sources, library: library, history: history, http: http, stateDir: opts.stateDir,
+    const sources = createSources({ settings: settings, catalog: catalog, http: serviceHttp(http, net, 'parser'), history: history, caps: () => playback.caps(), clock: clock, log: log.child('sources') });
+    playback = createPlayback({ settings: settings, sources: sources, library: library, history: history, http: serviceHttp(http, net, 'torrserver'), stateDir: opts.stateDir,
         playerCtlPath: opts.playerCtlPath, connectCtl: opts.connectCtl, version: version, clock: clock, log: log.child('playback'),
         pollMs: opts.pollMs, preloadStallMs: opts.preloadStallMs, preloadIntervalMs: opts.preloadIntervalMs, workBudgetMs: opts.workBudgetMs });
 
@@ -105,7 +124,9 @@ function createCore(opts) {
         const built = buildCommands({
             settings: settings, library: library, catalog: catalog, images: images, sources: sources, playback: playback,
             imageStore: imageStore, jsonCache: jsonCache, net: net, version: version, platform: opts.platform || 'emu',
-            clock: clock, startedAt: startedAt, broadcast: broadcast, applyCacheBudget: applyCacheBudget, log: log
+            clock: clock, startedAt: startedAt, broadcast: broadcast, applyCacheBudget: applyCacheBudget, log: log,
+            http: http, dnsStatus: typeof opts.dnsStatus === 'function' ? opts.dnsStatus : defaultDnsStatus,
+            lookup: typeof opts.lookup === 'function' ? opts.lookup : undefined, diagNetMs: opts.diagNetMs
         });
         server = createIpcServer({
             path: opts.socketPath,
@@ -125,6 +146,11 @@ function createCore(opts) {
         started = true;
         playback.warmup();
         log.info('core started', { version: version, proto: PROTO, api: api.API_VERSION });
+        // where names come from (no addresses): on the car 'lease' is expected once the uplink is online
+        try {
+            const ds = (typeof opts.dnsStatus === 'function' ? opts.dnsStatus : defaultDnsStatus)();
+            log.info('name lookup', { source: ds.source, lease: ds.lease, dnsServers: ds.dnsServers, node: process.version, openssl: process.versions.openssl || '' });
+        } catch (e) { /* diagnostics only */ }
     }
 
     async function stop() {

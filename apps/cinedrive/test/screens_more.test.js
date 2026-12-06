@@ -200,6 +200,9 @@ describe('diagnostics screen', () => {
     it('shows Core, player and network state without secrets or URLs (snapshot)', async () => {
         const h = await startHarness({ clock: () => 1700000000000 });
         try {
+            // the FAKE Core reports the Node/OpenSSL it runs on: fixed here so the snapshot is the same on Node 8 and current Node
+            const call = h.app.call;
+            h.app.call = (n, a, o) => (n === 'diag.status' ? call(n, a, o).then(r => Object.assign({}, r, { runtime: { node: 'v8.16.2', openssl: '1.0.2s' } })) : call(n, a, o));
             h.app.open('diag'); await h.settle();
             const lines = h.lines();
             assertInsideSafe(lines, h.host.view.safe);

@@ -93,7 +93,9 @@ function jacredHandler(opts) {
             // "JacRed accepts both"); `opts.confQueryOnly` simulates a server that reads only the query.
             const key = ctx.query.apikey || (opts.confQueryOnly ? '' : req.headers['x-api-key']);
             const ok = !opts.apiKey || key === opts.apiKey;
-            return send(res, 200, fixture(ok ? 'jacred/conf.json' : 'jacred/conf_badkey.json', ctx.origin), { 'Content-Type': 'application/json' });
+            // `opts.confLegacy`: a classic JacRed (before the "jacred"/"version" fields) answers {"apikey": bool} only
+            const name = opts.confLegacy ? (ok ? 'jacred/conf_legacy.json' : 'jacred/conf_legacy_badkey.json') : (ok ? 'jacred/conf.json' : 'jacred/conf_badkey.json');
+            return send(res, 200, fixture(name, ctx.origin), { 'Content-Type': 'application/json' });
         }
         const m = /^\/api\/v2\.0\/indexers\/([^/]+)\/results$/.exec(ctx.path);
         if (!m) return send(res, 404, '');

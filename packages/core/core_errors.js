@@ -2,8 +2,28 @@
 'use strict';
 // Provider/transport errors -> contract error codes (docs/CORE_API.md §2.3). The detail names the
 // service (tmdb, parser:<entryId>, torrserver:<entryId>, images), never a URL, key, header or body.
+//
+// Network failures are told apart (contract 1.1): `tls` (certificate / handshake), `dns` (the name
+// could not be resolved: on the car usually no uplink lease or its DNS server not answering) and
+// `unreachable` (anything else at connection level).
 
 const { ipcError } = require('../ipc/ipc_server');
+
+const CODE_RE = /^[A-Z0-9_]{1,40}$/;
+
+/** Plain low-level cause code of a provider or transport error, or null. */
+function causeOf(e) {
+    if (!e) return null;
+    const c = typeof e.causeCode === 'string' ? e.causeCode : typeof e.cause === 'string' ? e.cause : null;
+    return c && CODE_RE.test(c) ? c : null;
+}
+
+/** 'tls' | 'dns' | 'unreachable' for a NETWORK / ENET failure. */
+function networkKind(e) {
+    if (e && e.tls) return 'tls';
+    if (e && e.dns) return 'dns';
+    return 'unreachable';
+}
 
 /**
  * @param {*} e ProviderError (packages/providers/common/provider_errors.js), transport error or ipcError
@@ -18,7 +38,7 @@ function toIpcError(e, service) {
         case 'AUTH': return ipcError('auth', service);
         case 'TIMEOUT': case 'ETIMEDOUT': return ipcError('timeout', service);
         case 'CANCELED': case 'ECANCELED': return ipcError('canceled');
-        case 'NETWORK': case 'ENET': return ipcError(e.tls ? 'tls' : 'unreachable', service);
+        case 'NETWORK': case 'ENET': return ipcError(networkKind(e), service);
         case 'RATE_LIMITED': return ipcError('rate_limited', service);
         case 'NOT_FOUND': return ipcError('not_found', service);
         case 'CONSENT_REQUIRED': return ipcError('consent_required', 'keyed_link');
@@ -40,4 +60,4 @@ function isNetworkFailure(e) {
     return code === 'HTTP' && e.status >= 500;
 }
 
-module.exports = { toIpcError: toIpcError, isNetworkFailure: isNetworkFailure };
+module.exports = { toIpcError: toIpcError, isNetworkFailure: isNetworkFailure, networkKind: networkKind, causeOf: causeOf };

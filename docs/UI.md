@@ -77,7 +77,23 @@ ADR-0021 + [CORE_API.md](CORE_API.md) (Core contract), [PLAYER_CLIENT.md](PLAYER
   cache (clear), diagnostics, about (versions, TMDB notice in RU and EN, no-content notice).
 - **Consent page** (ADR-0020): opens only while parked, closes when the car moves; «Принимаю» only
   after scrolling to the end; saves `playback.vimConsent {version}` and the mode in one `settings.set`.
-- **Diagnostics**: `diag.status` (no secrets, no URLs), renderer and picture budget, park gate state.
+- **Diagnostics**: `diag.status` (no secrets, no URLs), renderer and picture budget, park gate state; two
+  columns (this app, service runtime and the last error per service | Core and network), compact so that the
+  worst case (lease, DNS error, clock behind, an error per service) fits the 638 px layer without scrolling
+  (the page has no focusable lines; tested in RU and EN). Contract 1.1: names via the mgu-uplink lease (N DNS)
+  or the system DNS, lease yes/no or its update time (`12-06 10:00:00 UTC`), Core clock with «(отстают)» and
+  the build date only when behind, Node/OpenSSL of the service, the last error per service (kind unless the
+  cause code says it, cause code, time; the date only when not today by Core's clock; «снова OK» time). «Проверить связь с TMDB» runs `diag.net` (DNS, then one HTTPS
+  request without a key; HTTPS OK 401 is the good result); a 1.0 Core says it cannot.
+- **Settings tests** («Проверить»): the result is on its own line under the row (2 lines max), with the cause
+  in words (DNS, TLS, refused, reset, no route, certificate expired / not yet valid) and «код ENOTFOUND»;
+  a certificate date error adds «проверьте дату и время в машине» (`settings_model.testResult`).
+- **Banner** (`kit.netBannerText`): «Нет связи: показаны сохранённые данные» only when net.state says
+  `cached: true`; otherwise «Нет связи с TMDB (DNS)» (reason from net.state) or «TMDB отвечает с перебоями»;
+  the clock hint when `clockSuspect`. The state is also read from `diag.status` after every connect, because
+  Core's first net.state can arrive before the link listens. Rows that failed name a network reason.
+- **Editors** (parser / TorrServer): focus starts on the first field; Сохранить / Удалить / Отмена share the
+  title row so nothing is under the 638 px edge.
 - **Keyboard**: RU / EN / digits / symbols; URL mode (EN, quick keys `http://` `https://` `:` `/`), secret
   mode (masked, «Показать»), max length.
 

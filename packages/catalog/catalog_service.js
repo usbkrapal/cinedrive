@@ -97,8 +97,12 @@ function createCatalog(opts) {
         } catch (e) {
             if (e && (e.code === 'CANCELED' || (signal && signal.aborted))) throw ipcError('canceled');
             if (isNetworkFailure(e)) {
-                if (net) net.tmdb(e.code === 'RATE_LIMITED' || e.code === 'HTTP' ? 'degraded' : 'offline');
-                if (hit) { log.info('tmdb unreachable, cached answer served', { what: name, ageS: Math.round(hit.ageMs / 1000) }); return hit.value; }
+                if (net) net.tmdb(e.code === 'RATE_LIMITED' || e.code === 'HTTP' ? 'degraded' : 'offline', e);
+                if (hit) {
+                    log.info('tmdb unreachable, cached answer served', { what: name, ageS: Math.round(hit.ageMs / 1000) });
+                    if (net && net.servedFromCache) net.servedFromCache();
+                    return hit.value;
+                }
             } else if (net && e && e.code === 'AUTH') net.tmdb('ok');
             throw toIpcError(e, 'tmdb');
         }
@@ -199,7 +203,7 @@ function createCatalog(opts) {
             const c = getClient();
             const started = Date.now();
             try { await c.configuration({ signal: signal }); } catch (e) {
-                if (net && isNetworkFailure(e)) net.tmdb('offline');
+                if (net && isNetworkFailure(e)) net.tmdb(e.code === 'RATE_LIMITED' || e.code === 'HTTP' ? 'degraded' : 'offline', e);
                 throw e;
             }
             if (net) net.tmdb('ok');

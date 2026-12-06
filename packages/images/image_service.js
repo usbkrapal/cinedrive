@@ -15,7 +15,7 @@
 // - At most `maxDecodes` (1) decodes at a time. Every CPU-heavy step yields to the event loop about
 //   every 8 ms: JPEG decode, PNG unfilter + RGBA conversion, premultiply and resize (slice_runner.js).
 //   Size caps: ≤ 8192 px per side; JPEG ≤ 9 Mpx, PNG ≤ 4 Mpx (maxPngPixels).
-// - Errors (ipc codes): not_found (404 / bad path), unreachable, timeout, canceled, upstream (other
+// - Errors (ipc codes): not_found (404 / bad path), tls, dns, unreachable, timeout, canceled, upstream (other
 //   statuses, not an image, progressive JPEG or other unsupported format, too big).
 // Logs: host only, never the path's query (there is none) or headers.
 
@@ -87,7 +87,8 @@ function createImageService(opts) {
             if (code === 'ETIMEDOUT') throw ipcError('timeout', 'images');
             if (code === 'ETOOBIG') throw ipcError('upstream', 'image larger than 2 MiB');
             if (e && e.tls) throw ipcError('tls', 'images');
-            if (code === 'ENET') throw ipcError('unreachable', 'images');
+            // same split as core_errors.networkKind (contract 1.1): the name did not resolve -> dns
+            if (code === 'ENET') throw ipcError(e.dns ? 'dns' : 'unreachable', 'images');
             throw ipcError('upstream', 'images');
         }
         stats.fetched++;

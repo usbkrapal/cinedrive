@@ -207,3 +207,4 @@ Emulator patches: put a module in `dev/emu_patches/*.js` exporting `apply(staged
 | [0024](docs/adr/0024-supervisor-and-store-packaging.md) | Root supervisor, launcher, fixed uids 3941/3942, Store packaging and publishing |
 | [0025](docs/adr/0025-core-implementation-0-1-0.md) | Core 0.1.0: images decoded in Core, catalogue cache, selection, playback |
 | [0026](docs/adr/0026-built-in-tmdb-key.md) | Built-in TMDB key from the `TMDB_API_KEY` secret, only in cinedrive-d; wins over a stored key; no key item in Settings/wizard |
+| [0027](docs/adr/0027-uplink-lease-dns.md) | Core resolves names through the mgu-uplink lease DNS (`/run/mgu-uplink/lease.json`), system resolver without a lease; network failures keep their cause (contract API 1.1: `dns`, `cause`, `clockSuspect`, `diag.net`) |

@@ -11,6 +11,10 @@ const RAIL = ['home', 'search', 'movies', 'series', 'cartoons', 'anime', 'librar
 const RAIL_LOCKED_MOVING = ['search', 'settings'];     // ADR-0020: no search, keyboard or settings in motion
 // Browse / Search grids stop at 10 pages (200 cards): the scene and the focus graph stay bounded on the head unit.
 const MAX_GRID_PAGES = 10;
+// Selected section (rail, Settings categories): a fill that is itself a non-text cue of >= 3:1 against the
+// rail (surface) and the page (bg), WCAG 1.4.11, with the white bold label on it >= 4.5:1. The theme's
+// accentTint (1.27:1 on surface) stays for badges; docs/DESIGN.md §10. Tested in design_review.test.js.
+const SELECTED = Object.freeze({ fill: '#3166B5', focusFill: '#356DBD' });
 
 // 280 at 1790 px: the longest label («Мультфильмы», 219 px bold) + rail and item padding fits (test: rail labels fit).
 function railWidth(ctx) { return Math.max(200, Math.min(280, Math.round(ctx.view.safe.w * 0.16))); }
@@ -68,17 +72,17 @@ function rail(ctx, selected) {
     const moving = !!(app.drive && app.drive.moving());
     RAIL.forEach(id => {
         const on = id === selected, locked = moving && RAIL_LOCKED_MOVING.indexOf(id) >= 0;
-        // selected: accent tint, bold accent label (tint + weight + colour, never colour alone; docs/DESIGN.md §7).
+        // selected: SELECTED fill (>= 3:1 non-text cue), bold white label (fill + weight, never colour alone; docs/DESIGN.md §7).
         // locked while moving (ADR-0020): disabled label colour; still focusable, a press explains the lock
         const b = ui.Button({
             key: 'rail:' + id, variant: 'rail', height: r.itemH, minHeight: r.itemH, padding: [0, r.padIn], justify: 'start',
-            background: on ? t.colors.accentTint : undefined, focusBackground: on ? t.colors.accentTintHi : undefined,
+            background: on ? SELECTED.fill : undefined, focusBackground: on ? SELECTED.focusFill : undefined,
             onPress: () => {
                 if (RAIL_LOCKED_MOVING.indexOf(id) >= 0 && app.drive.moving()) { toast(ctx.host, app.t('toast.moving')); return; }
                 app.openSection(id);
             }
         }, t);
-        b.add(ui.Text({ key: 'rail:' + id + ':label', text: app.t('rail.' + id), style: on ? t.type.bodyStrong : t.type.body, color: locked ? t.colors.textDisabled : on ? t.colors.accentHi : t.colors.textDim }));
+        b.add(ui.Text({ key: 'rail:' + id + ':label', text: app.t('rail.' + id), style: on ? t.type.bodyStrong : t.type.body, color: locked ? t.colors.textDisabled : on ? t.colors.text : t.colors.textDim }));
         sv.add(b);
     });
     return sv;
@@ -160,6 +164,13 @@ function cardHeight(ctx, size, lines) {
     return size.h + (lines != null ? lines : 2) * (t.space(1) + lh);
 }
 
+/** «Не удалось загрузить ряд», with the reason when it is a network one (DNS, TLS, ...: contract 1.1). */
+function rowErrorText(app, e) {
+    const code = e && e.code;
+    if (['dns', 'tls', 'unreachable', 'timeout', 'rate_limited', 'auth'].indexOf(code) >= 0) return app.t('home.rowErrorWhy', { msg: errorText(app, { code: code }) });
+    return app.t('home.rowError');
+}
+
 /**
  * A titled horizontal row. state: {status: 'loading'|'ok'|'error'|'empty', items, errorText, offline}.
  * renderItem(item, i) -> node. onRetry for the error state.
@@ -176,7 +187,7 @@ function cardRow(ctx, key, title, state, renderItem, opts) {
         for (let i = 0; i < (o.skeletons || 7); i++) sv.add(ui.Column({ key: key + ':sk' + i, gap: t.space(1) }).add(ui.Skeleton(key + ':skp' + i, size.w, size.h, t), ui.Skeleton(key + ':skt' + i, Math.round(size.w * 0.7), 20, t, t.radius.sm)));
     } else if (state.status === 'error') {
         sv.add(ui.Column({ key: key + ':err', gap: t.space(2), padding: [t.space(2), 0] }).add(
-            ui.Text({ key: key + ':errText', text: state.errorText || app.t('home.rowError'), style: t.type.body, color: t.colors.danger }),
+            ui.Text({ key: key + ':errText', text: state.errorText || rowErrorText(app, state.error), style: t.type.body, color: t.colors.danger }),
             o.onRetry ? ui.Button({ key: key + ':retry', label: app.t('common.retry'), variant: 'secondary', onPress: o.onRetry }, t) : null));
     } else if (!state.items || !state.items.length) {
         sv.add(ui.Text({ key: key + ':empty', text: o.emptyText || app.t('home.rowEmpty'), style: t.type.body, color: t.colors.textDim }));
@@ -215,12 +226,56 @@ function chipRows(ctx, key, items, maxW) {
     return col;
 }
 
+/**
+ * ui.Button with a distinct disabled look: no fill, an outline border and the disabled label colour
+ * (a disabled secondary button looked exactly like an enabled one, design review). Not focusable either way.
+ */
+function button(ctx, props) {
+    const t = ctx.theme, p = Object.assign({ variant: 'secondary' }, props);
+    if (p.disabled === true) {
+        p.background = t.colors.transparent; p.focusBackground = t.colors.transparent;
+        p.labelColor = t.colors.textDisabled; p.border = { width: 2, color: t.colors.outline };
+    }
+    return ui.Button(p, t);
+}
+
 /** A row of buttons. */
 function buttonRow(ctx, key, buttons, opts) {
     const t = ctx.theme, o = opts || {};
     const r = ui.Row({ key: key, gap: t.space(2), align: 'center', focusScope: o.scope ? key : undefined });
-    buttons.forEach(b => { if (b) r.add(ui.Button(Object.assign({ variant: 'secondary' }, b), t)); });
+    buttons.forEach(b => { if (b) r.add(button(ctx, b)); });
     return r;
+}
+
+/**
+ * A drawn radio mark (a ring, with a dot when on), not a glyph: the baked «○» at body size read like a
+ * Latin «O» before the label (design review). color: ring and dot colour.
+ */
+function radio(ctx, key, on, color) {
+    // 36 px: clearly taller than the 30 px label's capitals, so it reads as a control, not a letter
+    const t = ctx.theme, d = 36, c = color || t.colors.text;
+    const ring = ui.Stack({ key: key, width: d, height: d, radius: t.radius.pill, border: { width: 3, color: c } });
+    if (on) ring.add(ui.Container({ key: key + ':dot', width: 18, height: 18, radius: t.radius.pill, background: c, alignX: 'center', alignY: 'center' }));
+    return ring;
+}
+
+/**
+ * The status banner text for a net.state (contract 1.1): «saved data» only when Core really served TMDB
+ * answers from its cache (cached: true), else «Нет связи с TMDB (DNS)»; degraded: «с перебоями». A
+ * certificate date problem adds the clock hint. A 1.0 Core (no `cached`) gets the plain offline text.
+ */
+function netBannerText(app, net) {
+    const n = net || {};
+    if (n.state !== 'offline' && n.state !== 'degraded') return '';
+    let s;
+    if (n.state === 'degraded') s = app.t('net.degraded');
+    else if (n.cached === true) s = app.t('common.offlineCached');
+    else {
+        const r = n.reason ? app.t('net.reason.' + n.reason) : '';
+        s = r && r !== 'net.reason.' + n.reason ? app.t('net.offlineReason', { r: r }) : app.t('net.offline');
+    }
+    if (n.clockSuspect === true) s += ' · ' + app.t('net.clock');
+    return s;
 }
 
 /** A centred message with optional buttons (loading, error, empty screens). */
@@ -258,5 +313,5 @@ function errorText(app, e) {
 module.exports = {
     RAIL: RAIL, RAIL_LOCKED_MOVING: RAIL_LOCKED_MOVING, MAX_GRID_PAGES: MAX_GRID_PAGES, railWidth: railWidth, mainWidth: mainWidth, railMetrics: railMetrics, railLabelRoom: railLabelRoom, sectionOf: sectionOf, toast: toast, frame: frame, page: page,
     heading: heading, para: para, posterSize: posterSize, posterCard: posterCard, cardHeight: cardHeight, cardMeta: cardMeta, cardRow: cardRow,
-    choiceRow: choiceRow, buttonRow: buttonRow, chipRows: chipRows, messageBox: messageBox, dialog: dialog, errorText: errorText
+    choiceRow: choiceRow, buttonRow: buttonRow, button: button, radio: radio, netBannerText: netBannerText, SELECTED: SELECTED, chipRows: chipRows, messageBox: messageBox, dialog: dialog, errorText: errorText
 };

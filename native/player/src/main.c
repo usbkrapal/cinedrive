@@ -22,6 +22,7 @@
 
 #include <libavutil/log.h>
 
+#include "dns.h"
 #include "http.h"
 #include "json.h"
 #include "log.h"
@@ -651,6 +652,8 @@ static void usage(void)
             "  --sw-hevc              allow software HEVC (owner's measurement only, ADR-0003)\n"
             "  --mfx-lib P --va-lib P --va-drm-lib P --dri-node P --msdk-plugins-cfg P   MSDK paths\n"
             "  --allow-local-files    sessions may name an absolute file path (tests, emulator)\n"
+            "  --dns-lease PATH       mgu-uplink lease whose dns[] servers resolve host names\n"
+            "                         (default " CD_DNS_DEFAULT_LEASE "; \"\" = system resolver only)\n"
             "  --vq-max-ms N --vq-max-bytes N --buffer-ms N --audio-chunk-ms N --audio-max-bytes N\n"
             "  --net-retry-ms N --suspend-timeout-ms N --orphan-ms N --threads N --idle-close-ms N\n");
 }
@@ -685,6 +688,11 @@ int main(int argc, char **argv)
         STRARG("--va-drm-lib", cfg.vdec.va_drm_lib)
         STRARG("--dri-node", cfg.vdec.dri_node)
         STRARG("--msdk-plugins-cfg", cfg.vdec.plugins_cfg)
+        else if (strcmp(o, "--dns-lease") == 0 && v) {
+            if (strlen(v) >= 512) { usage(); return 2; }
+            cd_dns_set_lease_path(v);
+            i++;
+        }
         else if (strcmp(o, "--socket-mode") == 0) { if (parse_mode(v, &sock_mode) < 0) { usage(); return 2; } i++; }
         else if (strcmp(o, "--ctl-socket-mode") == 0) { if (parse_mode(v, &ctl_mode) < 0) { usage(); return 2; } i++; }
         else if (strcmp(o, "--no-create-mgvf") == 0) cfg.mgvf_create = 0;

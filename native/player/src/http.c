@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 #include "http.h"
+#include "dns.h"
 #include "log.h"
+
+#include <arpa/inet.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -277,26 +280,71 @@ fail_count:
     return CD_HTTP_E_NET;
 }
 
+/* One connect attempt with a timeout. CD_HTTP_OK (h->fd open), CD_HTTP_E_ABORT, or CD_HTTP_E_NET. */
+static int connect_one(cd_http *h, int family, int socktype, int proto, const struct sockaddr *sa, socklen_t salen)
+{
+    int r, err = 0;
+    socklen_t el = sizeof err;
+    h->fd = socket(family, socktype | SOCK_CLOEXEC | SOCK_NONBLOCK, proto);
+    if (h->fd < 0) return CD_HTTP_E_NET;
+    r = connect(h->fd, sa, salen);
+    if (r < 0 && errno != EINPROGRESS) { cd_http_close(h); return CD_HTTP_E_NET; }
+    if (r < 0) {
+        r = wait_fd(h, POLLOUT, h->connect_timeout_ms);
+        if (r == CD_HTTP_E_ABORT) { cd_http_close(h); return r; }
+        if (r <= 0 || getsockopt(h->fd, SOL_SOCKET, SO_ERROR, &err, &el) < 0 || err) { cd_http_close(h); return CD_HTTP_E_NET; }
+    }
+    return CD_HTTP_OK;
+}
+
+/* A name the system resolver must answer: IP literals and localhost need no DNS server at all. */
+int cd_http_needs_dns(const char *host)
+{
+    unsigned char a[16];
+    size_t n = strlen(host);
+    if (inet_pton(AF_INET, host, a) == 1 || inet_pton(AF_INET6, host, a) == 1) return 0;
+    if (strcasecmp(host, "localhost") == 0 || strcasecmp(host, "localhost.") == 0) return 0;
+    if (n > 10 && strcasecmp(host + n - 10, ".localhost") == 0) return 0;
+    return 1;
+}
+
 static int do_connect(cd_http *h)
 {
     struct addrinfo *res = NULL, *ai;
-    int rc = cd_http_resolve(h->host, h->port, h->dns_timeout_ms, h->abort, &res);
+    int rc, budget = h->dns_timeout_ms;
+    if (cd_http_needs_dns(h->host)) {
+        /* On the head unit the system resolver answers no internet names: ask the mgu-uplink
+         * lease's DNS servers first (dns.h). No lease: the system resolver, as before. */
+        struct in_addr ips[CD_DNS_MAX_ADDRS];
+        int64_t t0 = now_ms();
+        int n = cd_dns_lease_lookup(h->host, budget * 3 / 4, h->abort, ips, CD_DNS_MAX_ADDRS), i;
+        if (n == CD_DNS_E_ABORT) return CD_HTTP_E_ABORT;
+        if (n > 0) {
+            struct sockaddr_in sa;
+            rc = CD_HTTP_E_NET;
+            for (i = 0; i < n; i++) {
+                memset(&sa, 0, sizeof sa);
+                sa.sin_family = AF_INET;
+                sa.sin_port = htons((uint16_t)atoi(h->port));
+                sa.sin_addr = ips[i];
+                rc = connect_one(h, AF_INET, SOCK_STREAM, 0, (const struct sockaddr *)&sa, sizeof sa);
+                if (rc != CD_HTTP_E_NET) break;
+            }
+            return rc;
+        }
+        if (n != CD_DNS_NO_LEASE) {
+            budget -= (int)(now_ms() - t0);
+            cd_log("dns: %s: no address from the uplink lease's DNS (%s), trying the system resolver", h->host,
+                   n == CD_DNS_E_NXDOMAIN ? "no such name" : "no answer");
+            if (budget < 500) return CD_HTTP_E_NET;
+        }
+    }
+    rc = cd_http_resolve(h->host, h->port, budget, h->abort, &res);
     if (rc != CD_HTTP_OK) return rc;
     rc = CD_HTTP_E_NET;
     for (ai = res; ai; ai = ai->ai_next) {
-        int r, err = 0;
-        socklen_t el = sizeof err;
-        h->fd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC | SOCK_NONBLOCK, ai->ai_protocol);
-        if (h->fd < 0) continue;
-        r = connect(h->fd, ai->ai_addr, ai->ai_addrlen);
-        if (r < 0 && errno != EINPROGRESS) { cd_http_close(h); continue; }
-        if (r < 0) {
-            r = wait_fd(h, POLLOUT, h->connect_timeout_ms);
-            if (r == CD_HTTP_E_ABORT) { cd_http_close(h); rc = r; break; }
-            if (r <= 0 || getsockopt(h->fd, SOL_SOCKET, SO_ERROR, &err, &el) < 0 || err) { cd_http_close(h); continue; }
-        }
-        rc = CD_HTTP_OK;
-        break;
+        rc = connect_one(h, ai->ai_family, ai->ai_socktype, ai->ai_protocol, ai->ai_addr, ai->ai_addrlen);
+        if (rc != CD_HTTP_E_NET) break;
     }
     freeaddrinfo(res);
     return rc;

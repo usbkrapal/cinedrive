@@ -381,7 +381,7 @@ class RangeHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         srv = self.server
         srv.requests.append({'path': self.path, 'range': self.headers.get('Range'),
-                             'auth': self.headers.get('Authorization')})
+                             'auth': self.headers.get('Authorization'), 'host': self.headers.get('Host')})
         if srv.need_auth and self.headers.get('Authorization') != srv.need_auth:
             self.send_response(401)
             self.send_header('Content-Length', '0')
@@ -1220,10 +1220,116 @@ def slow_dns_does_not_block_control():
         check(p.close() == 0, 'clean exit')
 
 
+class FakeDns:
+    """FAKE DNS server (FIXTURE) on loopback UDP: A answers for the names in `table`, NXDOMAIN for
+    anything else. Stands in for the mgu-uplink lease's DNS servers."""
+
+    def __init__(self, table):
+        self.table = {k.lower(): v for k, v in table.items()}
+        self.queries = []
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(('127.0.0.1', 0))
+        self.sock.settimeout(0.1)
+        self.port = self.sock.getsockname()[1]
+        self.stop = False
+        self.th = threading.Thread(target=self._run, daemon=True)
+        self.th.start()
+
+    def _run(self):
+        while not self.stop:
+            try:
+                q, peer = self.sock.recvfrom(512)
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            off, labels = 12, []
+            while off < len(q) and q[off]:
+                labels.append(q[off + 1:off + 1 + q[off]].decode('ascii', 'replace'))
+                off += 1 + q[off]
+            name = '.'.join(labels).lower()
+            self.queries.append(name)
+            qend = off + 5
+            addr = self.table.get(name)
+            flags = 0x8180 if addr else 0x8183
+            resp = q[:2] + struct.pack('>HHHHH', flags, 1, 1 if addr else 0, 0, 0) + q[12:qend]
+            if addr:
+                resp += struct.pack('>HHHIH', 0xC00C, 1, 1, 60, 4) + socket.inet_aton(addr)
+            self.sock.sendto(resp, peer)
+
+    def close(self):
+        self.stop = True
+        self.th.join(2)
+        self.sock.close()
+
+
+@test
+def lease_dns_resolves_stream_host():
+    """mgu-uplink: the head unit's system resolver answers no internet names, so a TorrServer
+    configured by host name is looked up through the lease's dns servers (docs/PLAYER.md §4.1).
+    With the slow-DNS shim the name is one getaddrinfo would hang on: the lease path must not
+    touch the system resolver at all."""
+    files = {'/stream/fixture.mp4': media('fixture_h264_aac_720p.mp4')}
+    srv, base = start_server(files)
+    port = srv.server_address[1]
+    name = 'media.fixture-slow-dns.invalid' if ARGS.dns_shim else 'media.fixture-lease.invalid'
+    dns = FakeDns({name: '127.0.0.1'})
+    env = {}
+    if ARGS.dns_shim:
+        env['LD_PRELOAD'] = os.path.abspath(ARGS.dns_shim)
+        if ARGS.sanitized:
+            env['ASAN_OPTIONS'] = 'verify_asan_link_order=0'
+    tmp = tempfile.mkdtemp(prefix='cd-lease-')
+    lease = os.path.join(tmp, 'lease.json')
+    with open(lease, 'w') as f:  # FIXTURE lease, shaped like /run/mgu-uplink/lease.json
+        json.dump({'interface': 'vethuplink', 'ip': '192.0.2.50', 'prefix': 24, 'router': '192.0.2.1',
+                   'dns': ['2001:db8::53', '127.0.0.1:%d' % dns.port], 'leaseSeconds': 3600,
+                   'updated': '2026-01-01T00:00:00Z'}, f, indent=2)
+    p = Player(extra=['--dns-lease', lease, '--net-retry-ms', '1500'], env=env).connect()
+    try:
+        url = 'http://%s:%d/stream/fixture.mp4?link=FIXTUREHASH&index=1&play' % (name, port)
+        m = p.mark()
+        t0 = time.time()
+        p.open(url)
+        p.cmd('video', on=True)
+        p.wait_state('Playing', 15, m)
+        print('    playing via lease DNS in %.2f s' % (time.time() - t0))
+        check(name in dns.queries, 'asked the lease server: %r' % dns.queries)
+        check(srv.requests and all(r['host'] == '%s:%d' % (name, port) for r in srv.requests),
+              'Host header keeps the name: %r' % [r['host'] for r in srv.requests])
+        s0 = p.header()['seq']
+        time.sleep(1.0)
+        check(p.header()['seq'] > s0 + 15, 'frames advance')
+        # a seek reconnects: the cached answer is used, no new query
+        nq = len(dns.queries)
+        m = p.mark()
+        p.cmd('seek', ms=200)
+        p.wait_state('Playing', 10, m)
+        check(len(dns.queries) == nq, 'cached lease answer on reconnect: %r' % dns.queries)
+        p.cmd('stop')
+        # a name the lease server does not know: NXDOMAIN, the system resolver as the last try, then
+        # the retriable network error
+        m = p.mark()
+        p.open('http://missing.fixture-lease.invalid:%d/stream/fixture.mp4' % port)
+        err = p.wait(lambda e: e.get('ev') == 'error', 30, 'error', m)
+        check(err['code'] == 'network', 'unknown name -> network: %r' % err)
+        check('missing.fixture-lease.invalid' in dns.queries, 'asked the lease server for it')
+        log = p.logtext()
+        check("no address from the uplink lease's DNS (no such name)" in log, 'lease miss logged')
+        check('via the uplink lease' in log, 'lease answer logged')
+        check('/stream/fixture.mp4' not in log and 'FIXTUREHASH' not in log, 'log shows the host only')
+    finally:
+        check(p.close() == 0, 'clean exit')
+        dns.close()
+        srv.shutdown()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 @test
 def bad_options_and_frame_file_checks():
     for bad in (['--peer-uid', 'abc'], ['--peer-uid', ''], ['--peer-uid', '-1'], ['--orphan-ms', '-5'],
-                ['--threads', '9'], ['--vq-max-ms', '10x'], ['--suspend-timeout-ms'], ['--max-size', '640x360x']):
+                ['--threads', '9'], ['--vq-max-ms', '10x'], ['--suspend-timeout-ms'], ['--max-size', '640x360x'],
+                ['--dns-lease'], ['--dns-lease', 'x' * 600]):
         r = subprocess.run([ARGS.bin, '--socket', '/nonexistent/x.sock'] + bad, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, timeout=10)
         check(r.returncode == 2, '%r must exit 2, got %d' % (bad, r.returncode))

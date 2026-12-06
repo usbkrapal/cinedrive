@@ -16,6 +16,11 @@
 //   no-builtin-key  model a build without the built-in TMDB key (ADR-0026); by default the FAKE Core
 //             behaves like a release build that has one (tmdbKeySource 'builtin')
 //   latency-ms  artificial delay of catalog/sources answers (default 0; the emulator uses 120)
+//   net-fault  simulate a network failure for UI work (contract 1.1; also $CINEDRIVE_FAKE_NET):
+//             none (default) | dns (no uplink lease / DNS not answering: ENOTFOUND) | cached (TMDB
+//             unreachable but answers come from the cache) | tls (UNABLE_TO_VERIFY_LEAF_SIGNATURE) |
+//             clock (CERT_NOT_YET_VALID, clock behind the build) | refused (ECONNREFUSED).
+//             TMDB and parsers fail that way; TorrServer keeps working (an IP address in practice).
 //
 // Behaviour knobs for UI work: search query "fake:error" -> err unreachable; "fake:slow" -> 5 s
 // (try cancel); tmdbId divisible by 7 -> no sources; a parser without an API key reports auth;
@@ -31,7 +36,15 @@ const { sourcesFor } = require('./fake_core/fixture_sources');
 const images = require('./fake_core/fake_images');
 const { connectPlayerCtl, newSessionToken } = require('../packages/player_client/player_ctl_client');
 
-const VERSION = '0.1.1-fake';
+const VERSION = '0.1.2-fake';
+const NET_FAULTS = {
+    none: null,
+    dns: { kind: 'dns', cause: 'ENOTFOUND' },
+    cached: { kind: 'dns', cause: 'ENOTFOUND', cached: true },
+    tls: { kind: 'tls', cause: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' },
+    clock: { kind: 'tls', cause: 'CERT_NOT_YET_VALID', clockSuspect: true },
+    refused: { kind: 'unreachable', cause: 'ECONNREFUSED' }
+};
 
 function demoSettings() {
     // FIXTURE values only; the hosts use the reserved .invalid TLD and are never contacted.
@@ -95,6 +108,15 @@ function createFakeCore(opts) {
     const history = new Map();          // titleKey -> entry
     const sources = new Map();          // sourceId -> record
     let ctl = null, server = null, netSince = clock();
+    const fault = NET_FAULTS[opts.netFault || 'none'] || null;
+    /** net.state body (contract 1.1 fields included). */
+    function netView() {
+        if (!fault || !tmdbOn()) return { state: tmdbOn() ? 'ok' : 'unknown', tmdb: tmdbOn() ? 'ok' : 'unknown', since: netSince, cached: false };
+        const v = { state: 'offline', tmdb: 'offline', since: netSince, cached: !!fault.cached, reason: fault.kind, cause: fault.cause };
+        if (fault.clockSuspect) v.clockSuspect = true;
+        return v;
+    }
+    const failsNow = () => !!(fault && !fault.cached);
 
     function publicView(v) {
         const out = {};
@@ -118,7 +140,10 @@ function createFakeCore(opts) {
     const lang = () => stored['ui.language'] === 'en' ? 'en' : 'ru';
     const tmdbOn = () => builtinKey || !!stored['tmdb.key'];
     const keySource = () => builtinKey ? 'builtin' : stored['tmdb.key'] ? 'user' : 'none';
-    const needTmdb = () => { if (!tmdbOn()) throw fakeError('not_configured', 'tmdb'); };
+    const needTmdb = () => {
+        if (!tmdbOn()) throw fakeError('not_configured', 'tmdb');
+        if (failsNow()) throw fakeError(fault.kind, 'tmdb');
+    };
     const enabledParsers = () => (stored.parsers || []).filter(p => p.enabled).sort((a, b) => a.priority - b.priority);
     const primaryTs = () => (stored.torrservers || []).filter(t => t.primary)[0] || null;
 
@@ -233,11 +258,20 @@ function createFakeCore(opts) {
         'settings.test': async (a, ctx) => {
             await sleep(latency, ctx.signal);
             const out = { kind: a.kind, status: 'ok', latencyMs: 12 + latency };
-            if (a.kind === 'tmdb') { if (!tmdbOn()) { out.status = 'not_configured'; delete out.latencyMs; } return out; }
+            const failTest = () => {
+                out.status = fault.kind; out.cause = fault.cause; out.detail = fault.cause; delete out.latencyMs;
+                if (fault.clockSuspect) out.clockSuspect = true;
+                return out;
+            };
+            if (a.kind === 'tmdb') {
+                if (!tmdbOn()) { out.status = 'not_configured'; delete out.latencyMs; return out; }
+                return fault ? failTest() : out;
+            }
             const list = a.kind === 'parser' ? stored.parsers : stored.torrservers;
             const e = (list || []).filter(x => x.entryId === a.entryId)[0];
             if (a.entryId !== undefined) out.entryId = a.entryId;
             if (!e) { out.status = 'not_found'; delete out.latencyMs; return out; }
+            if (a.kind === 'parser' && fault) return failTest();
             if (a.kind === 'parser' && e.type !== 'jacred' && !e.apiKey) { out.status = 'auth'; out.detail = 'api key missing'; }
             if (a.kind === 'torrserver') out.version = 'MatriX.FAKE';
             return out;
@@ -487,12 +521,30 @@ function createFakeCore(opts) {
             try { fs.readdirSync(imgDir).forEach(n => { if (/\.rgba$/.test(n)) imageBytes += fs.statSync(path.join(imgDir, n)).size; }); } catch (e) { /* none yet */ }
             return {
                 ok: true, version: VERSION, proto: api.PROTO, api: api.API_VERSION, uptimeS: Math.floor((clock() - startedAt) / 1000), platform: 'fake',
-                net: { state: 'ok', tmdb: tmdbOn() ? 'ok' : 'unknown' },
+                net: (() => {
+                    const n = netView(), o = { state: n.state, tmdb: n.tmdb, cached: n.cached, lease: false, dnsServers: 0, dnsSource: 'system', errors: {},
+                        clock: new Date(clock()).toISOString(), clockBehind: !!(fault && fault.clockSuspect), buildFloor: '2026-12-06' };
+                    if (n.reason) { o.reason = n.reason; o.cause = n.cause; o.errors.tmdb = { kind: n.reason, cause: n.cause, at: netSince }; }
+                    if (n.clockSuspect) o.clockSuspect = true;
+                    return o;
+                })(),
+                runtime: { node: process.version.slice(0, 32), openssl: String(process.versions.openssl || '').slice(0, 32) },
                 settings: Object.assign({ loaded: true, tmdbKey: tmdbOn(), tmdbKeySource: keySource(), parsers: (stored.parsers || []).length, torrservers: (stored.torrservers || []).length }, builtinKeyError ? { tmdbKeyError: builtinKeyError } : {}),
                 storage: { readOnly: false, bookmarks: bookmarks.size, history: history.size, progress: progress.size },
                 cache: { imageBytes: imageBytes, jsonBytes: 0, maxBytes: stored['cache.maxMB'] * 1048576 },
                 player: { ctl: ctl && !ctl.closed ? 'connected' : (opts.playerCtlPath ? 'unknown' : 'down') }
             };
+        },
+        'diag.net': async (a, ctx) => {
+            await sleep(latency, ctx.signal);
+            if (fault && fault.kind === 'dns') return { target: a.target, dns: { ok: false, ms: 5, source: 'system', addresses: 0, cause: fault.cause }, https: { ok: false, ms: 0 } };
+            const out = { target: a.target, dns: { ok: true, ms: 5, source: 'system', addresses: 4 }, https: { ok: true, ms: 40, status: 401 } };
+            if (fault) {
+                out.https = { ok: false, ms: 40, cause: fault.cause };
+                if (fault.kind === 'tls') out.https.tls = true;
+                if (fault.clockSuspect) out.clockSuspect = true;
+            }
+            return out;
         },
         'cache.clear': (a) => {
             let freed = 0;
@@ -542,7 +594,7 @@ function createFakeCore(opts) {
                     if (!r.ok) { log('FAKE CORE BUG: event ' + n + ' ' + r.field + ': ' + r.reason); return false; }
                     return raw(n, body);
                 };
-                conn.event('net.state', { state: 'ok', tmdb: tmdbOn() ? 'ok' : 'unknown', since: netSince });
+                conn.event('net.state', netView());
             },
             onClose: conn => { const s = conn.data.searches || {}; Object.keys(s).forEach(k => s[k].cancel()); }
         });
@@ -554,10 +606,10 @@ function createFakeCore(opts) {
         if (server) await server.close();
         server = null;
     }
-    /** Test hook: change the network state and broadcast net.state. */
-    function setNet(state, tmdb) {
+    /** Test hook: change the network state and broadcast net.state (extra: cached, reason, cause, clockSuspect). */
+    function setNet(state, tmdb, extra) {
         netSince = clock();
-        if (server) server.broadcast('net.state', { state: state, tmdb: tmdb || state, since: netSince });
+        if (server) server.broadcast('net.state', Object.assign({ state: state, tmdb: tmdb || state, since: netSince }, extra || {}));
     }
 
     return { start: start, stop: stop, setNet: setNet, catalog: cat, imgDir: imgDir, get settings() { return stored; } };
@@ -566,7 +618,8 @@ function createFakeCore(opts) {
 function parseArgs(argv, env) {
     env = env || process.env;
     const base = path.join(os.tmpdir(), 'cinedrive-fake');
-    const o = { socketPath: env.CINEDRIVE_CORE_SOCK || path.join(base, 'core.sock'), imgDir: path.join(base, 'img'), playerCtlPath: env.CINEDRIVE_PLAYER_CTL_SOCK || null, profile: 'demo', latencyMs: 0, quiet: false, builtinTmdbKey: true };
+    const o = { socketPath: env.CINEDRIVE_CORE_SOCK || path.join(base, 'core.sock'), imgDir: path.join(base, 'img'), playerCtlPath: env.CINEDRIVE_PLAYER_CTL_SOCK || null, profile: 'demo', latencyMs: 0, quiet: false, builtinTmdbKey: true,
+        netFault: env.CINEDRIVE_FAKE_NET || 'none' };
     for (let i = 0; i < argv.length; i++) {
         const a = argv[i], v = () => { if (i + 1 >= argv.length) throw new Error(a + ' needs a value'); return argv[++i]; };
         if (a === '--sock') o.socketPath = path.resolve(v());
@@ -576,13 +629,15 @@ function parseArgs(argv, env) {
         else if (a === '--latency-ms') { o.latencyMs = Number(v()); if (!(o.latencyMs >= 0 && o.latencyMs <= 10000)) throw new Error('--latency-ms 0..10000'); }
         else if (a === '--quiet') o.quiet = true;
         else if (a === '--no-builtin-key') o.builtinTmdbKey = false;
-        else throw new Error('unknown option ' + a + '\nusage: node dev/fake_core.js [--sock PATH] [--img-dir DIR] [--player-ctl PATH] [--profile demo|empty] [--latency-ms N] [--quiet] [--no-builtin-key]');
+        else if (a === '--net-fault') o.netFault = v();
+        else throw new Error('unknown option ' + a + '\nusage: node dev/fake_core.js [--sock PATH] [--img-dir DIR] [--player-ctl PATH] [--profile demo|empty] [--latency-ms N] [--quiet] [--no-builtin-key] [--net-fault none|dns|cached|tls|clock|refused]');
     }
+    if (!Object.prototype.hasOwnProperty.call(NET_FAULTS, o.netFault)) throw new Error('--net-fault none|dns|cached|tls|clock|refused');
     if (Buffer.byteLength(o.socketPath) > 100) throw new Error('socket path too long for a Unix socket (> 100 bytes): ' + o.socketPath);
     return o;
 }
 
-module.exports = { createFakeCore: createFakeCore, parseArgs: parseArgs, VERSION: VERSION };
+module.exports = { createFakeCore: createFakeCore, parseArgs: parseArgs, VERSION: VERSION, NET_FAULTS: NET_FAULTS };
 
 if (require.main === module) {
     let o;

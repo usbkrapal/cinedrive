@@ -31,12 +31,13 @@ describe('design review: rail', () => {
             assert.ok(bottom(ring) + t.focus.width / 2 <= safe.y + safe.h, 'ring of «Настройки» ' + JSON.stringify(ring));
         } finally { await h.stop(); }
     });
-    it('the selected item has the accent tint and the bold accent label; the others have neither', async () => {
+    it('the selected item has the selection fill and the bold white label; the others have neither', async () => {
         const h = await startHarness();
         try {
             const c = h.host.theme.colors, t = h.host.theme;
-            assert.strictEqual(h.find('rail:home').props.background, c.accentTint);
-            assert.strictEqual(h.find('rail:home:label').props.color, c.accentHi);
+            assert.strictEqual(h.find('rail:home').props.background, kit.SELECTED.fill);
+            assert.strictEqual(h.find('rail:home').props.focusBackground, kit.SELECTED.focusFill);
+            assert.strictEqual(h.find('rail:home:label').props.color, c.text);
             assert.strictEqual(h.find('rail:home:label').props.style, t.type.bodyStrong);
             assert.ok(!h.find('rail:movies').props.background);
             assert.strictEqual(h.find('rail:movies:label').props.color, c.textDim);
@@ -45,7 +46,7 @@ describe('design review: rail', () => {
     it('highlights the true section on screens opened from Search or a section, and goes back to that section', async () => {
         const h = await startHarness();
         try {
-            const sel = id => h.find('rail:' + id).props.background === h.host.theme.colors.accentTint;
+            const sel = id => h.find('rail:' + id).props.background === kit.SELECTED.fill;
             h.app.openSection('search'); await h.settle();
             const search = h.top();
             h.app.open('details', { tmdbType: 'movie', tmdbId: 900002 }); await h.settle();
@@ -66,7 +67,7 @@ describe('design review: rail', () => {
     it('keeps the section highlight when a full stack drops the section screen (fromSection)', async () => {
         const h = await startHarness();
         try {
-            const sel = id => h.find('rail:' + id).props.background === h.host.theme.colors.accentTint;
+            const sel = id => h.find('rail:' + id).props.background === kit.SELECTED.fill;
             h.app.openSection('series'); await h.settle();
             for (let i = 0; i < h.host.nav.maxDepth + 2; i++) { h.app.open(i % 2 ? 'person' : 'details', i % 2 ? { personId: 800001, name: 'FIXTURE' } : { tmdbType: 'tv', tmdbId: 950001 }); await h.settle(); }
             assert.ok(!h.host.nav.entries.some(e => e.screen.section === 'series'), 'the Сериалы screen was evicted');
@@ -278,6 +279,16 @@ describe('design review: contrast of the theme\'s text pairs (WCAG 2.x relative 
     pairs.forEach(p => it(p[0] + ' on ' + p[1] + ' >= ' + p[2], () => {
         const r = ratio(c[p[0]], c[p[1]]);
         assert.ok(r >= p[2], p[0] + ' on ' + p[1] + ': ' + r.toFixed(2));
+    }));
+    // the selected section (rail, Settings categories): the fill is a non-text cue (WCAG 1.4.11, 3:1) against
+    // the rail (surface) and the page (bg), focused or not; the white bold label on it stays >= 4.5
+    [['fill', 'surface', 3], ['fill', 'bg', 3], ['focusFill', 'surface', 3], ['focusFill', 'bg', 3]].forEach(p => it('selection ' + p[0] + ' against ' + p[1] + ' >= 3 (non-text)', () => {
+        const r = ratio(kit.SELECTED[p[0]], c[p[1]]);
+        assert.ok(r >= p[2], p[0] + ': ' + r.toFixed(2));
+    }));
+    ['fill', 'focusFill'].forEach(k => it('text on the selection ' + k + ' >= 4.5', () => {
+        const r = ratio(c.text, kit.SELECTED[k]);
+        assert.ok(r >= 4.5, r.toFixed(2));
     }));
     it('text on the scrim over the worst picture (white) stays >= 4.5 (hero, Details, player OSD)', () => {
         const a = parseInt(c.scrim.slice(7, 9), 16) / 255;
