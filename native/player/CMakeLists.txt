@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: MIT
+# cinedrive-playerd dev/test build (docs/PLAYER.md §3). Build in Docker: sh native/player/test/run_docker.sh
+# The release binary is built by release/build.sh (glibc 2.27, static LGPL FFmpeg subset, plain gcc).
+cmake_minimum_required(VERSION 3.13)
+project(cinedrive_playerd C)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+add_compile_definitions(_GNU_SOURCE)  # POSIX + Linux APIs (accept4, pipe2, memmem, SO_PEERCRED)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo)
+endif()
+add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wformat=2 -Wshadow -fstack-protector-strong -D_FORTIFY_SOURCE=2)
+option(CD_SANITIZE "Build with ASan/UBSan (tests)" OFF)
+if(CD_SANITIZE)
+  # -fno-sanitize-recover: a UBSan finding aborts the process (non-zero exit fails the tests) instead
+  # of only printing to the player log.
+  add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=address,undefined -fno-sanitize-recover=all)
+endif()
+
+find_package(PkgConfig REQUIRED)
+# Dev/test: system shared FFmpeg. Release: static LGPL subset (release/build.sh, docs/PLAYER.md §11).
+pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale)
+
+# Pure parts, no FFmpeg: unit-testable on their own.
+add_library(cdcore STATIC src/state.c src/json.c src/adts.c src/mgvf.c src/http.c src/source.c src/log.c)
+target_include_directories(cdcore PUBLIC src)
+find_package(Threads REQUIRED)
+target_link_libraries(cdcore PUBLIC Threads::Threads)
+
+add_executable(cinedrive-playerd src/main.c src/player.c src/vdec.c src/msdk.c)
+target_include_directories(cinedrive-playerd PRIVATE third_party/mfx)
+target_compile_definitions(cinedrive-playerd PRIVATE CD_VERSION="0.1.0-dev")
+target_link_libraries(cinedrive-playerd PRIVATE cdcore PkgConfig::FFMPEG Threads::Threads m ${CMAKE_DL_LIBS})
+
+enable_testing()
+foreach(t state json adts mgvf http_url)
+  add_executable(test_${t} test/test_${t}.c)
+  target_link_libraries(test_${t} PRIVATE cdcore m)
+  add_test(NAME ${t} COMMAND test_${t})
+endforeach()
+
+# Test-only LD_PRELOAD shim (never shipped): getaddrinfo that hangs for *.fixture-slow-dns.invalid,
+# used by the integration test that checks a stuck DNS lookup cannot block the control socket.
+add_library(fake_slow_dns SHARED test/fake_slow_dns.c)
+target_link_libraries(fake_slow_dns PRIVATE ${CMAKE_DL_LIBS})
+set_property(TARGET fake_slow_dns PROPERTY COMPILE_OPTIONS -Wall -Wextra)  # never sanitized
+set_property(TARGET fake_slow_dns PROPERTY LINK_OPTIONS "")
+
+# Test-only FAKE Intel Media SDK + libva (never shipped): lets the MSDK decode loop run in Docker.
+add_library(fake_msdk SHARED test/fake_msdk.c)
+target_include_directories(fake_msdk PRIVATE third_party/mfx)
+target_link_libraries(fake_msdk PRIVATE PkgConfig::FFMPEG)
+set_property(TARGET fake_msdk PROPERTY COMPILE_OPTIONS -Wall -Wextra -Wno-unused-parameter)
+set_property(TARGET fake_msdk PROPERTY LINK_OPTIONS "")

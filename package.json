@@ -1,0 +1,17 @@
+{
+  "name": "cinedrive",
+  "version": "0.1.0",
+  "private": true,
+  "description": "CINEDRIVE Native: a native video app for the BMW iDrive 7 (MGU) centre display. No content included.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=8.16.2"
+  },
+  "scripts": {
+    "test": "node test/run.js",
+    "test:node8": "sh test/node8.sh",
+    "emu": "node dev/emu.js",
+    "kit": "python3 tools/fetch_kit.py",
+    "icon": "node tools/make_icon.js"
+  }
+}

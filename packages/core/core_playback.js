@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: MIT
+'use strict';
+// playback.files / playback.prepare (docs/CORE_API.md §7; ARCHITECTURE §5.3; API_COMPATIBILITY §1,
+// §8 decisions 2-3; ADR-0015 §4, ADR-0016, ADR-0017 §3).
+//
+// TorrServer flow: add (magnet -> infohash -> torrent URL; a keyed torrent URL only with consent)
+// -> wait for metadata (poll `get` every 2 s, ≤ 45 tries; both waits end by 85 s, before Core's 100 s
+// request timeout) -> file list -> pick the video file
+// (season/episode match, single video, or clearly the main feature) -> preload (bounded; a slow
+// preload does not stop playback) -> stream URL -> `session.open {session, url, auth?, title, ttlMs}`
+// on player-ctl.sock. The UI gets only the one-time session token; the URL and the TorrServer
+// credentials stay between Core and the player. Torrents CINEDRIVE did not add are never dropped or
+// removed (ownership set persisted in the `torrents` collection; ADR-0016 §2).
+//
+//   const pb = createPlayback({ settings, sources, library, history, http, stateDir, playerCtlPath, log });
+//   pb.open(); pb.files(args, ctx); pb.prepare(args, ctx); pb.onProgressSaved(item, posMs);
+//   pb.caps() -> {hevc}; pb.ctlState() -> connected|down|unknown; pb.probe(entry, signal); pb.close()
+
+const { createTorrServerClient } = require('../providers/torrserver/torrserver_client');
+const { videoFiles } = require('../providers/torrserver/torrserver_files');
+const { normalizeInfohash } = require('../providers/common/infohash');
+const { Collection } = require('../storage/collection');
+const { connectPlayerCtl, newSessionToken } = require('../player_client/player_ctl_client');
+const { ipcError } = require('../ipc/ipc_server');
+const { toIpcError } = require('./core_errors');
+const { itemKey } = require('./library');
+const { needsKeyedConsent } = require('../selection/selection_engine');
+const { PLAYED_MS } = require('../selection/selection_history');
+const api = require('../core_api/schemas');
+const logSilent = require('../log/log').silent;
+
+const SESSION_TTL_MS = api.LIMITS.sessionTtlMs;
+// Metadata wait + preload must end before Core's own request timeout (playback.prepare/files: 100 s),
+// leaving room for the player hand-off: otherwise the UI gets `timeout` for a stream that could play.
+const WORK_BUDGET_MS = api.METHODS['playback.prepare'].timeoutMs - 15000;
+const SAMPLE = /(?:^|[\/._ -])sample(?:[\/._ -]|$)/i;
+
+function text(v, n) {
+    const s = String(v === null || v === undefined ? '' : v).replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim();
+    return s.length <= n ? s : '…' + s.slice(s.length - n + 1);          // keep the end: the file name
+}
+
+function createPlayback(opts) {
+    const settings = opts.settings, sources = opts.sources, library = opts.library, history = opts.history;
+    const log = opts.log || logSilent;
+    const http = opts.http;
+    const connectCtl = opts.connectCtl || connectPlayerCtl;
+    const ownership = new Collection({ dir: opts.stateDir, name: 'torrents', schema: 1, budget: 1000, clock: opts.clock, log: log.child('store'), validate: v => !!v && typeof v === 'object' });
+    const hashes = new Map();           // sourceId -> infohash
+    const lastPrepared = new Map();     // itemKey -> {result, recorded}
+    let ts = null, tsSig = null, ctl = null, ctlState = 'unknown', ctlConnecting = null, caps = { hevc: false };
+
+    const own = createOwnership(ownership, log);
+
+    function tsClient() {
+        const t = settings.primaryTorrServer();
+        if (!t) throw ipcError('not_configured', 'torrserver');
+        const sig = JSON.stringify([t.entryId, t.url, t.user || '', t.password || '', settings.value('torrserver.saveToDb')]);
+        if (ts && tsSig === sig) return { client: ts, entry: t };
+        try {
+            ts = createTorrServerClient({ id: t.entryId, baseUrl: t.url, user: t.user || '', password: t.password || '', saveToDb: settings.value('torrserver.saveToDb') },
+                { http: http, ownership: own, log: (lvl, msg, f) => { const fn = log[lvl] || log.debug; fn.call(log, msg, f); } });
+        } catch (e) { ts = null; throw ipcError('not_configured', 'torrserver'); }
+        tsSig = sig;
+        return { client: ts, entry: t };
+    }
+
+    function connectCtlNow(timeoutMs) {
+        if (ctl && !ctl.closed) return Promise.resolve(ctl);
+        if (!opts.playerCtlPath) { ctlState = 'down'; return Promise.reject(ipcError('player_down', 'no player-ctl socket configured')); }
+        if (ctlConnecting) return ctlConnecting;
+        ctlConnecting = connectCtl({ path: opts.playerCtlPath, version: opts.version || '0', timeoutMs: timeoutMs || 3000 }).then(c => {
+            ctl = c;
+            ctlState = 'connected';
+            const hc = (c.hello && Array.isArray(c.hello.caps)) ? c.hello.caps : [];
+            caps = { hevc: hc.indexOf('hevc') >= 0 };
+            if (c.ipc && typeof c.ipc.on === 'function') c.ipc.on('close', () => { ctlState = 'down'; });
+            ctlConnecting = null;
+            return c;
+        }, e => {
+            ctlConnecting = null;
+            ctlState = 'down';
+            throw ipcError('player_down', String(e && e.code || 'connect').slice(0, 32));
+        });
+        return ctlConnecting;
+    }
+
+    function record(sid) {
+        const r = sources.get(sid);
+        if (!r) throw ipcError('expired', 'run sources.find again');
+        return r;
+    }
+
+    async function ensureTorrent(rec, sid, a, ctx, deadline) {
+        const consent = a.consentKeyedLink === true || settings.value('torrserver.keyedLinkConsent') === true;
+        if (needsKeyedConsent(rec.result) && !consent) throw ipcError('consent_required', 'keyed_link');
+        const tc = tsClient();
+        const c = tc.client, entry = tc.entry;          // one snapshot: URL and credentials stay paired (no mid-flight swap)
+        const progress = (stage, st) => {
+            const ev = { sourceId: sid, stage: stage };
+            if (st) {
+                if (Number.isInteger(st.total_peers) && st.total_peers >= 0) ev.peers = Math.min(100000, st.total_peers);
+                if (typeof st.download_speed === 'number' && st.download_speed >= 0) ev.speedBps = Math.min(Number.MAX_SAFE_INTEGER, Math.round(st.download_speed));
+            }
+            ctx.event('playback.progress', ev);
+        };
+        const opt = { signal: ctx.signal };
+        try {
+            const known = hashes.get(sid);
+            if (known) {
+                const st = await c.get(known, opt);
+                if (st && Array.isArray(st.file_stats) && st.file_stats.length) return { hash: known, st: st, client: c, entry: entry };
+            }
+            progress('adding');
+            const u = rec.result.uri || {};
+            const added = await c.add({ magnet: u.magnet || undefined, infohash: u.infohash || undefined, torrentUrl: u.torrentUrl || undefined,
+                title: rec.media.title, category: rec.media.tmdbType === 'tv' ? 'tv' : 'movie', allowKeyedTorrentUrl: consent }, opt);
+            const hash = normalizeInfohash(added.hash);
+            if (!hash) throw ipcError('upstream', 'torrserver');
+            hashes.set(sid, hash);
+            while (hashes.size > 2000) hashes.delete(hashes.keys().next().value);
+            if (Array.isArray(added.file_stats) && added.file_stats.length) return { hash: hash, st: added, client: c, entry: entry };
+            progress('metadata', added);
+            const st = await c.waitForFiles(hash, { signal: ctx.signal, intervalMs: opts.pollMs === undefined ? 2000 : opts.pollMs, tries: 45, deadline: deadline, onStatus: s => progress('metadata', s) });
+            return { hash: hash, st: st, client: c, entry: entry };
+        } catch (e) {
+            if (e && e.ipcCode) throw e;
+            if (e && e.code === 'TIMEOUT') throw ipcError('timeout', 'torrent metadata');
+            throw toIpcError(e, 'torrserver:' + entry.entryId);
+        }
+    }
+
+    function fileList(st, isSerial) {
+        const vids = videoFiles(st.file_stats, { isSerial: isSerial });
+        const byId = new Map(vids.map(v => [v.id, v]));
+        const out = [];
+        vids.forEach(v => {
+            const f = { fileIndex: v.id, name: text(v.path, 512), size: Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.round(v.length) || 0)), isVideo: true, path: v.path };
+            if (isSerial) { f.season = Math.min(1000, v.season); f.episode = Math.min(100000, v.episode); }
+            out.push(f);
+        });
+        (Array.isArray(st.file_stats) ? st.file_stats : []).forEach(x => {
+            if (out.length >= 500) return;                 // the list is cut at 500 anyway
+            if (!x || !Number.isInteger(x.id) || x.id < 1 || x.id > 100000 || byId.has(x.id) || typeof x.path !== 'string') return;
+            out.push({ fileIndex: x.id, name: text(x.path, 512), size: Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.round(Number(x.length)) || 0)), isVideo: false, path: x.path });
+        });
+        return out.slice(0, 500);
+    }
+    const publicFile = f => { const o = Object.assign({}, f); delete o.path; return o; };
+
+    /** The one file to play, or null when the user must choose. */
+    function suggest(files, item) {
+        const vids = files.filter(f => f.isVideo && !SAMPLE.test(f.path));
+        if (!vids.length) return null;
+        if (item && item.episode !== undefined) {
+            let m = vids.filter(f => f.episode === item.episode && f.season === (item.season === undefined ? 1 : item.season));
+            if (m.length !== 1) m = vids.filter(f => f.episode === item.episode);
+            if (m.length === 1) return m[0];
+            if (vids.length > 1) return null;
+        }
+        if (vids.length === 1) return vids[0];
+        if (!item || item.episode === undefined) {
+            const bySize = vids.slice().sort((x, y) => y.size - x.size);
+            if (bySize[0].size >= 3 * bySize[1].size) return bySize[0];        // main feature + extras
+        }
+        return null;
+    }
+
+    const budget = () => Date.now() + (opts.workBudgetMs || WORK_BUDGET_MS);
+
+    async function files(a, ctx) {
+        const rec = record(a.sourceId);
+        const t = await ensureTorrent(rec, a.sourceId, a, ctx, budget());
+        const list = fileList(t.st, rec.media.tmdbType === 'tv');
+        const out = { sourceId: a.sourceId, files: list.map(publicFile) };
+        const item = rec.want && rec.want.episode !== undefined ? { tmdbType: 'tv', tmdbId: rec.media.tmdbId, season: rec.want.season, episode: rec.want.episode } : null;
+        const s = suggest(list, item);
+        if (s) out.suggested = s.fileIndex;
+        return out;
+    }
+
+    async function prepare(a, ctx) {
+        const rec = record(a.sourceId);
+        if (a.item.tmdbType !== rec.media.tmdbType || a.item.tmdbId !== rec.media.tmdbId) throw ipcError('bad_args', 'item: does not match the source');
+        const deadline = budget();
+        const t = await ensureTorrent(rec, a.sourceId, a, ctx, deadline);
+        const list = fileList(t.st, rec.media.tmdbType === 'tv');
+        if (!list.some(f => f.isVideo)) throw ipcError('no_video', 'torrent');
+        let file;
+        if (a.fileIndex !== undefined) {
+            file = list.filter(f => f.fileIndex === a.fileIndex)[0];
+            if (!file) throw ipcError('not_found', 'fileIndex');
+            if (!file.isVideo) throw ipcError('no_video', 'fileIndex');
+        } else {
+            file = suggest(list, a.item);
+            if (!file) return { status: 'choose_file', files: list.map(publicFile) };
+        }
+        // Preload (bounded). A stall or error here does not stop playback: the player buffers too.
+        try {
+            await t.client.preload(t.hash, file.fileIndex, {
+                signal: ctx.signal, fileName: file.path, stallMs: opts.preloadStallMs || 15000, intervalMs: opts.preloadIntervalMs, deadline: deadline,
+                onProgress: p => {
+                    const ev = { sourceId: a.sourceId, stage: 'preloading' };
+                    if (p.ratio !== null && isFinite(p.ratio)) ev.percent = Math.max(0, Math.min(100, Math.round(p.ratio * 100)));
+                    if (p.status && Number.isInteger(p.status.total_peers)) ev.peers = Math.min(100000, Math.max(0, p.status.total_peers));
+                    if (p.status && typeof p.status.download_speed === 'number' && p.status.download_speed >= 0) ev.speedBps = Math.round(p.status.download_speed);
+                    ctx.event('playback.progress', ev);
+                }
+            });
+        } catch (e) {
+            if (e && (e.code === 'CANCELED' || ctx.signal.aborted)) throw ipcError('canceled');
+            if (e && e.code === 'AUTH') throw toIpcError(e, 'torrserver:' + t.entry.entryId);
+            log.info('preload incomplete, opening anyway', { code: String(e && e.code || 'error').slice(0, 24) });
+        }
+        let startMs = a.startMs;
+        if (startMs === undefined) {
+            const p = settings.value('player.resume') ? library.progressOf(a.item) : undefined;
+            startMs = p && !p.watched ? p.posMs : 0;
+        }
+        const req = t.client.streamRequest(t.hash, file.fileIndex, { fileName: file.path });
+        const c = await connectCtlNow(3000);
+        const session = newSessionToken();
+        // Credentials come from the same entry the stream URL was built from (t.entry). If the user has
+        // since changed or switched the primary TorrServer, refuse instead of pairing old URL + new auth.
+        const entry = t.entry;
+        const now = settings.primaryTorrServer();
+        if (!now || now.entryId !== entry.entryId || now.url !== entry.url || (now.user || '') !== (entry.user || '') || (now.password || '') !== (entry.password || '')) throw ipcError('bad_state', 'torrserver settings changed');
+        const so = { session: session, url: req.url, title: text(a.title || rec.media.title, 512) || 'CINEDRIVE', ttlMs: SESSION_TTL_MS };
+        if (entry.user || entry.password) so.auth = { user: entry.user || '', password: entry.password || '' };
+        ctx.event('playback.progress', { sourceId: a.sourceId, stage: 'opening' });
+        try { await c.openSession(so); } catch (e) {
+            if (e && (e.code === 'ECLOSED' || e.code === 'ETIMEDOUT')) { ctlState = 'down'; throw ipcError('player_down', String(e.code)); }
+            throw ipcError('upstream', 'player ' + String(e && e.code || 'error').slice(0, 32));
+        }
+        lastPrepared.set(itemKey(a.item), { result: rec.result, recorded: false });
+        while (lastPrepared.size > 50) lastPrepared.delete(lastPrepared.keys().next().value);
+        log.info('playback session opened', { sourceId: a.sourceId, fileIndex: file.fileIndex });          // never the URL or the token
+        return { status: 'ready', session: session, expiresInMs: SESSION_TTL_MS, startMs: startMs, file: publicFile(file) };
+    }
+
+    return {
+        open: () => ownership.open(),
+        close: () => { ownership.close(); if (ctl) { try { ctl.close(); } catch (e) { /* ignore */ } } ctl = null; },
+        files: files, prepare: prepare,
+        onProgressSaved: (item, posMs) => {
+            const lp = lastPrepared.get(itemKey(item));
+            if (!lp || lp.recorded || posMs < PLAYED_MS || !history) return;
+            lp.recorded = history.record(lp.result) !== false;
+        },
+        caps: () => caps,
+        ctlState: () => (ctl && !ctl.closed ? 'connected' : ctlState),
+        /** best-effort connect (learns the player caps); never throws */
+        warmup: () => { connectCtlNow(1500).then(() => {}, () => {}); },
+        probe: async (entry, signal) => {
+            const c = createTorrServerClient({ id: entry.entryId, baseUrl: entry.url, user: entry.user || '', password: entry.password || '' }, { http: http, ownership: own });
+            const started = Date.now();
+            const r = await c.probe({ signal: signal });
+            return { latencyMs: Date.now() - started, version: r.version || undefined };
+        },
+        suggest: suggest
+    };
+}
+
+/**
+ * Torrent ownership over the `torrents` collection (ADR-0016): records {by: 'cinedrive'} (ours) or
+ * {by: 'foreign'} (on the server before we added it: the data marker alone never makes such a torrent
+ * ours, see torrserver_client add()). Foreign records are capped at `foreignMax` (oldest written
+ * dropped first), so they can neither grow without bound nor push our own records out of the
+ * collection's LRU budget.
+ * @param {Collection} coll @param {Object} log @param {{foreignMax?: number}} [o]
+ */
+function createOwnership(coll, log, o) {
+    const foreignMax = o && o.foreignMax > 0 ? o.foreignMax : FOREIGN_MAX;
+    const byOf = h => { const v = coll.get(h); return v && v.by; };
+    function trimForeign() {
+        const foreign = coll.list({ order: 'oldest' }).filter(r => r.v && r.v.by === 'foreign');
+        for (let i = 0; i < foreign.length - foreignMax; i++) coll.del(foreign[i].k);
+    }
+    return {
+        has: h => byOf(h) === 'cinedrive',
+        add: h => { try { coll.put(h, { by: 'cinedrive' }); } catch (e) { log.warn('torrent ownership not persisted', { code: String(e.code || '').slice(0, 20) }); } },
+        delete: h => { try { if (byOf(h) === 'cinedrive') coll.del(h); } catch (e) { /* read-only */ } },
+        list: () => coll.list().filter(r => r.v && r.v.by === 'cinedrive').map(r => r.k),
+        isForeign: h => byOf(h) === 'foreign',
+        addForeign: h => {
+            try { if (!byOf(h)) { coll.put(h, { by: 'foreign' }); trimForeign(); } } catch (e) {
+                log.warn('foreign torrent not persisted', { code: String(e.code || '').slice(0, 20) });
+            }
+        }
+    };
+}
+const FOREIGN_MAX = 300;            // of the collection's 1000; ours keep the rest
+
+module.exports = { createPlayback: createPlayback, createOwnership: createOwnership };

@@ -1,0 +1,57 @@
+{
+  "id": "cinedrive",
+  "title": "CINEDRIVE",
+  "description": "Ранняя версия в разработке. Нативный видеоплеер для центрального экрана iDrive 7: каталог, поиск источников и просмотр только на стоянке. Контент не входит в приложение: источники, серверы и ключи не установлены, их указывает сам пользователь (свой ключ TMDB, свой парсер, свой TorrServer).",
+  "version": "0.1.0",
+  "vendor": "custom",
+  "loggingId": "OACD",
+  "iconGlyph": "CD",
+  "maxDiskUsage": 20971520,
+  "cpuLimit": 60,
+  "memoryKB": 196608,
+  "mguHmi": ["ID7"],
+  "signals": {
+    "de.bmw.infotainment.vehicle.Vehicle2": {
+      "statusCarSpeed2": "rs",
+      "_instances": "1",
+      "_optional": "скорость: без неё видео не показывается никогда (звук работает)"
+    },
+    "de.bmw.infrastructure.VehicleInformation": {
+      "statusGearboxDrive": "s",
+      "DataPowerTrain2": "s",
+      "_instances": "1",
+      "_optional": "положение селектора: без него видео разрешается только по скорости"
+    },
+    "de.bmw.infotainment.controlelements.FrontCCU": {
+      "statusRotaryEncoderState": "rs",
+      "_instances": "1",
+      "_optional": "контроллер iDrive: без него работает только сенсорный экран"
+    },
+    "org.genivi.am.commandinterface.CommandControl": {
+      "_instances": "1",
+      "_methods": ["connect", "disconnect", "getListMainSources", "getListMainSinks", "getListMainConnections"],
+      "_optional": "звук: источник приложения на динамиках автомобиля; без него фильм идёт без звука"
+    },
+    "de.bmw.infotainment.entertainment.mediaplayer.MediaPlayer": {
+      "_instances": "OapGenericMedia",
+      "playerState": "rs",
+      "currentItemTime": "rs",
+      "_methods": ["playFile", "sendButtonEvent", "setTime"],
+      "_optional": "звук: медиаплеер BMW; без него фильм идёт без звука"
+    }
+  },
+  "screens": [
+    {
+      "name": "MAIN",
+      "kind": "canvas",
+      "title": " ",
+      "bar": false,
+      "buttons": [
+        ["BTN_HOME", "Меню"],
+        ["BTN_BACK", "Назад"]
+      ]
+    }
+  ],
+  "settings": [],
+  "config": {}
+}

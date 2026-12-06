@@ -1,0 +1,48 @@
+{
+  "_fixture": "FIXTURE: synthetic data written from the shapes in docs/API_COMPATIBILITY.md / FEATURE_PARITY.md; not real",
+  "adult": false,
+  "id": 800001,
+  "name": "Fixture Show",
+  "original_name": "Fixture Show",
+  "overview": "FIXTURE overview.",
+  "first_air_date": "2019-01-01",
+  "number_of_seasons": 2,
+  "number_of_episodes": 16,
+  "seasons": [
+    {
+      "air_date": "2019-01-01",
+      "episode_count": 8,
+      "id": 810001,
+      "name": "Season 1",
+      "season_number": 1,
+      "poster_path": null
+    },
+    {
+      "air_date": "2020-01-01",
+      "episode_count": 8,
+      "id": 810002,
+      "name": "Season 2",
+      "season_number": 2,
+      "poster_path": null
+    }
+  ],
+  "credits": {
+    "cast": [],
+    "crew": []
+  },
+  "similar": {
+    "page": 1,
+    "results": [],
+    "total_pages": 0,
+    "total_results": 0
+  },
+  "recommendations": {
+    "page": 1,
+    "results": [],
+    "total_pages": 0,
+    "total_results": 0
+  },
+  "external_ids": {
+    "imdb_id": null
+  }
+}

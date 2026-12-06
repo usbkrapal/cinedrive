@@ -1,0 +1,21 @@
+{
+  "_fixture": "FIXTURE: synthetic data written from the shapes in docs/API_COMPATIBILITY.md / FEATURE_PARITY.md; not real",
+  "steps": [
+    [
+      0,
+      104857600
+    ],
+    [
+      20971520,
+      104857600
+    ],
+    [
+      62914560,
+      104857600
+    ],
+    [
+      101711872,
+      104857600
+    ]
+  ]
+}

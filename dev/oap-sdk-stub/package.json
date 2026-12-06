@@ -1,0 +1,8 @@
+{
+  "name": "oap-sdk",
+  "version": "0.0.0-emulator-stub",
+  "private": true,
+  "description": "Development stub. The kit emulator (hu-stub.js) never loads the SDK; on the car MGU Store injects the real SDK.",
+  "main": "index.js",
+  "license": "MIT"
+}

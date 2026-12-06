@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: MIT
+'use strict';
+// ADR-0020 while moving, through the real UI buttons, on the FAKE Core, the FAKE player and a FAKE park
+// gate the test flips: the off switch of mode 3 (Settings and the player OSD), «Пауза» holding through
+// transient player states, no sound at the start of playback in motion, no keyboard / editors / wizard
+// changes / audio-only confirmation in motion; plus covered screens not reloading during playback, the
+// grid page cap, stale Home answers and a broken platform failing closed. Desk only, nothing about the car.
+const assert = require('assert');
+const { describe, it } = require('../../../test/run');
+const { startHarness } = require('./harness');
+const { createDriveState } = require('../drive_state');
+const kit = require('../screen_kit');
+
+const wait = ms => new Promise(r => setTimeout(r, ms));
+const videoOps = h => h.lines().filter(l => /^VIDEO /.test(l));
+
+async function toPlayer(h, tmdbId) {
+    h.app.open('sources', { item: { tmdbType: 'movie', tmdbId: tmdbId }, title: 'FIXTURE movie', autoplay: true, resume: false });
+    await h.settle(); await wait(30); await h.settle();
+    for (let i = 0; i < 30 && h.top().id !== 'player'; i++) { await wait(20); await h.settle(); }
+    assert.strictEqual(h.top().id, 'player');
+}
+async function playMovie(h, tmdbId) {
+    await toPlayer(h, tmdbId);
+    for (let i = 0; i < 40 && (h.top().model.state !== 'Playing' || !h.top().model.videoPath); i++) { await wait(20); await h.settle(); }
+    assert.strictEqual(h.top().model.state, 'Playing');
+}
+async function armMode3(h) {
+    h.app.open('settings', { cat: 'player' }); await h.settle();
+    h.top().setMode('videoForPassengers');
+    const consent = h.top();
+    const pg = h.find('consent:page'); pg.state.scroll = pg.state.max; h.clk.advance(1);
+    consent.accept(); await h.settle();
+    assert.strictEqual(h.fake.settings['playback.drivingMode'], 'videoForPassengers');
+    assert.strictEqual(h.fake.settings['playback.vimArmed'], true);
+}
+/** Counts Core calls by name from now on. */
+function countCalls(h) {
+    const n = {}, call = h.app.core.call.bind(h.app.core);
+    h.app.core.call = function (name) { n[name] = (n[name] || 0) + 1; return call.apply(null, arguments); };
+    return n;
+}
+
+describe('mode 3 switched off while moving (ADR-0020: off works at once)', () => {
+    it('Settings: «Пауза» pressed while moving turns mode 3 off; the revoke row works too', async function () {
+        this.timeout && this.timeout(20000);
+        const h = await startHarness({});
+        try {
+            await armMode3(h);
+            assert.strictEqual(h.top().id, 'settings');
+            h.gate.set(false); await h.settle();
+            assert.strictEqual(h.app.drive.decision().reason, 'passenger_video');
+            h.press('set:drive:pause'); await h.settle();
+            assert.strictEqual(h.fake.settings['playback.drivingMode'], 'pause');
+            assert.strictEqual(h.app.drive.decision().reason, 'moving_pause');
+            h.press('set:drive:revoke'); await h.settle();
+            const c = h.fake.settings['playback.vimConsent'];
+            assert.ok(!(c && c.version), 'agreement revoked');
+            // the on direction stays locked while moving
+            h.press('set:drive:audioOnly'); await h.settle();
+            assert.strictEqual(h.fake.settings['playback.drivingMode'], 'pause');
+            assert.ok(!h.find('set:dlg'), 'no audio-only dialog in motion');
+        } finally { await h.stop(); }
+    });
+    it('player OSD: «Выключить видео в движении» while moving removes op 19 and pauses the sound', async function () {
+        this.timeout && this.timeout(30000);
+        const h = await startHarness({ player: true });
+        try {
+            await armMode3(h);
+            h.app.openSection('home'); await h.settle();
+            await playMovie(h, 900002);
+            assert.ok(h.find('pl:vimOff'), 'OSD shows the off switch in mode 3');
+            h.gate.set(false); await wait(30); await h.settle();
+            assert.strictEqual(videoOps(h).length, 1, 'passengers keep the picture');
+            h.press('pl:vimOff'); await h.settle(); await wait(30); await h.settle();
+            assert.strictEqual(h.fake.settings['playback.drivingMode'], 'pause');
+            assert.strictEqual(videoOps(h).length, 0, 'picture gone');
+            assert.strictEqual(h.top().model.state, 'Paused', '«Пауза» now holds');
+            assert.ok(!h.find('pl:vimOff'), 'no off switch outside mode 3');
+        } finally { await h.stop(); }
+    });
+});
+
+describe('«Пауза» while moving holds through transient player states', () => {
+    it('gate closes while Reconnecting: paused as soon as the player is back in Playing', async function () {
+        this.timeout && this.timeout(30000);
+        const h = await startHarness({ player: true });
+        try {
+            await playMovie(h, 900002);
+            const client = await h.app.player.ensure();
+            let pauses = 0;
+            const orig = client.pause.bind(client);
+            client.pause = function () { pauses++; return orig.apply(null, arguments); };
+            client.emit('state', { state: 'Reconnecting', from: 'Playing' });
+            h.gate.set(false); await wait(30); await h.settle();
+            assert.strictEqual(pauses, 0, 'pause is a no-op in Reconnecting: not sent there');
+            assert.strictEqual(h.top().model.movingPaused, true);
+            client.emit('state', { state: 'Playing', from: 'Buffering' });
+            await wait(30); await h.settle();
+            assert.strictEqual(pauses, 1);
+            assert.strictEqual(h.top().model.state, 'Paused');
+            assert.strictEqual(client.snapshot().state, 'Paused');
+        } finally { await h.stop(); }
+    });
+    it('playback started while moving in «Пауза» opens without autoplay (no sound at all)', async function () {
+        this.timeout && this.timeout(30000);
+        const h = await startHarness({ player: true, parked: false });
+        try {
+            const client = await h.app.player.ensure();
+            const opened = [];
+            const orig = client.open.bind(client);
+            client.open = function (a) { opened.push(a); return orig.apply(null, arguments); };
+            await toPlayer(h, 900002);
+            for (let i = 0; i < 20 && !opened.length; i++) { await wait(20); await h.settle(); }
+            await wait(100); await h.settle();
+            assert.strictEqual(opened.length, 1);
+            assert.strictEqual(opened[0].autoplay, false);
+            assert.notStrictEqual(h.top().model.state, 'Playing');
+            assert.strictEqual(h.find('pl:status').props.text, h.app.t('player.pausedMoving'));
+        } finally { await h.stop(); }
+    });
+    it('mode 3 without the agreement: the status names the missing agreement', async function () {
+        this.timeout && this.timeout(30000);
+        const h = await startHarness({ player: true });
+        try {
+            await playMovie(h, 900002);
+            h.app.drive.update({ 'playback.drivingMode': 'videoForPassengers', 'playback.vimConsent': { version: 0 } });
+            h.gate.set(false); await wait(30); await h.settle();
+            assert.strictEqual(h.app.drive.decision().reason, 'consent_required');
+            assert.strictEqual(h.find('pl:status').props.text, h.app.t('player.consentRequired'));
+        } finally { await h.stop(); }
+    });
+});
+
+describe('no keyboard or settings changes while moving', () => {
+    it('the keyboard does not open in motion and an open one closes without a change when the car starts', async () => {
+        const h = await startHarness({});
+        try {
+            let done = 0;
+            h.gate.set(false);
+            assert.strictEqual(h.app.open('keyboard', { title: 'x', onDone: () => { done++; } }), null);
+            assert.notStrictEqual(h.top().id, 'keyboard');
+            h.gate.set(true);
+            h.app.open('keyboard', { title: 'x', onDone: () => { done++; } }); await h.settle();
+            assert.strictEqual(h.top().id, 'keyboard');
+            h.top().osk.press('c:a');
+            h.gate.set(false); await h.settle();
+            assert.notStrictEqual(h.top().id, 'keyboard');
+            assert.strictEqual(done, 0, 'onDone not called');
+        } finally { await h.stop(); }
+    });
+    it('wizard in motion: note shown, fields do not open the keyboard, nothing is saved', async () => {
+        const h = await startHarness({ profile: 'empty', parked: false });
+        try {
+            assert.strictEqual(h.top().id, 'wizard');
+            assert.ok(h.find('wz:moving'), '«остановитесь» note');
+            let sets = 0;
+            const call = h.app.core.call.bind(h.app.core);
+            h.app.core.call = function (name) { if (name === 'settings.set') sets++; return call.apply(null, arguments); };
+            h.press('wz:lang:en'); await h.settle();
+            assert.strictEqual(h.top().model.step, 'lang');
+            h.top().go('tmdb'); await h.settle();
+            h.press('wz:tmdb:key'); await h.settle();
+            assert.strictEqual(h.top().id, 'wizard');
+            h.top().go('two'); await h.settle();
+            h.top().model.pUrl = 'http://192.0.2.1:9117'; h.top().model.tsUrl = 'http://192.0.2.2:8090';
+            h.press('wz:save'); await h.settle();
+            assert.strictEqual(h.top().model.step, 'two');
+            assert.strictEqual(sets, 0);
+            h.gate.set(true); await h.settle();
+            assert.ok(!h.find('wz:moving'), 'note gone when parked');
+        } finally { await h.stop(); }
+    });
+    it('parser editor left open when the car starts: note, no keyboard, no save, no delete', async () => {
+        const h = await startHarness({});
+        try {
+            const before = JSON.stringify(h.fake.settings.parsers);
+            const item = h.app.settings.parsers[0];
+            h.app.open('editParser', { item: item }); await h.settle();
+            h.gate.set(false); await h.settle();
+            assert.ok(h.find('ed:moving'));
+            h.press('ed:url'); await h.settle();
+            assert.strictEqual(h.top().id, 'edit:parser');
+            h.press('ed:enabled'); h.press('ed:save'); await h.settle();
+            h.press('ed:delete'); await h.settle();
+            assert.strictEqual(h.top().id, 'edit:parser');
+            assert.strictEqual(JSON.stringify(h.fake.settings.parsers), before);
+        } finally { await h.stop(); }
+    });
+    it('the «Только звук» warning closes when the car starts and cannot be confirmed in motion', async () => {
+        const h = await startHarness({});
+        try {
+            h.app.open('settings', { cat: 'player' }); await h.settle();
+            h.top().setMode('audioOnly'); await h.settle();
+            assert.ok(h.find('set:dlg:ok'));
+            h.gate.set(false); await h.settle();
+            assert.ok(!h.find('set:dlg:ok'), 'dialog closed');
+            assert.strictEqual(h.fake.settings['playback.drivingMode'], 'pause');
+            h.press('set:cat:cache'); await h.settle();
+            const n = countCalls(h);
+            h.press('set:cache:all'); await h.settle();
+            assert.ok(!n['cache.clear'], 'cache clearing refused in motion');
+        } finally { await h.stop(); }
+    });
+});
+
+describe('load on the head unit', () => {
+    it('covered Details and Home do not reload on every progress save; they reload once shown again', async () => {
+        const h = await startHarness({});
+        try {
+            // the FIXTURE library is empty, so Home has no «Продолжить» row yet: add one to its model
+            h.top().model.rows.push({ rowId: 'continue', source: 'library' });
+            h.app.open('details', { tmdbType: 'tv', tmdbId: 950001 }); await h.settle();
+            h.app.open('diag'); await h.settle();
+            const n = countCalls(h);
+            for (let i = 0; i < 5; i++) h.app.emit('library', { what: 'progress' });
+            await h.settle();
+            assert.ok(!n['catalog.details'] && !n['catalog.season'] && !n['library.continue.list'], JSON.stringify(n));
+            h.host.back('test'); await h.settle();
+            assert.strictEqual(n['catalog.details'], 1, 'Details reloads once when shown');
+            assert.ok(!n['library.continue.list'], 'Home still covered');
+            h.host.back('test'); await h.settle();
+            assert.strictEqual(h.top().id, 'home');
+            assert.strictEqual(n['library.continue.list'], 1, 'Home reloads «Продолжить» once when shown');
+            h.app.emit('library', { what: 'progress' }); await h.settle();
+            assert.strictEqual(n['library.continue.list'], 2, 'shown: reloads at once');
+        } finally { await h.stop(); }
+    });
+    it('Browse and Search grids stop at MAX_GRID_PAGES with a note instead of «Показать ещё»', async () => {
+        const h = await startHarness({});
+        try {
+            h.app.openSection('movies'); await h.settle();
+            const b = h.top();
+            assert.ok(h.find('browse:more'));
+            b.model.page = kit.MAX_GRID_PAGES; b.model.totalPages = 500; h.host.refresh(b); await h.settle();
+            assert.ok(!h.find('browse:more'));
+            assert.ok(h.find('browse:limit'));
+        } finally { await h.stop(); }
+    });
+    it('Home: answers from an older load (old language) do not overwrite the new rows', async () => {
+        const h = await startHarness({});
+        try {
+            const home = h.top();
+            const call = h.app.core.call.bind(h.app.core);
+            const held = [];
+            let hold = true;
+            h.app.core.call = function (name, args) {
+                if (name === 'catalog.row' && hold) return new Promise(res => held.push(() => res({ items: [{ tmdbType: 'movie', tmdbId: 1, title: 'OLD FIXTURE' }], page: 1, totalPages: 1 })));
+                return call.apply(null, arguments);
+            };
+            home.load();                                   // the old load: its row answers are held
+            for (let i = 0; i < 20 && !held.length; i++) await wait(5);
+            assert.ok(held.length > 0);
+            hold = false;
+            await home.load();                             // the new load answers first
+            held.forEach(f => f()); await h.settle();      // then the old answers arrive
+            Object.keys(home.model.rowState).forEach(k => {
+                assert.ok(!home.model.rowState[k].items.some(c => c.title === 'OLD FIXTURE'), 'row ' + k + ' overwritten by a stale answer');
+            });
+        } finally { await h.stop(); }
+    });
+});
+
+describe('a broken platform fails closed', () => {
+    it('createDriveLock and gate.onChange throwing: the UI starts, treated as moving, no video', () => {
+        const warns = [];
+        const platform = {
+            startParkGate() { return { isParked: () => true, onChange() { throw new Error('FAKE broken gate'); } }; },
+            createDriveLock() { throw new Error('FAKE broken lock'); }
+        };
+        const ds = createDriveState({ platform: platform, log: { info() {}, warn: m => warns.push(m) } });
+        assert.strictEqual(ds.moving(), true);
+        assert.strictEqual(ds.decision().video, false);
+        ds.update({ 'playback.drivingMode': 'videoForPassengers', 'playback.vimConsent': { version: 1 } });
+        assert.strictEqual(ds.decision().video, false);
+        assert.ok(warns.some(w => /broken lock/.test(w)) && warns.some(w => /broken gate/.test(w)));
+    });
+});

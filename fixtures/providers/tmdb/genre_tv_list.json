@@ -1,0 +1,13 @@
+{
+  "_fixture": "FIXTURE: synthetic data written from the shapes in docs/API_COMPATIBILITY.md / FEATURE_PARITY.md; not real",
+  "genres": [
+    {
+      "id": 18,
+      "name": "FIXTURE Drama"
+    },
+    {
+      "id": 10765,
+      "name": "FIXTURE Sci-Fi & Fantasy"
+    }
+  ]
+}

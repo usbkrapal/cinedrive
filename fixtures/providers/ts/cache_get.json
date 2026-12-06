@@ -1,0 +1,32 @@
+{
+  "_fixture": "FIXTURE: synthetic data written from the shapes in docs/API_COMPATIBILITY.md / FEATURE_PARITY.md; not real",
+  "Hash": "1111111111111111111111111111111111111111",
+  "Capacity": 67108864,
+  "Filled": 1048576,
+  "PiecesLength": 1048576,
+  "PiecesCount": 3072,
+  "Torrent": {
+    "title": "",
+    "category": "movie",
+    "poster": "",
+    "data": "",
+    "timestamp": 1733400000,
+    "name": "",
+    "hash": "1111111111111111111111111111111111111111",
+    "stat": 3,
+    "stat_string": "Torrent getting info",
+    "loaded_size": 0,
+    "torrent_size": 0,
+    "preloaded_bytes": 0,
+    "preload_size": 0,
+    "download_speed": 0.0,
+    "upload_speed": 0.0,
+    "total_peers": 0,
+    "pending_peers": 0,
+    "active_peers": 0,
+    "connected_seeders": 0,
+    "half_open_peers": 0
+  },
+  "Pieces": {},
+  "Readers": []
+}

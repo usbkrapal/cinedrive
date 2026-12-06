@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: MIT
+'use strict';
+// E2E only: starts the REAL Core (services/cinedrive-core/main.js, CINEDRIVE_PLATFORM=emu) and a player
+// (the REAL cinedrive-playerd binary when `playerBin` is given, else the FAKE dev/fake_player.js) as child
+// processes with sockets in `dir`. Core trusts the run's self-signed TMDB mock certificate through
+// NODE_EXTRA_CA_CERTS (a Node option; Core's code is unchanged). Logs go to <dir>/core.log, player.log.
+const cp = require('child_process'), fs = require('fs'), path = require('path'), net = require('net');
+
+const ROOT = path.resolve(__dirname, '..', '..');
+
+function mkdir(d) { try { fs.mkdirSync(d, 0o700); } catch (e) { if (e.code !== 'EEXIST') throw e; } }
+
+/** Resolves when a Unix socket accepts a connection (or rejects after `ms`). */
+function waitSocket(p, ms) {
+    const until = Date.now() + (ms || 15000);
+    return new Promise((resolve, reject) => {
+        const tryOnce = () => {
+            const s = net.connect(p);
+            s.once('connect', () => { s.destroy(); resolve(); });
+            s.once('error', () => { s.destroy(); if (Date.now() > until) reject(new Error('socket not ready: ' + path.basename(p))); else setTimeout(tryOnce, 100); });
+        };
+        tryOnce();
+    });
+}
+
+/**
+ * @param {{dir: string, certFile: string, playerBin?: string, nodeBin?: string, hw?: string, shmDir?: string}} o
+ *   shmDir: where the FAKE player writes its MGVF file (the emulator reads <repo>/.dev/shm); default <dir>/shm
+ * @returns {Promise<{paths: object, env: object, startCore: Function, stopCore: Function, stop: Function, kind: string}>}
+ */
+async function startStack(o) {
+    const dir = o.dir;
+    const p = {
+        state: path.join(dir, 'state'), core: path.join(dir, 'core.sock'), player: path.join(dir, 'player.sock'),
+        ctl: path.join(dir, 'player-ctl.sock'), shm: o.shmDir || path.join(dir, 'shm'), media: path.join(dir, 'media'),
+        coreLog: path.join(dir, 'core.log'), playerLog: path.join(dir, 'player.log')
+    };
+    [p.state, p.media].forEach(mkdir);
+    if (!o.shmDir) mkdir(p.shm);
+    const node = o.nodeBin || process.execPath;
+    const kids = { core: null, player: null };
+    const spawnLogged = (bin, args, env, logFile) => {
+        const out = fs.openSync(logFile, 'a');
+        const ch = cp.spawn(bin, args, { env: env, stdio: ['ignore', out, out] });
+        fs.closeSync(out);
+        return ch;
+    };
+
+    let player;
+    if (o.playerBin) {
+        const mgvf = path.join(p.shm, 'mgu-video-cinedrive');
+        player = spawnLogged(o.playerBin, ['--socket', p.player, '--ctl-socket', p.ctl, '--mgvf', mgvf, '--media-dir', p.media,
+            '--hw', o.hw || 'off'], process.env, p.playerLog);
+    } else {
+        player = spawnLogged(node, [path.join(ROOT, 'dev', 'fake_player.js'), '--sock', p.player, '--ctl', p.ctl, '--shm-dir', p.shm, '--quiet'], process.env, p.playerLog);
+    }
+    kids.player = player;
+    await waitSocket(p.player); await waitSocket(p.ctl);
+
+    const coreEnv = Object.assign({}, process.env, {
+        CINEDRIVE_PLATFORM: 'emu', CINEDRIVE_STATE_DIR: p.state, CINEDRIVE_CORE_SOCK: p.core,
+        CINEDRIVE_PLAYER_CTL_SOCK: p.ctl, CINEDRIVE_LOG_LEVEL: 'DEBUG', NODE_EXTRA_CA_CERTS: o.certFile
+    });
+    async function startCore() {
+        try { if (fs.lstatSync(p.core).isSocket()) fs.unlinkSync(p.core); } catch (e) { /* none */ }
+        kids.core = spawnLogged(node, [path.join(ROOT, 'services', 'cinedrive-core', 'main.js')], coreEnv, p.coreLog);
+        await waitSocket(p.core);
+    }
+    function stopCore() {
+        const ch = kids.core;
+        if (!ch || ch.exitCode !== null || ch.signalCode !== null) return Promise.resolve(ch ? ch.exitCode : null);
+        return new Promise(resolve => { ch.once('exit', code => resolve(code)); ch.kill('SIGTERM'); });
+    }
+    await startCore();
+    return {
+        kind: o.playerBin ? 'real' : 'fake',
+        paths: p,
+        env: { CINEDRIVE_CORE_SOCK: p.core, CINEDRIVE_PLAYER_SOCK: p.player },
+        kids: kids,
+        startCore: startCore,
+        stopCore: stopCore,
+        async stop() {
+            await stopCore();
+            const pl = kids.player;
+            if (pl && pl.exitCode === null && pl.signalCode === null) await new Promise(r => { pl.once('exit', r); pl.kill('SIGTERM'); setTimeout(() => { try { pl.kill('SIGKILL'); } catch (e) { /* gone */ } }, 3000).unref(); });
+        }
+    };
+}
+
+module.exports = { startStack: startStack, waitSocket: waitSocket };

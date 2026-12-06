@@ -1,0 +1,1792 @@
+{
+ "_fixture": "FIXTURE: synthetic release titles (public-domain films or invented names) with the expected guesses of packages/providers/common/release_title.js; only listed keys are checked",
+ "cases": [
+  {
+   "title": "The.General.1926.1080p.BluRay.x264.DTS.5.1-FIXTURE",
+   "expect": {
+    "resolution": "1080p",
+    "source": "BluRay",
+    "vcodec": "h264",
+    "acodec": [
+     "dts"
+    ],
+    "audioChannels": 6,
+    "season": null,
+    "episode": null,
+    "year": 1926
+   }
+  },
+  {
+   "title": "Nosferatu 1922 720p WEBRip AAC2.0 FIXTURE",
+   "expect": {
+    "resolution": "720p",
+    "source": "WEBRip",
+    "acodec": [
+     "aac"
+    ],
+    "audioChannels": 2,
+    "year": 1922
+   }
+  },
+  {
+   "title": "Metropolis.1927.2160p.WEB-DL.HEVC.HDR.EAC3.5.1-FIXTURE",
+   "expect": {
+    "resolution": "2160p",
+    "source": "WEB-DL",
+    "hdr": "HDR",
+    "vcodec": "hevc",
+    "acodec": [
+     "eac3"
+    ],
+    "audioChannels": 6
+   }
+  },
+  {
+   "title": "Fixture.Show.S02.2160p.DV.HEVC.TrueHD.Atmos.7.1-FIXTURE",
+   "expect": {
+    "resolution": "2160p",
+    "hdr": "DV",
+    "vcodec": "hevc",
+    "acodec": [
+     "truehd"
+    ],
+    "audioChannels": 8,
+    "season": [
+     2
+    ],
+    "episode": null
+   }
+  },
+  {
+   "title": "Fixture Show S01E02 720p WEB-DL H.265 DDP5.1",
+   "expect": {
+    "resolution": "720p",
+    "source": "WEB-DL",
+    "vcodec": "hevc",
+    "acodec": [
+     "eac3"
+    ],
+    "season": [
+     1
+    ],
+    "episode": "2"
+   }
+  },
+  {
+   "title": "Fixture.Show.S03E01-E07.1080p.WEB-DLRip",
+   "expect": {
+    "resolution": "1080p",
+    "source": "WEB-DLRip",
+    "season": [
+     3
+    ],
+    "episode": "1-7"
+   }
+  },
+  {
+   "title": "Fixture.Show.S03E01-07.1080p",
+   "expect": {
+    "season": [
+     3
+    ],
+    "episode": "1-7"
+   }
+  },
+  {
+   "title": "Fixture Show 3x05 HDTV XviD",
+   "expect": {
+    "source": "HDTV",
+    "vcodec": "mpeg4",
+    "season": [
+     3
+    ],
+    "episode": "5"
+   }
+  },
+  {
+   "title": "Fixture Show 2x01-12 HDTVRip",
+   "expect": {
+    "source": "HDTV",
+    "season": [
+     2
+    ],
+    "episode": "1-12"
+   }
+  },
+  {
+   "title": "Fixture [S01-03] 1080p",
+   "expect": {
+    "resolution": "1080p",
+    "season": [
+     1,
+     2,
+     3
+    ]
+   }
+  },
+  {
+   "title": "Fixture S01-S04 Complete 720p",
+   "expect": {
+    "season": [
+     1,
+     2,
+     3,
+     4
+    ]
+   }
+  },
+  {
+   "title": "Фикстура / Fixture (2019) WEB-DLRip 1080р | сезон 1-3, серии 1-8 из 10",
+   "expect": {
+    "resolution": "1080p",
+    "source": "WEB-DLRip",
+    "season": [
+     1,
+     2,
+     3
+    ],
+    "episode": "1-8",
+    "year": 2019
+   }
+  },
+  {
+   "title": "Фикстура (2020) 2 сезон 1-10 серия WEB-DL 720р",
+   "expect": {
+    "resolution": "720p",
+    "source": "WEB-DL",
+    "season": [
+     2
+    ],
+    "episode": "1-10"
+   }
+  },
+  {
+   "title": "Фикстура [1-5 из 12] WEBRip 1080p",
+   "expect": {
+    "source": "WEBRip",
+    "episode": "1-5"
+   }
+  },
+  {
+   "title": "Фикстура 4 из 8 HDTV",
+   "expect": {
+    "episode": "4",
+    "source": "HDTV"
+   }
+  },
+  {
+   "title": "Фикстура 3 серия",
+   "expect": {
+    "episode": "3"
+   }
+  },
+  {
+   "title": "Фикстура: сезон 4 WEB-DL",
+   "expect": {
+    "season": [
+     4
+    ]
+   }
+  },
+  {
+   "title": "Фикстура 1-4 сезон",
+   "expect": {
+    "season": [
+     1,
+     2,
+     3,
+     4
+    ]
+   }
+  },
+  {
+   "title": "Fixture Season 2 1080p",
+   "expect": {
+    "season": [
+     2
+    ]
+   }
+  },
+  {
+   "title": "Fixture 3rd Season 720p",
+   "expect": {
+    "season": [
+     3
+    ]
+   }
+  },
+  {
+   "title": "Fixture Seasons 1-2 BDRip",
+   "expect": {
+    "season": [
+     1,
+     2
+    ],
+    "source": "BDRip"
+   }
+  },
+  {
+   "title": "Fixture TV-2 BDRip",
+   "expect": {
+    "season": [
+     2
+    ],
+    "source": "BDRip"
+   }
+  },
+  {
+   "title": "Fixture Episode 12 720p",
+   "expect": {
+    "episode": "12"
+   }
+  },
+  {
+   "title": "Fixture E05 WEB",
+   "expect": {
+    "episode": "5",
+    "source": "WEB"
+   }
+  },
+  {
+   "title": "Fixture 1992-1998 Collection DVDRip",
+   "expect": {
+    "season": null,
+    "episode": null,
+    "source": "DVDRip",
+    "year": 1992
+   }
+  },
+  {
+   "title": "Fixture 1999-2005 серия 1080p",
+   "expect": {
+    "episode": null
+   }
+  },
+  {
+   "title": "Night of the Living Dead (1968) DVDRip XviD MP3 2.0",
+   "expect": {
+    "source": "DVDRip",
+    "vcodec": "mpeg4",
+    "acodec": [
+     "mp3"
+    ],
+    "audioChannels": 2,
+    "year": 1968
+   }
+  },
+  {
+   "title": "Plan 9 from Outer Space 1957 480p DVD",
+   "expect": {
+    "resolution": "480p",
+    "source": "DVD",
+    "year": 1957
+   }
+  },
+  {
+   "title": "The Cabinet of Dr Caligari 1920 4K UHD Blu-Ray x265 FLAC",
+   "expect": {
+    "resolution": "2160p",
+    "source": "BluRay",
+    "vcodec": "hevc",
+    "acodec": [
+     "flac"
+    ]
+   }
+  },
+  {
+   "title": "Fixture 1080i HDTV MPEG-2 AC3",
+   "expect": {
+    "resolution": "1080p",
+    "source": "HDTV",
+    "vcodec": "mpeg2",
+    "acodec": [
+     "ac3"
+    ]
+   }
+  },
+  {
+   "title": "Fixture FullHD BDRip AVC DTS-HD MA 7.1",
+   "expect": {
+    "resolution": "1080p",
+    "source": "BDRip",
+    "vcodec": "h264",
+    "acodec": [
+     "dts"
+    ],
+    "audioChannels": 8
+   }
+  },
+  {
+   "title": "Fixture 2160p HDR10+ AV1 Opus",
+   "expect": {
+    "resolution": "2160p",
+    "hdr": "HDR",
+    "vcodec": "av1"
+   }
+  },
+  {
+   "title": "Fixture 1080p Dolby Vision HDR HEVC",
+   "expect": {
+    "hdr": "DV"
+   }
+  },
+  {
+   "title": "Fixture 1080p 3D Half-SBS BluRay",
+   "expect": {
+    "is3d": true,
+    "source": "BluRay"
+   }
+  },
+  {
+   "title": "Fixture 1080p H-OU",
+   "expect": {
+    "is3d": true
+   }
+  },
+  {
+   "title": "Fixture CAM 720p",
+   "expect": {
+    "source": "CAM"
+   }
+  },
+  {
+   "title": "Fixture camera story 720p WEB-DL",
+   "expect": {
+    "source": "WEB-DL"
+   }
+  },
+  {
+   "title": "Fixture TS 720p",
+   "expect": {
+    "source": "TS"
+   }
+  },
+  {
+   "title": "Fixture tsunami 720p",
+   "expect": {
+    "source": null
+   }
+  },
+  {
+   "title": "Fixture VC-1 BluRay Remux",
+   "expect": {
+    "vcodec": "vc1",
+    "source": "BluRay"
+   }
+  },
+  {
+   "title": "Fixture.HDRip.AC3.2xRus",
+   "expect": {
+    "source": "HDRip",
+    "acodec": [
+     "ac3"
+    ]
+   }
+  },
+  {
+   "title": "Fixture.DVD9.Rus",
+   "expect": {
+    "source": "DVD"
+   }
+  },
+  {
+   "title": "Fixture 360p WEB",
+   "expect": {
+    "resolution": "360p",
+    "source": "WEB"
+   }
+  },
+  {
+   "title": "Fixture 1920x1080 WEB-DL",
+   "expect": {
+    "season": null,
+    "episode": null,
+    "source": "WEB-DL"
+   }
+  },
+  {
+   "title": "Fixture_S05E10_720p",
+   "expect": {
+    "season": [
+     5
+    ],
+    "episode": "10"
+   }
+  },
+  {
+   "title": "Fixture.s1e3.480p",
+   "expect": {
+    "season": [
+     1
+    ],
+    "episode": "3",
+    "resolution": "480p"
+   }
+  },
+  {
+   "title": "Fixture DD+ 5.1 WEB-DL",
+   "expect": {
+    "acodec": [
+     "eac3"
+    ],
+    "audioChannels": 6
+   }
+  },
+  {
+   "title": "Fixture E-AC-3 AC-3 mix",
+   "expect": {
+    "acodec": [
+     "eac3",
+     "ac3"
+    ]
+   }
+  },
+  {
+   "title": "Fixture Dolby Digital 5.1",
+   "expect": {
+    "acodec": [
+     "ac3"
+    ],
+    "audioChannels": 6
+   }
+  },
+  {
+   "title": "Fixture Ultra HD 2160р WEB-DL",
+   "expect": {
+    "resolution": "2160p"
+   }
+  },
+  {
+   "title": "",
+   "expect": {
+    "resolution": null,
+    "source": null,
+    "hdr": null,
+    "is3d": false,
+    "vcodec": null,
+    "acodec": [],
+    "audioChannels": null,
+    "season": null,
+    "episode": null,
+    "year": null
+   }
+  },
+  {
+   "title": "Fixture Show S01 1080p",
+   "expect": {
+    "season": [
+     1
+    ],
+    "episode": null
+   }
+  },
+  {
+   "title": "Fixture Show (2021) 1-2 сезон 1-16 серии",
+   "expect": {
+    "season": [
+     1,
+     2
+    ],
+    "episode": "1-16",
+    "year": 2021
+   }
+  },
+  {
+   "title": "Fixture Show 10-я серия",
+   "expect": {
+    "episode": "10"
+   }
+  },
+  {
+   "title": "Фикстура 5-й сезон",
+   "expect": {
+    "season": [
+     5
+    ]
+   }
+  },
+  {
+   "title": "Fixture.Movie.2160p.WEB-DL.DDP5.1.Atmos.H.265-FIXTURE",
+   "expect": {
+    "acodec": [
+     "eac3"
+    ],
+    "atmos": true,
+    "audioChannels": 6,
+    "vcodec": "hevc",
+    "resolution": "2160p"
+   }
+  },
+  {
+   "title": "Fixture Movie 2160p UHD BluRay TrueHD 7.1 Atmos HEVC",
+   "expect": {
+    "acodec": [
+     "truehd"
+    ],
+    "atmos": true,
+    "audioChannels": 8,
+    "source": "BluRay"
+   }
+  },
+  {
+   "title": "Fixture.Movie.1080p.WEB-DL.Atmos-FIXTURE",
+   "expect": {
+    "acodec": [],
+    "atmos": true,
+    "audioChannels": null
+   }
+  },
+  {
+   "title": "Fixture Part 2.0 1080p WEB-DL",
+   "expect": {
+    "audioChannels": null,
+    "acodec": []
+   }
+  },
+  {
+   "title": "Fixture Chapter 1.0 720p",
+   "expect": {
+    "audioChannels": null
+   }
+  },
+  {
+   "title": "Fixture v2.0 Remastered 1080p BluRay",
+   "expect": {
+    "audioChannels": null
+   }
+  },
+  {
+   "title": "Fixture 1080p BluRay 5.1ch x264",
+   "expect": {
+    "audioChannels": 6,
+    "vcodec": "h264"
+   }
+  },
+  {
+   "title": "Fixture 720p WEB 2.0 channels",
+   "expect": {
+    "audioChannels": 2
+   }
+  },
+  {
+   "title": "Fixture.1080p.BluRay.DTS-HD.MA.5.1.AVC.REMUX",
+   "expect": {
+    "acodec": [
+     "dts"
+    ],
+    "audioChannels": 6,
+    "vcodec": "h264"
+   }
+  },
+  {
+   "title": "Fixture.1080p.BluRay.DTS-X.7.1",
+   "expect": {
+    "acodec": [
+     "dts"
+    ],
+    "audioChannels": 8
+   }
+  },
+  {
+   "title": "Fixture.720p.BluRay.AC3.5.1.x264",
+   "expect": {
+    "acodec": [
+     "ac3"
+    ],
+    "audioChannels": 6
+   }
+  },
+  {
+   "title": "Fixture.1080p.WEB-DL.AAC.2.0.H.264",
+   "expect": {
+    "acodec": [
+     "aac"
+    ],
+    "audioChannels": 2,
+    "vcodec": "h264"
+   }
+  },
+  {
+   "title": "Fixture.1080p.WEB-DL.DD5.1.H.264",
+   "expect": {
+    "acodec": [
+     "ac3"
+    ],
+    "audioChannels": 6
+   }
+  },
+  {
+   "title": "Fixture.1080p.WEB-DL.DD2.0.H.264",
+   "expect": {
+    "acodec": [
+     "ac3"
+    ],
+    "audioChannels": 2
+   }
+  },
+  {
+   "title": "Fixture.2160p.WEB-DL.DDP.5.1.HDR.HEVC",
+   "expect": {
+    "acodec": [
+     "eac3"
+    ],
+    "audioChannels": 6,
+    "hdr": "HDR"
+   }
+  },
+  {
+   "title": "Fixture 1080p FLAC 2.0 x264",
+   "expect": {
+    "acodec": [
+     "flac"
+    ],
+    "audioChannels": 2
+   }
+  },
+  {
+   "title": "Fixture 1080p BluRay LPCM 2.0 AVC",
+   "expect": {
+    "audioChannels": 2,
+    "vcodec": "h264"
+   }
+  },
+  {
+   "title": "Fixture 1080p WEB-DL Opus 5.1",
+   "expect": {
+    "audioChannels": 6
+   }
+  },
+  {
+   "title": "Fixture AC3 5.1 + AAC 2.0 1080p",
+   "expect": {
+    "acodec": [
+     "ac3",
+     "aac"
+    ],
+    "audioChannels": 6
+   }
+  },
+  {
+   "title": "Fixture 4.0 Remaster 1080p",
+   "expect": {
+    "audioChannels": null
+   }
+  },
+  {
+   "title": "Fixture Movie 2 1.0 BluRay",
+   "expect": {
+    "audioChannels": null
+   }
+  },
+  {
+   "title": "Fixture.1080P.BLURAY.X264",
+   "expect": {
+    "resolution": "1080p",
+    "source": "BluRay",
+    "vcodec": "h264"
+   }
+  },
+  {
+   "title": "Fixture 720P HDTV",
+   "expect": {
+    "resolution": "720p",
+    "source": "HDTV"
+   }
+  },
+  {
+   "title": "Fixture [2160p] WEB-DL",
+   "expect": {
+    "resolution": "2160p",
+    "source": "WEB-DL"
+   }
+  },
+  {
+   "title": "Fixture (1080p) BDRip",
+   "expect": {
+    "resolution": "1080p",
+    "source": "BDRip"
+   }
+  },
+  {
+   "title": "Fixture_720p_WEBRip",
+   "expect": {
+    "resolution": "720p",
+    "source": "WEBRip"
+   }
+  },
+  {
+   "title": "Fixture-480p-DVDRip",
+   "expect": {
+    "resolution": "480p",
+    "source": "DVDRip"
+   }
+  },
+  {
+   "title": "Fixture UHD BluRay",
+   "expect": {
+    "resolution": "2160p",
+    "source": "BluRay"
+   }
+  },
+  {
+   "title": "Fixture Full HD WEB-DL",
+   "expect": {
+    "resolution": "1080p"
+   }
+  },
+  {
+   "title": "Fixture 4K HDR WEB",
+   "expect": {
+    "resolution": "2160p",
+    "hdr": "HDR",
+    "source": "WEB"
+   }
+  },
+  {
+   "title": "Fixture 10800p",
+   "expect": {
+    "resolution": null
+   }
+  },
+  {
+   "title": "Fixture 1080 WEB",
+   "expect": {
+    "resolution": null,
+    "source": "WEB"
+   }
+  },
+  {
+   "title": "Fixture 4Kids Edition",
+   "expect": {
+    "resolution": null
+   }
+  },
+  {
+   "title": "Фикстура 720р WEB-DL",
+   "expect": {
+    "resolution": "720p",
+    "source": "WEB-DL"
+   }
+  },
+  {
+   "title": "Фикстура 480р DVDRip",
+   "expect": {
+    "resolution": "480p",
+    "source": "DVDRip"
+   }
+  },
+  {
+   "title": "Fixture 2160p 1080p mixed",
+   "expect": {
+    "resolution": "2160p"
+   }
+  },
+  {
+   "title": "Fixture.WEBDL.1080p",
+   "expect": {
+    "source": "WEB-DL"
+   }
+  },
+  {
+   "title": "Fixture.WEB-DLRip.720p",
+   "expect": {
+    "source": "WEB-DLRip"
+   }
+  },
+  {
+   "title": "Fixture.WEBDLRip.720p",
+   "expect": {
+    "source": "WEB-DLRip"
+   }
+  },
+  {
+   "title": "Fixture.WEB-Rip.1080p",
+   "expect": {
+    "source": "WEBRip"
+   }
+  },
+  {
+   "title": "Fixture.BD-Rip.1080p",
+   "expect": {
+    "source": "BDRip"
+   }
+  },
+  {
+   "title": "Fixture.HD-Rip.720p",
+   "expect": {
+    "source": "HDRip"
+   }
+  },
+  {
+   "title": "Fixture.HDTVRip.720p",
+   "expect": {
+    "source": "HDTV"
+   }
+  },
+  {
+   "title": "Fixture.DVD-Rip.XviD",
+   "expect": {
+    "source": "DVDRip",
+    "vcodec": "mpeg4"
+   }
+  },
+  {
+   "title": "Fixture.DVD5",
+   "expect": {
+    "source": "DVD"
+   }
+  },
+  {
+   "title": "Fixture.CAMRip.700MB",
+   "expect": {
+    "source": "CAM"
+   }
+  },
+  {
+   "title": "Fixture TeleSync 720p",
+   "expect": {
+    "source": "TS"
+   }
+  },
+  {
+   "title": "Fixture Webster 720p",
+   "expect": {
+    "source": null
+   }
+  },
+  {
+   "title": "Fixture Bluray Remux 1080p",
+   "expect": {
+    "source": "BluRay"
+   }
+  },
+  {
+   "title": "Fixture blu-ray 1080p",
+   "expect": {
+    "source": "BluRay"
+   }
+  },
+  {
+   "title": "Fixture Cameo 1080p",
+   "expect": {
+    "source": null
+   }
+  },
+  {
+   "title": "Fixture Tsar 1080p",
+   "expect": {
+    "source": null
+   }
+  },
+  {
+   "title": "Fixture TSS 1080p",
+   "expect": {
+    "source": null
+   }
+  },
+  {
+   "title": "Fixture HDTV 1080i",
+   "expect": {
+    "source": "HDTV",
+    "resolution": "1080p"
+   }
+  },
+  {
+   "title": "Fixture 1080p x.264",
+   "expect": {
+    "vcodec": "h264"
+   }
+  },
+  {
+   "title": "Fixture 1080p h264",
+   "expect": {
+    "vcodec": "h264"
+   }
+  },
+  {
+   "title": "Fixture 1080p H.264",
+   "expect": {
+    "vcodec": "h264"
+   }
+  },
+  {
+   "title": "Fixture 1080p AVC",
+   "expect": {
+    "vcodec": "h264"
+   }
+  },
+  {
+   "title": "Fixture 2160p x265 10bit",
+   "expect": {
+    "vcodec": "hevc"
+   }
+  },
+  {
+   "title": "Fixture 2160p h265",
+   "expect": {
+    "vcodec": "hevc"
+   }
+  },
+  {
+   "title": "Fixture 2160p HEVC",
+   "expect": {
+    "vcodec": "hevc"
+   }
+  },
+  {
+   "title": "Fixture 1080p AV1 WEB",
+   "expect": {
+    "vcodec": "av1"
+   }
+  },
+  {
+   "title": "Fixture DivX DVDRip",
+   "expect": {
+    "vcodec": "mpeg4"
+   }
+  },
+  {
+   "title": "Fixture MPEG2 DVD9",
+   "expect": {
+    "vcodec": "mpeg2",
+    "source": "DVD"
+   }
+  },
+  {
+   "title": "Fixture VC1 BluRay",
+   "expect": {
+    "vcodec": "vc1"
+   }
+  },
+  {
+   "title": "Fixture Avocado 1080p",
+   "expect": {
+    "vcodec": null
+   }
+  },
+  {
+   "title": "Fixture Havc 1080p",
+   "expect": {
+    "vcodec": null
+   }
+  },
+  {
+   "title": "Fixture HEVC x264 dual",
+   "expect": {
+    "vcodec": "hevc"
+   }
+  },
+  {
+   "title": "Fixture 1080p MP3",
+   "expect": {
+    "acodec": [
+     "mp3"
+    ]
+   }
+  },
+  {
+   "title": "Fixture 1080p E-AC3",
+   "expect": {
+    "acodec": [
+     "eac3"
+    ]
+   }
+  },
+  {
+   "title": "Fixture 1080p EAC3",
+   "expect": {
+    "acodec": [
+     "eac3"
+    ]
+   }
+  },
+  {
+   "title": "Fixture 1080p AC-3",
+   "expect": {
+    "acodec": [
+     "ac3"
+    ]
+   }
+  },
+  {
+   "title": "Fixture 1080p True-HD",
+   "expect": {
+    "acodec": [
+     "truehd"
+    ]
+   }
+  },
+  {
+   "title": "Fixture 1080p DTS-ES",
+   "expect": {
+    "acodec": [
+     "dts"
+    ]
+   }
+  },
+  {
+   "title": "Fixture 1080p DTS-HD",
+   "expect": {
+    "acodec": [
+     "dts"
+    ]
+   }
+  },
+  {
+   "title": "Fixture 1080p aac",
+   "expect": {
+    "acodec": [
+     "aac"
+    ]
+   }
+  },
+  {
+   "title": "Fixture Flacon 1080p",
+   "expect": {
+    "acodec": []
+   }
+  },
+  {
+   "title": "Fixture 1080p DDP2.0",
+   "expect": {
+    "acodec": [
+     "eac3"
+    ],
+    "audioChannels": 2
+   }
+  },
+  {
+   "title": "Fixture 2160p HDR10 HEVC",
+   "expect": {
+    "hdr": "HDR"
+   }
+  },
+  {
+   "title": "Fixture 2160p HDR10Plus HEVC",
+   "expect": {
+    "hdr": "HDR"
+   }
+  },
+  {
+   "title": "Fixture 2160p DoVi HEVC",
+   "expect": {
+    "hdr": "DV"
+   }
+  },
+  {
+   "title": "Fixture 2160p DV HDR10 HEVC",
+   "expect": {
+    "hdr": "DV"
+   }
+  },
+  {
+   "title": "Fixture 2160p SDR HEVC",
+   "expect": {
+    "hdr": null
+   }
+  },
+  {
+   "title": "Fixture HDRip 720p",
+   "expect": {
+    "hdr": null,
+    "source": "HDRip"
+   }
+  },
+  {
+   "title": "Fixture DVD 480p",
+   "expect": {
+    "hdr": null
+   }
+  },
+  {
+   "title": "Fixture 3D 1080p",
+   "expect": {
+    "is3d": true
+   }
+  },
+  {
+   "title": "Fixture 1080p HSBS",
+   "expect": {
+    "is3d": true
+   }
+  },
+  {
+   "title": "Fixture 1080p H-SBS",
+   "expect": {
+    "is3d": true
+   }
+  },
+  {
+   "title": "Fixture 1080p Half-OU",
+   "expect": {
+    "is3d": true
+   }
+  },
+  {
+   "title": "Fixture 1080p Anaglyph",
+   "expect": {
+    "is3d": true
+   }
+  },
+  {
+   "title": "Fixture 3Days 1080p",
+   "expect": {
+    "is3d": false
+   }
+  },
+  {
+   "title": "Fixture 2D 1080p",
+   "expect": {
+    "is3d": false
+   }
+  },
+  {
+   "title": "Fixture.Show.S10E05.1080p",
+   "expect": {
+    "season": [
+     10
+    ],
+    "episode": "5"
+   }
+  },
+  {
+   "title": "Fixture.Show.S1E1.720p",
+   "expect": {
+    "season": [
+     1
+    ],
+    "episode": "1"
+   }
+  },
+  {
+   "title": "Fixture.Show.S01E100.720p",
+   "expect": {
+    "season": [
+     1
+    ],
+    "episode": "100"
+   }
+  },
+  {
+   "title": "Fixture.Show.S01.E03.720p",
+   "expect": {
+    "season": [
+     1
+    ],
+    "episode": "3"
+   }
+  },
+  {
+   "title": "Fixture Show S02E01E02 1080p",
+   "expect": {
+    "season": [
+     2
+    ],
+    "episode": "1"
+   }
+  },
+  {
+   "title": "Fixture Show S02E01-E10 1080p",
+   "expect": {
+    "season": [
+     2
+    ],
+    "episode": "1-10"
+   }
+  },
+  {
+   "title": "Fixture Show S02E01-S02E04 1080p",
+   "expect": {
+    "season": [
+     2
+    ],
+    "episode": "1-4"
+   }
+  },
+  {
+   "title": "Fixture Show S02 E05-E06 1080p",
+   "expect": {
+    "season": [
+     2
+    ],
+    "episode": "5-6"
+   }
+  },
+  {
+   "title": "Fixture Show 1x01 720p",
+   "expect": {
+    "season": [
+     1
+    ],
+    "episode": "1"
+   }
+  },
+  {
+   "title": "Fixture Show 10x100 720p",
+   "expect": {
+    "season": [
+     10
+    ],
+    "episode": "100"
+   }
+  },
+  {
+   "title": "Fixture Show 4x01-4x06 720p",
+   "expect": {
+    "season": [
+     4
+    ],
+    "episode": "1-6"
+   }
+  },
+  {
+   "title": "Fixture Show S03 Complete 1080p WEB-DL",
+   "expect": {
+    "season": [
+     3
+    ],
+    "episode": null
+   }
+  },
+  {
+   "title": "Fixture Show S1-S3 720p",
+   "expect": {
+    "season": [
+     1,
+     2,
+     3
+    ]
+   }
+  },
+  {
+   "title": "Fixture Show S01-S10 720p",
+   "expect": {
+    "season": [
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10
+    ]
+   }
+  },
+  {
+   "title": "Fixture Show Season 1-4 1080p",
+   "expect": {
+    "season": [
+     1,
+     2,
+     3,
+     4
+    ]
+   }
+  },
+  {
+   "title": "Fixture Show Seasons 2-3 720p",
+   "expect": {
+    "season": [
+     2,
+     3
+    ]
+   }
+  },
+  {
+   "title": "Fixture Show Season 05 720p",
+   "expect": {
+    "season": [
+     5
+    ]
+   }
+  },
+  {
+   "title": "Fixture Show 1st Season 720p",
+   "expect": {
+    "season": [
+     1
+    ]
+   }
+  },
+  {
+   "title": "Fixture Show 2nd Season 720p",
+   "expect": {
+    "season": [
+     2
+    ]
+   }
+  },
+  {
+   "title": "Fixture Show 4th Season 720p",
+   "expect": {
+    "season": [
+     4
+    ]
+   }
+  },
+  {
+   "title": "Fixture Show Episode 3 720p",
+   "expect": {
+    "episode": "3"
+   }
+  },
+  {
+   "title": "Fixture Show Episodes 1-6 720p",
+   "expect": {
+    "episode": "1-6"
+   }
+  },
+  {
+   "title": "Fixture Show E01-E12 720p",
+   "expect": {
+    "episode": "1-12"
+   }
+  },
+  {
+   "title": "Fixture Show E12 720p",
+   "expect": {
+    "episode": "12"
+   }
+  },
+  {
+   "title": "Fixture Show TV-1 BDRip",
+   "expect": {
+    "season": [
+     1
+    ]
+   }
+  },
+  {
+   "title": "Fixture Show TV1 BDRip",
+   "expect": {
+    "season": [
+     1
+    ]
+   }
+  },
+  {
+   "title": "Fixture Show S01 1080p E-AC3",
+   "expect": {
+    "season": [
+     1
+    ],
+    "episode": null,
+    "acodec": [
+     "eac3"
+    ]
+   }
+  },
+  {
+   "title": "Fixture S5 720p",
+   "expect": {
+    "season": [
+     5
+    ]
+   }
+  },
+  {
+   "title": "Fixture S05 720p",
+   "expect": {
+    "season": [
+     5
+    ]
+   }
+  },
+  {
+   "title": "Fixture SS 720p",
+   "expect": {
+    "season": null
+   }
+  },
+  {
+   "title": "Fixture S500 720p",
+   "expect": {
+    "season": null
+   }
+  },
+  {
+   "title": "Fixture 2001 A Space 720p",
+   "expect": {
+    "season": null,
+    "episode": null,
+    "year": 2001
+   }
+  },
+  {
+   "title": "Fixture Movie (1999) 1080p",
+   "expect": {
+    "season": null,
+    "episode": null,
+    "year": 1999
+   }
+  },
+  {
+   "title": "Fixture Movie [1957] DVDRip",
+   "expect": {
+    "year": 1957
+   }
+  },
+  {
+   "title": "Fixture.Movie.1984.1080p",
+   "expect": {
+    "year": 1984,
+    "season": null
+   }
+  },
+  {
+   "title": "Fixture 1917 1080p BluRay",
+   "expect": {
+    "year": 1917,
+    "season": null,
+    "episode": null
+   }
+  },
+  {
+   "title": "Fixture 2049 720p",
+   "expect": {
+    "year": 2049
+   }
+  },
+  {
+   "title": "Fixture 1800 720p",
+   "expect": {
+    "year": null
+   }
+  },
+  {
+   "title": "Fixture 12345 720p",
+   "expect": {
+    "year": null
+   }
+  },
+  {
+   "title": "Fixture 1920x1080 2160p",
+   "expect": {
+    "resolution": "2160p",
+    "season": null,
+    "episode": null
+   }
+  },
+  {
+   "title": "Фикстура (2018) 1 сезон",
+   "expect": {
+    "season": [
+     1
+    ],
+    "year": 2018
+   }
+  },
+  {
+   "title": "Фикстура 2-й сезон 720p",
+   "expect": {
+    "season": [
+     2
+    ]
+   }
+  },
+  {
+   "title": "Фикстура 3-ой сезон 720p",
+   "expect": {
+    "season": [
+     3
+    ]
+   }
+  },
+  {
+   "title": "Фикстура 3ий сезон 720p",
+   "expect": {
+    "season": [
+     3
+    ]
+   }
+  },
+  {
+   "title": "Фикстура сезон: 6",
+   "expect": {
+    "season": [
+     6
+    ]
+   }
+  },
+  {
+   "title": "Фикстура Сезон 7 WEB-DL",
+   "expect": {
+    "season": [
+     7
+    ]
+   }
+  },
+  {
+   "title": "Фикстура сезоны 1-3 WEBRip",
+   "expect": {
+    "season": [
+     1,
+     2,
+     3
+    ]
+   }
+  },
+  {
+   "title": "Фикстура сезон 2-4 720p",
+   "expect": {
+    "season": [
+     2,
+     3,
+     4
+    ]
+   }
+  },
+  {
+   "title": "Фикстура 1-2 сезон 1-20 серия",
+   "expect": {
+    "season": [
+     1,
+     2
+    ],
+    "episode": "1-20"
+   }
+  },
+  {
+   "title": "Фикстура 5 серия из 12",
+   "expect": {
+    "episode": "5"
+   }
+  },
+  {
+   "title": "Фикстура [01-06 из 24] WEB-DL",
+   "expect": {
+    "episode": "1-6"
+   }
+  },
+  {
+   "title": "Фикстура [7 из 10] WEB-DL",
+   "expect": {
+    "episode": "7"
+   }
+  },
+  {
+   "title": "Фикстура 1-8 серии из 8",
+   "expect": {
+    "episode": "1-8"
+   }
+  },
+  {
+   "title": "Фикстура серии 1-12 HDTVRip",
+   "expect": {
+    "episode": "1-12",
+    "source": "HDTV"
+   }
+  },
+  {
+   "title": "Фикстура 12-я серия 720р",
+   "expect": {
+    "episode": "12",
+    "resolution": "720p"
+   }
+  },
+  {
+   "title": "Фикстура 2 серии",
+   "expect": {
+    "episode": "2"
+   }
+  },
+  {
+   "title": "Фикстура / Fixture S02E03 1080р",
+   "expect": {
+    "season": [
+     2
+    ],
+    "episode": "3",
+    "resolution": "1080p"
+   }
+  },
+  {
+   "title": "Фикстура (2015-2020) сезон 1-6, серии 1-60",
+   "expect": {
+    "season": [
+     1,
+     2,
+     3,
+     4,
+     5,
+     6
+    ],
+    "episode": "1-60",
+    "year": 2015
+   }
+  },
+  {
+   "title": "Фикстура (1960) DVDRip 2xRus",
+   "expect": {
+    "source": "DVDRip",
+    "year": 1960,
+    "season": null
+   }
+  },
+  {
+   "title": "Фикстура BDRip 1080p | Лицензия",
+   "expect": {
+    "source": "BDRip",
+    "resolution": "1080p"
+   }
+  },
+  {
+   "title": "Фикстура WEB-DL 720p | AVO",
+   "expect": {
+    "source": "WEB-DL",
+    "resolution": "720p"
+   }
+  },
+  {
+   "title": "Фикстура / Fixture (1926) BDRip-AVC",
+   "expect": {
+    "source": "BDRip",
+    "vcodec": "h264",
+    "year": 1926
+   }
+  },
+  {
+   "title": "Фикстура (2010) HDTV 1080i",
+   "expect": {
+    "source": "HDTV",
+    "resolution": "1080p"
+   }
+  },
+  {
+   "title": "Фикстура 4K Ultra HD",
+   "expect": {
+    "resolution": "2160p"
+   }
+  },
+  {
+   "title": "Фикстура 3D BDRip",
+   "expect": {
+    "is3d": true
+   }
+  },
+  {
+   "title": "Фикстура 3Д",
+   "expect": {
+    "is3d": false
+   }
+  },
+  {
+   "title": "Фикстура / Fixture [S01] WEB-DL 1080p",
+   "expect": {
+    "season": [
+     1
+    ]
+   }
+  },
+  {
+   "title": "Fixture.Show.S01E02.REPACK.PROPER.1080p.WEB.h264-FIXTURE",
+   "expect": {
+    "season": [
+     1
+    ],
+    "episode": "2",
+    "source": "WEB",
+    "vcodec": "h264"
+   }
+  },
+  {
+   "title": "Fixture Movie 2 2010 1080p",
+   "expect": {
+    "year": 2010,
+    "season": null
+   }
+  },
+  {
+   "title": "Fixture 101 Dalmatians 1961 DVDRip",
+   "expect": {
+    "year": 1961,
+    "episode": null,
+    "season": null
+   }
+  },
+  {
+   "title": "Fixture 24 S01E01",
+   "expect": {
+    "season": [
+     1
+    ],
+    "episode": "1"
+   }
+  },
+  {
+   "title": "Fixture Ocean's 11 720p",
+   "expect": {
+    "season": null,
+    "episode": null
+   }
+  },
+  {
+   "title": "Fixture  double  spaces  1080p  WEB-DL",
+   "expect": {
+    "resolution": "1080p",
+    "source": "WEB-DL"
+   }
+  },
+  {
+   "title": "FIXTURE.ALL.CAPS.S04E09.720P.HDTV.X264",
+   "expect": {
+    "season": [
+     4
+    ],
+    "episode": "9",
+    "resolution": "720p",
+    "source": "HDTV",
+    "vcodec": "h264"
+   }
+  },
+  {
+   "title": "fixture.lower.case.s04e09.720p.hdtv.x264",
+   "expect": {
+    "season": [
+     4
+    ],
+    "episode": "9",
+    "source": "HDTV"
+   }
+  },
+  {
+   "title": "Fixture nbsp 1080p",
+   "expect": {
+    "resolution": "1080p"
+   }
+  },
+  {
+   "title": "Fixture 🎬 1080p",
+   "expect": {
+    "resolution": "1080p"
+   }
+  },
+  {
+   "title": "Fixture 1080p.mkv",
+   "expect": {
+    "resolution": "1080p"
+   }
+  },
+  {
+   "title": "[FIXTURE] Fixture Show - 05 [1080p]",
+   "expect": {
+    "resolution": "1080p"
+   }
+  },
+  {
+   "title": "Fixture Show Vol.2 720p",
+   "expect": {
+    "audioChannels": null
+   }
+  },
+  {
+   "title": "Fixture Movie 1.5 720p",
+   "expect": {
+    "audioChannels": null
+   }
+  }
+ ]
+}

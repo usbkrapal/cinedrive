@@ -1,0 +1,60 @@
+{
+  "_fixture": "FIXTURE: synthetic data written from the shapes in docs/API_COMPATIBILITY.md / FEATURE_PARITY.md; not real",
+  "page": 1,
+  "results": [
+    {
+      "adult": false,
+      "backdrop_path": "/fixtureBackdrop1.jpg",
+      "genre_ids": [
+        35
+      ],
+      "id": 900001,
+      "original_language": "en",
+      "original_title": "The General",
+      "overview": "FIXTURE overview.",
+      "popularity": 10.5,
+      "poster_path": "/fixturePoster1.jpg",
+      "release_date": "1926-12-31",
+      "title": "The General",
+      "video": false,
+      "vote_average": 8.1,
+      "vote_count": 1000
+    },
+    {
+      "adult": false,
+      "backdrop_path": null,
+      "genre_ids": [
+        27
+      ],
+      "id": 900002,
+      "original_language": "de",
+      "original_title": "Nosferatu",
+      "overview": "FIXTURE overview.",
+      "popularity": 9.1,
+      "poster_path": "/fixturePoster2.jpg",
+      "release_date": "1922-03-04",
+      "title": "Nosferatu",
+      "video": false,
+      "vote_average": 7.9,
+      "vote_count": 900
+    },
+    {
+      "adult": true,
+      "backdrop_path": null,
+      "genre_ids": [],
+      "id": 900003,
+      "original_language": "en",
+      "original_title": "FIXTURE adult item",
+      "overview": "",
+      "popularity": 1.0,
+      "poster_path": null,
+      "release_date": "2020-01-01",
+      "title": "FIXTURE adult item",
+      "video": false,
+      "vote_average": 0,
+      "vote_count": 0
+    }
+  ],
+  "total_pages": 1,
+  "total_results": 3
+}

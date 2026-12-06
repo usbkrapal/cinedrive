@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: MIT
+name: ci
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  node:
+    name: tests, node ${{ matrix.node }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # 8.16.2: the head unit's Node; 8.9.4: 2019 units (MGU_COMPATIBILITY §2.1); 22: current LTS.
+        node: ['8.16.2', '8.9.4', '22']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Pinned kit (hash-verified)
+        run: python3 tools/fetch_kit.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Tests
+        run: node test/run.js
+      - name: Emulator staging (no server)
+        run: node dev/emu.js --stage-only
+
+  # ---------------------------------------------------------------------------------------------
+  # player (area: player). cinedrive-playerd dev build: Docker (Debian 12 + shared FFmpeg 5.1),
+  # C unit tests (ctest), synthetic clips generated in the container, integration tests against the
+  # real binary incl. the FAKE MSDK and slow-DNS shims (docs/PLAYER.md §3, §9).
+  # ---------------------------------------------------------------------------------------------
+  player:
+    name: player dev (docker, sanitize=${{ matrix.sanitize }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitize: ['0', '1']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and test cinedrive-playerd in Docker
+        env:
+          CD_PLAYER_SANITIZE: ${{ matrix.sanitize }}
+        run: sh native/player/test/run_docker.sh
+      - name: Keep logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: player-logs-sanitize-${{ matrix.sanitize }}
+          path: native/player/build/docker/
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------------------------
+  # player-release (area: player). The car binary: Ubuntu 18.04 (glibc 2.27) + static LGPL FFmpeg
+  # 5.1.11 from the hash-pinned tarball (release/ffmpeg.lock), ELF audit (GLIBC <= 2.27, NEEDED,
+  # hardening, no protocols/encoders, LGPL-only config), unit tests with gcc 7.5, then the whole
+  # integration suite against the release binary on Debian 12 and on Ubuntu 18.04
+  # (docs/PLAYER.md §11, ADR-0023). Nothing here runs on or talks to a car.
+  # ---------------------------------------------------------------------------------------------
+  player-release:
+    name: player release build + tests (docker, glibc 2.27)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Release build (FFmpeg from source, audit, unit tests)
+        run: sh native/player/release/build.sh
+      - name: Integration tests against the release binary
+        run: sh native/player/release/test_release.sh dist/cinedrive-playerd-x86_64
+      - name: Keep the release files and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: player-release
+          path: |
+            dist/
+            native/player/build/release-test/
+          if-no-files-found: ignore

@@ -1,0 +1,170 @@
+<!-- SPDX-License-Identifier: MIT -->
+# CINEDRIVE: установка / Installation
+
+> **Экспериментальная версия 0.1.x. Не проверена на автомобиле.** Всё ниже собрано и проверено
+> только на ноутбуке (эмулятор) и в Docker. Поведение на головном устройстве (BMW iDrive 7, MGU)
+> никто ещё не измерял. Ставьте на свой риск и только на стоянке.
+>
+> **Experimental 0.1.x. Not verified on a car.** Everything below was built and tested only on a
+> laptop (emulator) and in Docker. Nobody has measured it on a head unit yet. Install at your own
+> risk, parked.
+
+В комплекте нет контента, серверов, адресов и ключей. Всё указываете вы: свой ключ TMDB, свой
+парсер (Jackett, JacRed или Prowlarr) и свой TorrServer. / Nothing is included: no content, servers,
+addresses or keys. You enter your own TMDB key, your own parser and your own TorrServer.
+
+---
+
+## Русский
+
+### Что ставится
+
+| Компонент | Что это |
+|---|---|
+| **CINEDRIVE** (приложение) | экран, меню, плеер на дисплее; сеть ему не нужна |
+| **cinedrive-d** (сервис) | фоновый сервис: Core (каталог, настройки, поиск источников) и плеер. Ставится автоматически как зависимость |
+| mgu-uplink ≥ 0.7.3, mgu-render ≥ 0.6.11, mgu-deploy ≥ 0.7.17 | платформа Store; ставятся автоматически |
+
+### Установка
+
+1. После публикации первого релиза (пока его нет) в MGU Store добавьте источник **`usbkrapal/cinedrive`** в режиме **Releases** (раздел Releases
+   репозитория на GitHub). Официальный источник Store не отключайте: из
+   него приходят mgu-uplink, mgu-render и mgu-deploy.
+2. Установите **CINEDRIVE**. Store сам поставит сервис `cinedrive-d` и платформенные компоненты.
+3. **Перезагрузите головное устройство один раз**, когда Store попросит. Сервисы инструментов
+   разрешаются (recmgr) только со следующего запуска. До перезагрузки сервис может быть
+   недоступен: каталог не загрузится.
+4. Откройте CINEDRIVE. Сервис ждёт, пока приложение получит свой uid, и запускается сам.
+
+### Первый запуск (мастер)
+
+Мастер открывается, пока ничего не настроено. Всё вводится экранной клавиатурой, на стоянке:
+
+1. Язык.
+2. Способ: «Быстро: два адреса» (адрес JacRed и адрес TorrServer, ключ TMDB позже), «Пошагово» или
+   «Позже».
+3. Ключ TMDB (свой, бесплатный, с сайта TMDB).
+4. Парсер: тип (Jackett / JacRed / Prowlarr), адрес, ключ API (если нужен).
+5. TorrServer: адрес, логин и пароль (если включены).
+6. Воспроизведение: продолжать с места остановки, следующая серия, максимальное качество.
+
+Кнопка «Проверить» в настройках проверяет сохранённую запись. Ключи и пароли хранятся только в
+сервисе (`/var/opt/cinedrive-d/state`, доступ только у uid сервиса) и не пишутся в журналы.
+
+**В движении**: по умолчанию видео ставится на паузу. Настройка «Воспроизведение в движении»:
+«Пауза» / «Только звук» / «Видео в движении (для пассажиров)» — последний режим только после
+вашего согласия и включения на стоянке (ADR-0020). Если скорость или передача неизвестны, система
+считает, что машина едет.
+
+### Обновление
+
+Насколько мы понимаем (выведено из других проектов, **на автомобиле не проверено**), Store ставит
+новую версию рядом со старой и переключает на неё. Данные должны сохраняться: настройки, ключи,
+закладки, история и позиции лежат в `/var/opt/cinedrive-d/state`, а не в папке приложения, и
+обновление эту папку не трогает; на автомобиле это **не проверено**. После обновления перезагрузка
+обычно не нужна (сервис уже разрешён); если Store попросит — согласитесь.
+
+### Откат
+
+Если новая версия работает хуже, откатите её в Store, пока предыдущая версия хранится там
+(так описывают Store другие проекты; сами мы откат на автомобиле не проверяли). Данные в
+`state/` при этом не трогаются; совместимость старой версии с данными новой не проверена.
+
+### Удаление
+
+Удалите в Store сначала **CINEDRIVE**, затем **cinedrive-d** (если он больше ничему не нужен).
+Удаляется ли при этом папка данных `/var/opt/cinedrive-d/state`, пока **неизвестно**. Если вы хотите
+стереть ключи и пароли, сначала очистите их в «Настройки» (пустое значение удаляет секрет) и
+нажмите «Очистить кэш».
+
+### Известные ограничения 0.1.x
+
+- Ничего не проверено на автомобиле: датчик стоянки, звук через динамики, аппаратное декодирование,
+  права на файлы и сокеты, монтирование tmpfs, перезапуски сервиса, порядок шагов установки в Store
+  (проверка установки написана так, чтобы от него не зависеть).
+- Плеер в тестах на ноутбуке воспроизводит: каталог, поиск, источники и просмотр проходят от
+  мастера до возобновления после перезапуска сервиса (19 шагов, с настоящим плеером в Docker). На
+  автомобиле **не проверено**: картинка на дисплее (op 19, файл кадров), звук в динамиках через
+  MediaPlayer и синхронизация с картинкой (звук ни одним автоматическим тестом не проверяется),
+  аппаратное декодирование (MSDK проверено только против заглушки; программное декодирование H.264
+  может не справляться с нагрузкой процессора), датчик стоянки.
+- HEVC и разрешение выше 1080p ограничены; звук AC3/DTS может не воспроизводиться.
+- Интернет для сервиса идёт только через mgu-uplink (uid сервиса 3941 и 3942).
+- Неожиданное падение приложения стирает его папку на устройстве (правило MainApp); поэтому всё
+  важное хранится в сервисе.
+
+---
+
+## English
+
+### What gets installed
+
+| Component | What it is |
+|---|---|
+| **CINEDRIVE** (app) | screens, menus, player on the display; needs no network |
+| **cinedrive-d** (tool) | background service: Core (catalogue, settings, source search) and the player. Installed automatically as a dependency |
+| mgu-uplink ≥ 0.7.3, mgu-render ≥ 0.6.11, mgu-deploy ≥ 0.7.17 | Store platform, installed automatically |
+
+### Install
+
+1. Once the first release is published (there is none yet), add in MGU Store the source **`usbkrapal/cinedrive`** as **Releases** (the repository's GitHub
+   Releases). Keep the official Store source: it provides mgu-uplink, mgu-render and
+   mgu-deploy.
+2. Install **CINEDRIVE**. The Store installs the `cinedrive-d` tool and the platform components.
+3. **Restart the head unit once** when the Store asks. Tool services are whitelisted by recmgr only
+   from the next start. Until then the service may be unavailable and the catalogue will not load.
+4. Open CINEDRIVE. The service waits until the app has its uid and then starts by itself.
+
+### First run (wizard)
+
+The wizard opens while nothing is configured. Everything is typed on the on-screen keyboard, parked:
+language; how («quick: two addresses» = a JacRed and a TorrServer address, TMDB key later / step by
+step / later); your own TMDB key; parser (type, address, API key); TorrServer (address, login,
+password); playback (resume, next episode, maximum quality). «Проверить» (Test) in Settings tests the
+saved entry. Keys and passwords live only in the service's state dir (readable only by the service
+uid) and are never logged.
+
+**While driving** video pauses by default. The setting offers Pause / Audio only / Video while
+driving (for passengers); the last needs your consent and arming while parked (ADR-0020). Unknown
+speed or gear counts as driving.
+
+### Update
+
+As far as we know (inferred from other projects, **not verified on a car**), the Store installs the
+new version next to the old one and switches to it. Your data should be kept: settings, keys,
+bookmarks, history and positions are in `/var/opt/cinedrive-d/state`, not in the app folder, and an
+update does not touch that folder; this is **not verified on a car**. An update normally needs no
+restart; accept one if the Store asks.
+
+### Rollback
+
+Roll back in the Store while it keeps the previous version (as other Store projects describe it; we
+have not tested a rollback on a car). Data in `state/` is not touched; whether an older version reads data written by a newer one is
+untested.
+
+### Uninstall
+
+Remove **CINEDRIVE** in the Store, then **cinedrive-d** if nothing else needs it. Whether this deletes
+`/var/opt/cinedrive-d/state` is **unknown**. To erase keys and passwords, clear them in Settings first
+(an empty value deletes a secret) and use «Очистить кэш» (Clear cache).
+
+### Known limits of 0.1.x
+
+- Nothing is verified on a car: park gate, speaker audio, hardware decode, file and socket
+  permissions, the tmpfs mount, service restarts, the order of the Store's install steps (the
+  install check is written not to depend on it).
+- The player does play in desk tests: catalogue, search, sources and playback run from the wizard to
+  resume after a service restart (19 steps, also with the real player in Docker). **Not verified on a
+  car**: the picture on the display (op 19, frame file), speaker audio through MediaPlayer and A/V
+  sync (no automatic run checks audio at all), hardware decode (MSDK was only tested against a fake;
+  software H.264 may exceed the CPU budget), the park-gate signals.
+- HEVC and above-1080p are gated; AC3/DTS audio may not play.
+- The service reaches the internet only through mgu-uplink (service uids 3941 and 3942).
+- An unexpected app crash wipes the app folder on the unit (MainApp rule); durable data lives in
+  the service.
+
+### For developers
+
+Build and release steps: [release/README.md](../release/README.md). Design: ADR-0024. Car checks (Russian):
+[CAR_TEST_PLAN.md](CAR_TEST_PLAN.md). Licences: [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md); the
+player's LGPL files (FFmpeg source, configure line, relink objects) are assets of every release.

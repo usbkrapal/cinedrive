@@ -1,0 +1,8 @@
+{
+  "_fixture": "FIXTURE: synthetic data written from the shapes in docs/API_COMPATIBILITY.md / FEATURE_PARITY.md; not real",
+  "CacheSize": 67108864,
+  "ReaderReadAHead": 95,
+  "PreloadCache": 50,
+  "UseDisk": false,
+  "TorrentDisconnectTimeout": 30
+}

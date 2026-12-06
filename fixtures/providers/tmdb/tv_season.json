@@ -1,0 +1,100 @@
+{
+  "_fixture": "FIXTURE: synthetic data written from the shapes in docs/API_COMPATIBILITY.md / FEATURE_PARITY.md; not real",
+  "_id": "fixture-season-1",
+  "air_date": "2019-01-01",
+  "name": "Season 1",
+  "overview": "",
+  "id": 810001,
+  "season_number": 1,
+  "poster_path": null,
+  "episodes": [
+    {
+      "air_date": "2019-01-01",
+      "episode_number": 1,
+      "id": 820001,
+      "name": "FIXTURE Episode 1",
+      "overview": "",
+      "runtime": 45,
+      "season_number": 1,
+      "still_path": "/fixtureStill1.jpg",
+      "vote_average": 0
+    },
+    {
+      "air_date": "2019-01-02",
+      "episode_number": 2,
+      "id": 820002,
+      "name": "FIXTURE Episode 2",
+      "overview": "",
+      "runtime": 45,
+      "season_number": 1,
+      "still_path": "/fixtureStill2.jpg",
+      "vote_average": 0
+    },
+    {
+      "air_date": "2019-01-03",
+      "episode_number": 3,
+      "id": 820003,
+      "name": "FIXTURE Episode 3",
+      "overview": "",
+      "runtime": 45,
+      "season_number": 1,
+      "still_path": "/fixtureStill3.jpg",
+      "vote_average": 0
+    },
+    {
+      "air_date": "2019-01-04",
+      "episode_number": 4,
+      "id": 820004,
+      "name": "FIXTURE Episode 4",
+      "overview": "",
+      "runtime": 45,
+      "season_number": 1,
+      "still_path": "/fixtureStill4.jpg",
+      "vote_average": 0
+    },
+    {
+      "air_date": "2019-01-05",
+      "episode_number": 5,
+      "id": 820005,
+      "name": "FIXTURE Episode 5",
+      "overview": "",
+      "runtime": 45,
+      "season_number": 1,
+      "still_path": "/fixtureStill5.jpg",
+      "vote_average": 0
+    },
+    {
+      "air_date": "2019-01-06",
+      "episode_number": 6,
+      "id": 820006,
+      "name": "FIXTURE Episode 6",
+      "overview": "",
+      "runtime": 45,
+      "season_number": 1,
+      "still_path": "/fixtureStill6.jpg",
+      "vote_average": 0
+    },
+    {
+      "air_date": "2019-01-07",
+      "episode_number": 7,
+      "id": 820007,
+      "name": "FIXTURE Episode 7",
+      "overview": "",
+      "runtime": 45,
+      "season_number": 1,
+      "still_path": "/fixtureStill7.jpg",
+      "vote_average": 0
+    },
+    {
+      "air_date": "2019-01-08",
+      "episode_number": 8,
+      "id": 820008,
+      "name": "FIXTURE Episode 8",
+      "overview": "",
+      "runtime": 45,
+      "season_number": 1,
+      "still_path": "/fixtureStill8.jpg",
+      "vote_average": 0
+    }
+  ]
+}

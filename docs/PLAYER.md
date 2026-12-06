@@ -1,0 +1,600 @@
+# cinedrive-playerd: native player (release 0.1.0, experimental)
+
+Status: **experimental release 0.1.0**, updated 2026-12-06 (PoC written 2026-12-05). Everything below
+ran on a laptop in Docker (linux/amd64 under Rosetta on an arm64 Mac). **Nothing here ran on a
+car.** Car facts are taken from [PLAYER_RESEARCH.md](PLAYER_RESEARCH.md) and
+[MGU_COMPATIBILITY.md](MGU_COMPATIBILITY.md) with their VERIFIED / INFERRED / UNKNOWN labels; open car
+questions are in [tests/hardware/PLAYER_CHECKLIST.md](../tests/hardware/PLAYER_CHECKLIST.md). Every
+car-specific path (MSDK, glibc 2.27 loader, MediaPlayer clock) is **unverified on car** and falls
+back safely (software decode, refusal with an error code, video off).
+
+Normative inputs: [ADR-0003](adr/0003-player-decode-path.md) (decode path),
+[ADR-0004](adr/0004-audio-path.md) (audio), [ADR-0006](adr/0006-license.md) (licences),
+[ADR-0020](adr/0020-driving-playback-setting.md) (driving modes), [ADR-0021](adr/0021-core-api-contract-v1.md)
+and [PLAYER_CLIENT.md](PLAYER_CLIENT.md) (sockets), [ARCHITECTURE.md](ARCHITECTURE.md) §4, §5.3 and §7,
+[PLAYER_RESEARCH.md](PLAYER_RESEARCH.md) §5-7. Deviations: [ADR-0017](adr/0017-player-poc-scope.md)
+(PoC; §1, §3, §3a, §7 superseded) and [ADR-0023](adr/0023-player-release-0-1-0.md) (release 0.1.0).
+
+## 1. What the player does
+
+- Sessions: Core opens a session on **`player-ctl.sock`** (`session.open {session, url, auth?}`); the
+  UI opens it on **`player.sock`** with `open {session}` only. Tokens are single use, expire
+  (60 s default, ≤ 600 s), ≤ 64 live (§7). The UI never sees the URL or the credentials.
+- Input: an **`http://` URL** read with our own small HTTP/1.1 Range client (no FFmpeg network
+  protocols, ADR-0003), HTTP Basic credentials from the session's `auth` fields only (URL userinfo
+  is refused). `https://` is refused with `bad_url` / `https_unsupported` (no TLS library chosen,
+  ARCHITECTURE §7.5). Absolute local paths only with `--allow-local-files` (tests, emulator).
+- Demux: libavformat over a custom `AVIOContext`; containers limited to Matroska/WebM, MP4/MOV and
+  MPEG-TS by `format_whitelist` (the same set the release build compiles in).
+- Video: decoder chosen per stream (§4.4): **MSDK hardware** (dlopen of the unit's
+  `libmfxhw64.so`, unverified on car) when the start-up probe found it, else libavcodec
+  **software** H.264 (2 frame threads). HEVC only with a hardware path (or `--sw-hevc` for the
+  owner's measurement). Output I420 into an **MGVF** frame file, 3 slots, colour matrix and range
+  taken from the stream, picture capped at 1280x720.
+- Pacing: frames are shown against a CLOCK_MONOTONIC media clock: shown when `pts ≤ pos + 8 ms`,
+  dropped when more than 2 frame durations late (RideTube rule, PLAYER_RESEARCH D7). The clock is
+  re-anchored from the car's MediaPlayer time forwarded by the UI (`clock`, §5).
+- Audio: the selected AAC track is **remuxed** (never re-encoded) into rotating ADTS files in a media
+  directory (ADR-0004). Any other audio codec is refused with `unsupported_audio_codec`.
+- Driving modes (ADR-0020) are decided by the UI; the player offers what they need: `video {on}`
+  (park gate / armed drive lock), `pause`, `suspend` / `resume`, and closes the decoder after 60 s
+  of video off (§4).
+- Control: JSON lines on two Unix sockets (§7) with an explicit state machine (§6).
+- Memory: bounded video packet queue (time, bytes, count), bounded audio files (bytes, rotation,
+  deletion behind the position), bounded MSDK surface pool (§8).
+- Network loss: reconnect with backoff and a Range request from the byte where the link dropped
+  (`flags.reconnecting`, state `Reconnecting` when the queue runs dry, `network` error after 120 s);
+  seeks are new Range requests (§4.1).
+- Caps for the Source Selection Engine: `hello` and `status` report `codecs {h264, hevc}` as
+  `hw` / `sw` / `none` (§7).
+
+Not done (§10): the RAM ring cache, `selectAudio`, `stats`, the PCM route, TLS, MKV `seek_slow`
+capping, a `MemAvailable` fetch pause, any car measurement.
+
+## 2. Files
+
+| Path | What |
+|---|---|
+| `native/player/CMakeLists.txt` | dev build: `cdcore` (pure parts) + `cinedrive-playerd` + unit tests + test-only fakes |
+| `native/player/src/state.[ch]` | state enum, event enum, transition table (pure) |
+| `native/player/src/json.[ch]` | bounded strict JSON reader (UTF-8, depth 8, 32 members, 64 KiB, raw text of nested values) + writer |
+| `native/player/src/http.[ch]` | HTTP/1.1 Range client (URL parse without userinfo, Basic auth from fields, timeouts, abort) |
+| `native/player/src/source.[ch]` | file / HTTP byte source with reconnect + backoff, used by the AVIO callbacks |
+| `native/player/src/mgvf.[ch]` | MGVF writer (header, slot/seq order, no symlinks, monotonic seq) |
+| `native/player/src/adts.[ch]` | AudioSpecificConfig parser, ADTS header builder |
+| `native/player/src/vdec.[ch]` | decoder front: probe → caps, MSDK first, libavcodec fallback, one send/receive API |
+| `native/player/src/msdk.[ch]` | own MSDK 1.x decode loop over dlopened `libmfxhw64.so` / `libva.so.1` / `libva-drm.so.1` (unverified on car) |
+| `native/player/third_party/mfx/` | Intel Media SDK API headers (MIT, class A, verbatim; provenance in its README) |
+| `native/player/src/player.[ch]` | session: demux thread, vout thread, clock, queue, audio files, events |
+| `native/player/src/main.c` | options, the two control sockets, session table, command validation, event ring, fail-safes |
+| `native/player/docker/Dockerfile` | dev build/test image (Debian 12, shared FFmpeg 5.1; ffmpeg CLI only for test clips) |
+| `native/player/test/test_*.c`, `check.h` | C unit tests (ctest; also run by the release build with gcc 7.5) |
+| `native/player/test/integration.py` | integration tests against a real binary (Python stdlib); `--bin` takes the dev or the release binary |
+| `native/player/test/gen_media.sh` | synthetic fixture clips (testsrc2 + sine) generated in Docker |
+| `native/player/test/run_docker.sh`, `in_container.sh` | one command: dev build + unit + integration in Docker |
+| `native/player/test/fake_slow_dns.c` | TEST ONLY LD_PRELOAD shim: `getaddrinfo` hangs for `*.fixture-slow-dns.invalid` |
+| `native/player/test/fake_msdk.c` | TEST ONLY FAKE libmfxhw64 + libva + HEVC plugin (decodes with libavcodec, hands out NV12 surfaces) |
+| `native/player/release/ffmpeg.lock` | pinned FFmpeg version, URL, SHA-256, release-key fingerprint, base image digest |
+| `native/player/release/ffmpeg_configure.sh` | the one FFmpeg configure line of the release |
+| `native/player/release/Dockerfile` | release toolchain image: Ubuntu 18.04 (glibc 2.27, gcc 7.5) + static FFmpeg subset |
+| `native/player/release/build.sh` | reproducible release build → `dist/` (§11) |
+| `native/player/release/build_docker.sh` | `build.sh` into a given dir + `cinedrive-playerd` (release.yml entry point) |
+| `native/player/release/in_container.sh` | compile, unit tests, audit, strip, package (inside the release image) |
+| `native/player/release/audit_elf.sh` | ELF audit (GLIBC ≤ 2.27, NEEDED, hardening, no protocols/encoders, LGPL config) |
+| `native/player/release/test_release.sh` | whole integration suite against the release binary (Debian 12 + Ubuntu 18.04) |
+
+## 3. Build and test
+
+```sh
+export DOCKER_HOST=... DOCKER_CONFIG=...          # as in CLAUDE.md
+sh native/player/test/run_docker.sh               # dev: image (first time), build, ctest, clips, integration
+CD_PLAYER_SANITIZE=1 sh native/player/test/run_docker.sh   # same with ASan + UBSan (RSS limits skipped)
+sh native/player/test/run_docker.sh -k http       # only integration tests whose name contains "http"
+CD_PLAYER_REBUILD=1 sh native/player/test/run_docker.sh    # rebuild the image
+sh native/player/release/build.sh                 # release: dist/cinedrive-playerd-x86_64 + LGPL files (§11)
+sh native/player/release/test_release.sh          # integration suite against dist/cinedrive-playerd-x86_64
+sh native/player/release/build_docker.sh OUTDIR   # what release.yml runs (OUTDIR/cinedrive-playerd)
+```
+
+The dev image is `cinedrive-player-dev` (linux/amd64). The scripts copy `native/player` into a
+throwaway container (`docker cp`, no bind mounts), and copy binaries and logs back to
+`native/player/build/` (git-ignored). Compiler warnings fail both builds. CI runs the dev suite with
+and without sanitizers and the release build + release test (`.github/workflows/ci.yml`, jobs
+`player` and `player-release`).
+
+Running by hand (inside the image):
+
+```sh
+cinedrive-playerd --socket /tmp/p.sock --ctl-socket /tmp/pc.sock --mgvf /dev/shm/mgu-video-cinedrive \
+    --media-dir /tmp/media
+# options: --peer-uid N --ctl-peer-uid N --socket-mode 0600|0660 --ctl-socket-mode 0600|0660
+#          --no-create-mgvf --allow-local-files --max-size WxH --hw auto|off --sw-hevc
+#          --mfx-lib P --va-lib P --va-drm-lib P --dri-node P --msdk-plugins-cfg P
+#          --vq-max-ms N --vq-max-bytes N --buffer-ms N --audio-chunk-ms N --audio-max-bytes N
+#          --net-retry-ms N --suspend-timeout-ms N --orphan-ms N --threads N --idle-close-ms N
+# numbers are parsed strictly (whole value, range-checked: e.g. --peer-uid 0..2^31-2, --threads 1..8,
+# --orphan-ms / --suspend-timeout-ms 0..86400000); a bad value exits 2 (no atol: "abc" is not uid 0)
+```
+
+## 4. Process design
+
+```
+            control thread (main.c)                 demux thread                       vout thread
+ player-ctl.sock ─► session table (url, auth) ─┐
+ player.sock ─► JSON line ─► validate ─► cd_player_* ─► source (file | HTTP Range) ─► AVIO ─► libavformat
+            ◄── event ring (256, time coalesced) ◄─┤   video pkts ─► queue (≤6 s, ≤16 MiB, ≤4096) ─► vdec: MSDK | SW
+                                                   │   audio pkts (AAC) ─► ADTS files a-<n>.aac        │
+                                                   └─ state machine (mutex) ◄──────── pacing vs clock ◄┘
+                                                                                          ▼
+                                                                         MGVF /dev/shm/mgu-video-<name>
+```
+
+- One mutex + one condition variable (CLOCK_MONOTONIC) guard state, clock, queue and audio-file
+  list. FFmpeg calls run without the lock. Events are posted to a bounded ring and written by the
+  control thread only.
+- **Seek**: the control thread bumps `seek_gen` and sets the target. Demux flushes the queue,
+  `av_seek_frame(BACKWARD)` to the keyframe at or before the target, closes the audio file and
+  deletes the session's audio files; the next audio packet opens a new file. Vout flushes the
+  decoder, decodes without showing up to the target, shows the target frame at once (also when
+  paused), sets the clock to the target and fires `seek_done`. Queue entries carry the generation, so
+  stale packets are never shown. Seeks coalesce (newest wins).
+- **Video gate**: every session starts with video **off** (ARCHITECTURE §7.7). While off, vout does
+  not decode; it drops due packets so the queue follows the clock. `video {on:true}`:
+  - if no packet of the current position has left the queue yet (session start), vout decodes from
+    the queue head (a keyframe) and shows the first frame at or after the position at once;
+  - otherwise (parked after driving, or video toggled off and on) a **video resync**: the control
+    thread bumps `seek_gen` with a `resync` mark and the clock position as target, without a state
+    change. Demux flushes the queue and seeks to the keyframe at or before the position but keeps
+    the current audio file and skips audio packets it has already written (no new `audioFile`, no
+    audio gap). Vout decodes from that keyframe without showing; while Playing the target follows
+    the clock, so the first frame shown is the current one. An empty queue during the resync is not
+    an underrun (audio plays on from its files), so there is no Buffering; a lost link still gives
+    Reconnecting. While Playing a frame more than one frame ahead of the clock is never shown at
+    once; it is paced like any other frame.
+- **Idle decoder close**: after `--idle-close-ms` (60 s) with video off (mode «Только звук», or
+  parked with the picture hidden) vout closes the decoder and with it an MSDK session (RideTube
+  reports about 4 % of a core for an idle MSDK session, unverified here); `video {on:true}` reopens
+  it and does a video resync. `status.decoderOpen` shows it.
+- **Fail-safes**: UI disconnect → video off + pause; no UI client for `--orphan-ms` (30 s) → stop.
+  `PR_SET_DUMPABLE 0`, `RLIMIT_CORE 0`, `SIGPIPE` ignored. Logs carry the host only (never path,
+  query, userinfo or headers); tests check this.
+
+### 4.1 Input: own HTTP client (decision)
+
+ADR-0003 says "custom AVIOContext fed by our own HTTP client, no FFmpeg network protocols", so the
+player does exactly that instead of FFmpeg's `http` protocol (no ADR deviation needed):
+
+- `GET` with `Range: bytes=<off>-`, `Connection: close`, `Accept-Encoding: identity`. One open-ended
+  request per position; a forward seek of ≤ 256 KiB reads through, anything else reconnects.
+- 206 must echo the requested start; 200 is accepted only at offset 0; 416 = end of file;
+  401 → `auth`; 403 → `source_refused` (TorrServer: file larger than its `MaxSize`, API_COMPATIBILITY
+  §1.4; the credentials are fine); 404/410 → `source_gone`; 5xx, connect/read failure, 15 s read
+  stall → retry. URL schemes are case-insensitive (`HTTP://` works, `HTTPS://` → `https_unsupported`).
+- A 206 may cover less than the open-ended range asked for: at its end, if the resource size is
+  known and not reached (or unknown), the client asks again from there (416 then means the end).
+  A connection closed before the end of a 206 or of a 200 with `Content-Length` is a dropped link
+  (retry). A 200 **without** `Content-Length` that closes early cannot be told from the end of the
+  file and is taken as the end (gap; TorrServer sends `Content-Length`, API_COMPATIBILITY §1.4).
+- DNS: `getaddrinfo` runs in a detached helper thread with a 10 s timeout; the caller waits in
+  100 ms slices and gives up on abort (stop, new open, suspend timeout, orphan stop) or timeout
+  (retriable `network` path). At most 4 lookups may be outstanding; a stuck one is abandoned and
+  frees itself when it returns. So a hung resolver never blocks the control socket.
+- Retry schedule 1, 2, 4, 8 s, then every 15 s within `--net-retry-ms` (120 s default, PLAYER_RESEARCH
+  §5.6); then `network` (retriable). While retrying, the `flags.reconnecting` bit is set; if the
+  queue runs dry the state becomes `Reconnecting`.
+- HTTP Basic credentials only from the session's `auth {user, password}` fields (ARCHITECTURE §9.4,
+  ADR-0023); URL userinfo is refused (`bad_url` / `userinfo`, also in `session.open`). The header
+  is never logged. The session table entry is wiped when `open` consumes it, the player's copies of
+  user and password right after the source has built the header; the URL copy is wiped once the
+  source has parsed it; the base64 credentials and path are wiped when the source closes; the
+  control thread wipes its input buffer and parsed JSON after each command line.
+- Not done: redirects (refused as an error), chunked bodies (refused), keep-alive, TLS, the RAM ring
+  cache (ARCHITECTURE §7.1) — the decoder queue is the only read-ahead.
+
+### 4.2 Output: MGVF
+
+Header words as in the kit's renderd PROTOCOL.md "Video": magic `MGVF`, version 1, w, h, seq, slot,
+nslot = 3, matrix (0 BT.601, 1 BT.709), range (0 limited, 1 full), words 9-15 zero. Per frame: write
+slot `(slot+1) % 3` in one `pwrite`, then store `slot`, then `seq + 1`. Matrix: the frame's
+`colorspace` (BT.709 → 1; BT.470BG / SMPTE 170M / FCC → 0; unspecified → 1 for height ≥ 720, else 0).
+Range: full for `AVCOL_RANGE_JPEG` / `yuvj420p`, and it survives scaling (yuvj420p goes to swscale
+as yuv420p with equal ranges, so values are scaled, never squeezed to 16..235). Size: picture
+size, scaled down to fit 1280x720, even. The file is opened `O_NOFOLLOW`, must be a regular file
+with one link, **no permission bits for "other"** and no set-id bits, and **owned by the player's
+euid or by `--peer-uid`** (the app uid that owns the supervisor-created file), so another user
+cannot plant it to receive the frames (`internal` / `mgvf_open` otherwise). It is grown but never
+shrunk while open, keeps `seq` monotonic across sessions, and is **kept** after `stop` (its fd is
+closed). Without `--no-create-mgvf` (dev, tests) the player creates it when missing, with `O_EXCL` and mode 0660; `--no-create-mgvf` gives the
+production behaviour (supervisor creates it owned by the app uid, group player gid, 0660,
+ARCHITECTURE §3).
+
+### 4.3 Audio files (ADR-0004)
+
+- Track choice: `audioTrack` (n-th audio stream) or the first AAC stream. If the file has audio but
+  no AAC track (or the chosen track is not AAC) → `unsupported_audio_codec` with the codec name,
+  before any audio is written. Files without audio play video only.
+- ADTS header built from the AudioSpecificConfig (object types 1-4; HE-AAC maps to its AAC-LC core
+  with implicit SBR). Packets that already carry ADTS sync are copied as they are.
+- Files `<media-dir>/s<pid>-<n>/a-<id>.aac`, dir 0711, files 0644 (readable by the MediaPlayer,
+  PLAYER_RESEARCH §5.5). A new file every `--audio-chunk-ms` (60 s) of media; closed files are
+  deleted 10 s behind the position; all are deleted on seek (not on a video resync) and on stop.
+  Total bytes capped by `--audio-max-bytes` (32 MiB: demux waits). If a file cannot be created or
+  written, the session fails with `internal` (detail `audio_file` / `audio_write`): audio never
+  stops silently.
+- Events: `audioFile {fileId, path, startMs, final:false}` when a file starts; `audioAppend {fileId,
+  untilMs}` about once per second of media; `audioAppend {fileId, untilMs, closed:true[, final:true]}`
+  when a file is closed (final = end of stream). `startMs` can be a few ms below 0 for MP4 AAC with
+  encoder priming (edit list); it is reported as it is.
+
+### 4.4 Video decoders and caps (ADR-0003, ADR-0023)
+
+- **Probe once at start** (`cd_vdec_probe`, before any client): `dlopen` `libmfxhw64.so`,
+  `libva.so.1`, `libva-drm.so.1` (paths overridable: `--mfx-lib`, `--va-lib`, `--va-drm-lib`), open
+  `--dri-node` (`/dev/dri/renderD128`), `vaGetDisplayDRM` + `vaInitialize`, `MFXInitEx` (hardware,
+  VA-API, GPU copy), `SetHandle`, `MFXQueryVersion`, then `MFXVideoDECODE_Query` for AVC and, if
+  `/etc/mediasdk/plugins.cfg` (`--msdk-plugins-cfg`) lists the HEVC hardware decoder plugin
+  (UID `33a61c0b…`), for HEVC through that plugin. The session is closed again. Any failure leaves
+  `hw.ok:false` with a reason (`no_library`, `missing_symbol`, `no_device`, `va_display`, `va_init`, `mfx_init`,
+  `set_handle`; `off` with `--hw off`) and software
+  decode. `--hw off` skips the probe.
+- **Caps**: `h264` = `hw` if MSDK reported it, else `sw`; `hevc` = `hw` if MSDK + plugin reported
+  it, `sw` only with `--sw-hevc` (the owner's U-V3 measurement), else `none`. A stream whose codec
+  is `none` is refused at preflight with `unsupported_video_codec` (after `info`). 10-bit and
+  non-4:2:0 are refused as before.
+- **Decode loop** (`src/msdk.c`, own code from Intel's MIT API headers): packets go through
+  `h264_mp4toannexb` / `hevc_mp4toannexb`, `DecodeHeader` → `QueryIOSurf` → NV12 system-memory
+  surfaces (suggested + 4, ≤ 96 MiB) → `Init` → `DecodeFrameAsync` / `SyncOperation`
+  (`MORE_DATA`, `MORE_SURFACE`, `DEVICE_BUSY` handled); each output surface is copied to an I420
+  frame at once, so surfaces are never held. Seek = `Reset`. End of stream drains incrementally:
+  MSDK may hold a whole DPB (up to 16 frames when the stream has no VUI
+  `max_dec_frame_buffering`), more than the 8-frame output FIFO, so the drain stops when the FIFO
+  is full and `cd_msdk_receive` fetches the next batch once it is empty, until `MORE_DATA`.
+- **Fallback**: hardware open failure → software at once; a hardware error mid-stream
+  (`AVERROR_EXTERNAL`) closes MSDK, opens software and resyncs video from the previous keyframe.
+  `flags.degraded` is `true` only when the start-up probe found a hardware path for the codec but
+  software is decoding (hardware open failed, or the mid-stream fallback). It is `false` before
+  the decoder opens and on machines or codecs with only software decoding (emulator, laptop,
+  `--sw-hevc`). `info.video.decoder` (the decoder tried first) and `status.decoder` (the one in
+  use) say which one.
+- **Tested** only in Docker against `test/fake_msdk.c` (FAKE library: decodes with libavcodec
+  behind the MSDK API, can fail on init, VA init or after N frames, with or without an HEVC
+  plugin, and can hold N frames back like a full DPB: `FAKE_MSDK_DPB`). Whether the unit's real library behaves the same is **unverified on car**.
+
+## 5. Clock: car MediaPlayer as master (ADR-0004)
+
+The media clock is `pos = media_anchor + (now_mono − mono_anchor)` while `Playing`, frozen
+otherwise. ADR-0004 makes the **car's MediaPlayer** the master: the UI forwards `currentItemTime`
+as `clock {elapsedMs, monoMs, fileId?}`.
+
+- With `fileId` (recommended) `elapsedMs` is the time inside that ADTS file, so the audio position
+  is `audioFile.startMs + elapsedMs`; the UI does not have to track file start times. A tick for a
+  file the player no longer has (deleted on seek: a late MediaPlayer tick racing the seek) is
+  ignored. Without `fileId`, `elapsedMs` is media time (older UI).
+- The player re-anchors when `|audio + (now − monoMs) − pos| > 120 ms`. Reply `data {applied}`;
+  `status.clock {applied, ignored}` counts ticks.
+- A tick whose `monoMs` is more than 50 ms ahead of the player's CLOCK_MONOTONIC or more than
+  2000 ms behind it is ignored (`applied:false`, counted in `clock.ignored`): another clock
+  (`Date.now()`, a `performance.now()` with another origin) or a tick stuck in a queue would
+  otherwise move the master clock by an arbitrary amount.
+- `audioPlayer {state: playing|paused|stopped|error}` records what the MediaPlayer reports
+  (`status.audioPlayer`). It does not change the player state: the UI maps MediaPlayer errors and
+  interruptions to `pause` / `suspend` (ADR-0020, PLAYER_CLIENT §2.2).
+- `offset {ms}` (±500) shifts video against the clock (positive = video later).
+- `monoMs` must be CLOCK_MONOTONIC in ms (Node 8 `process.hrtime()` on Linux reads the same clock:
+  INFERRED, to check with the UI).
+- Not done: `Playing` waiting for `audioPlayer: playing`; Buffering on audio-file lead < 3 s.
+  Rotation gaps and `setTime` accuracy of the real MediaPlayer are **unverified on car**.
+
+### 5.1 Driving modes (ADR-0020)
+
+The player has no notion of speed or gear; the UI's park gate decides and the player follows:
+
+| Mode | UI sends when leaving the parked state | Player behaviour |
+|---|---|---|
+| Пауза (default) | `video {on:false}`, `pause` | frames stop at once, clock frozen, audio files kept |
+| Только звук | `video {on:false}` | audio files and clock run on, no decoding; decoder closed after 60 s; `video {on:true}` when parked again shows the current frame (resync, no audio gap) |
+| Видео в движении (armed while parked) | nothing | video continues; arming and consent live in Core/UI |
+
+Video starts **off** for every session and goes off on UI disconnect (fail closed).
+
+## 6. State machine
+
+States: Idle, Resolving, Connecting, Buffering, Ready, Playing, Paused, Seeking, Reconnecting, Ended,
+Error, Suspended. Orthogonal flags (in `state` and `flags` events): `videoGated` (video off),
+`reconnecting` (link down, retrying), `degraded` (hardware expected but software decoding, §4.4).
+
+Transition table (`src/state.c`; `test/test_state.c` checks every state × event pair; "=" means
+accepted without a state change, e.g. `play` while buffering only records the intent; any pair not
+listed is refused with `bad_state` and changes nothing):
+
+| From | Event → To |
+|---|---|
+| Idle | open → Resolving; stop = |
+| Resolving | resolved → Connecting; fail → Error; stop → Idle; play/pause = |
+| Connecting | connected → Buffering; net_lost → Reconnecting; fail → Error; stop → Idle; play/pause = |
+| Buffering | buffered_ready → Ready; buffered_play → Playing; buffered_pause → Paused; pause → Paused; play =; seek → Seeking; net_lost → Reconnecting; suspend → Suspended; fail → Error; stop → Idle |
+| Ready | play → Playing; pause → Paused; seek → Seeking; suspend → Suspended; fail → Error; stop → Idle |
+| Playing | pause → Paused; play =; seek → Seeking; underrun → Buffering; net_lost → Reconnecting; eos → Ended; suspend → Suspended; fail → Error; stop → Idle |
+| Paused | play → Playing; pause =; seek → Seeking; suspend → Suspended; fail → Error; stop → Idle |
+| Seeking | seek = (coalesced); seek_done → Buffering; play/pause =; fail → Error; stop → Idle |
+| Reconnecting | net_back → Buffering; seek → Seeking; play/pause =; fail → Error; stop → Idle |
+| Ended | seek → Seeking; stop → Idle |
+| Error | stop → Idle |
+| Suspended | resume → Paused; suspend =; timeout → Idle; fail → Error; stop → Idle |
+
+Who fires what: ctl (`open`, `play`, `pause`, `seek`, `stop`, `suspend`, `resume`; `timeout` from
+the 10-min suspend timer), demux (`resolved`, `connected`, `buffered_*`: queue ahead ≥ `--buffer-ms`
+(6 s, capped at ¾ of the queue time cap) or EOF or queue full; the first one is `buffered_ready`
+when `autoplay:false`), vout (`seek_done`, `underrun`, `net_lost`, `eos`), source (`net_back`), any
+thread (`fail`, always preceded by an `error` event). `open` in a non-Idle state stops the session
+first. Additions to PLAYER_RESEARCH §6: seek is also accepted in Buffering, Reconnecting and Ended;
+`resume` is a new command (Suspended → Paused, never straight to Playing).
+
+## 7. Control protocol (proto 1)
+
+Two Unix stream sockets, JSON lines (UTF-8, one object per line, ≤ 64 KiB; longer closes the
+connection), one client each (a second one is closed), every outgoing line carries a
+per-connection `seq`, unknown fields are ignored. Client contract: [PLAYER_CLIENT.md](PLAYER_CLIENT.md).
+
+| Socket | Option (default) | Peer | Mode |
+|---|---|---|---|
+| `player.sock` | `--socket` (`/run/cinedrive/player.sock`) | `--peer-uid` (app uid; default own euid) | `--socket-mode` 0600 / 0660 |
+| `player-ctl.sock` | `--ctl-socket` (`/run/cinedrive/player-ctl.sock`) | `--ctl-peer-uid` (Core uid; default own euid) | `--ctl-socket-mode` 0600 / 0660 |
+
+`SO_PEERCRED` uid must match or the connection is closed unread. Handshake: `hello {proto:1}`
+first; on `player.sock` anything else replies `hello_required`, on `player-ctl.sock` it gets
+`{"ev":"error","code":"proto"}` and the connection is closed; a different `proto` gets the `proto`
+error and a close on both. Session events (`state`, `time`, …) go to the UI socket only.
+
+`hello` event (both sockets): `{proto:1, version, caps:["sw","mp_audio","sessions"(,"msdk")(,"hevc")],
+codecs:{h264:"hw"|"sw", hevc:"hw"|"sw"|"none"}, hw:{ok, reason, api:"<major>.<minor>"}}` (§4.4).
+Core passes `codecs` to the Source Selection Engine.
+
+Replies: `{"ev":"reply","id":<echo or null>,"ok":bool,"err"?,"detail"?,"data"?}`. `id` is optional,
+an integer 0..2^32−1. Generic errors: `bad_json` (with the parser reason), `bad_request` (detail names
+the field), `unknown_cmd`, `not_implemented`, `bad_state`, `hello_required`.
+
+**`player-ctl.sock` (Core)**
+
+| Command | Fields (validation) | Reply `data` |
+|---|---|---|
+| `session.open` | `session` 32 lowercase hex (required); `url` 1..2048 `http://` without userinfo (required; `bad_url` with detail `userinfo` / `https_unsupported` / `scheme` …; an absolute path only with `--allow-local-files`); `auth {user ≤128 without ':', password ≤256}`; `title` ≤ 512 (ignored); `ttlMs` 1000..600000 (60000) | `{expiresInMs}`; `bad_state` / `sessions_full` above 64 live sessions; the same token again replaces the entry |
+| `session.revoke` | `session` | `{revoked: bool}` |
+| `status` | – | `{state, sessions, caps, codecs, hw}` |
+
+**`player.sock` (UI)**
+
+| Command | Fields (validation) | Notes |
+|---|---|---|
+| `open` | `session` 32 hex (required); **`url` refused** (`bad_request` / `url`); `startMs` int 0..864e6; `autoplay` bool (true); `audioTrack` int 0..63 or `"auto"`; `title` ≤ 512 (ignored); `audioRoute` `"mediaplayer"` (`"pcm"` → `not_implemented`) | unknown, expired, revoked or used token → `bad_session`; the token is used up by this call whatever happens next |
+| `play`, `pause`, `stop`, `suspend`, `resume` | – | `bad_state` per §6 |
+| `seek` | exactly one of `ms` int 0..864e6 or `deltaMs` int ±864e6 | clamped to [0, duration] |
+| `video` | `on` bool (required) | park gate / drive lock (the UI decides; fails closed: default off) |
+| `clock` | `elapsedMs` int ≥ 0, `monoMs` int ≥ 0 (required), `fileId` int ≥ 0 | §5; `data {applied}` |
+| `audioPlayer` | `state` `playing` / `paused` / `stopped` / `error` | §5 |
+| `offset` | `ms` int −500..500 | §5 |
+| `status` | – | `data`: state, posMs, durationMs, bufferedMs, videoOn, flags, queue {pkts, bytes, ms, eof}, audio {files, bytes}, frames {decoded, shown, dropped, decodeErrors, lastShownMs}, mgvfSeq, offsetMs, decoder, decoderOpen, audioPlayer, clock {applied, ignored}, caps, codecs, hw |
+| `quit` | – | stops the session and exits 0 |
+| `selectAudio`, `stats` | – | `not_implemented` |
+
+Events (UI): `hello`; `reply`; `state {state, from, reason, flags}` (one per transition); `flags
+{flags}` (when `videoGated` / `reconnecting` / `degraded` change); `info {durationMs, container,
+video {codec, profile, w, h, fps, decoder:"hw"|"sw", pixfmt}, audio [{index, codec, channels,
+default, selected, lang}], subs []}` (always before any codec refusal); `video {w, h, path,
+matrix:"bt709"|"bt601", range, fill:false}` (at the first frame and on any geometry/colour change);
+`audioFile`; `audioAppend`; `time {posMs, durationMs, bufferedMs}` (≤ 4/s while playing,
+coalescable); `error {code, retriable, detail?}`. When the container has no duration, `durationMs` is
+left out of `info` and `time` and is `null` in the `status` reply (it was `-1` before; the client
+contract only allows a value ≥ 0).
+
+Error codes: `bad_url` (detail `https_unsupported`, `scheme`, `userinfo`, …), `bad_session`,
+`auth` (HTTP 401), `source_refused` (HTTP 403, e.g. TorrServer `MaxSize`), `source_gone`, `network` (retriable), `unsupported_video_codec` (detail = codec name, or
+`<codec> <pixfmt>` for 10-bit / 4:2:2), `unsupported_audio_codec` (detail = codec name or
+`aac <reason>`), `decoder_init` (detail e.g. `hw_failed` when hardware failed and no software path
+exists), `out_of_memory`, `internal`, `bad_media` (detail `container`, `probe`, `no_video`) and
+`bad_request`. Details never contain URLs, credentials or titles.
+
+## 8. Memory bounds
+
+| Buffer | Default cap | Option |
+|---|---|---|
+| Video packet queue | 6000 ms, 16 MiB, 4096 packets (checked before each read, so it can exceed by one packet) | `--vq-max-ms`, `--vq-max-bytes` |
+| Audio files (disk, tmpfs on the car) | 32 MiB total, 60 s per file, deleted 10 s behind | `--audio-max-bytes`, `--audio-chunk-ms` |
+| AVIO buffer | 64 KiB | – |
+| HTTP buffer | 64 KiB (+16 KiB header cap) | – |
+| Probe | 5 MiB / 3 s | – |
+| Event ring | 256 events; a new `time` replaces any queued one (newest wins); when full, a queued `time` goes first, then the oldest event | – |
+| Client output buffer | 1 MiB, then the client is dropped | – |
+| Decoder (software) | libavcodec, 2 frame threads | `--threads` |
+| Decoder (MSDK) | NV12 surfaces suggested + 4, ≤ 96 MiB (else software); bitstream buffer ≤ 8 MiB; one I420 copy frame | – |
+| Idle decoder | closed after 60 s with video off | `--idle-close-ms` |
+| Sessions (Core) | ≤ 64 live tokens, ≤ 600 s each, purged on every lookup | – |
+| Socket input | one line ≤ 64 KiB per socket | – |
+
+Measured in Docker on the laptop (not the car), over several runs: with a 107 MiB, 30 Mbit/s 720p
+clip, peak RSS 71.3-71.8 MiB with the default caps and 59.4-59.9 MiB with a 4 MiB queue cap; the
+queue stayed at 16.1 MiB / 4.1 MiB.
+
+## 9. Test results (real output, laptop, Docker linux/amd64)
+
+Run on 2026-12-06 (all exit 0). The numbers below are from the re-run after the 0.1.0 QA fixes
+(incremental MSDK drain, `monoMs` bound, `degraded` semantics, decoder pointer detached under the
+lock, `cd_wipe` of the request buffer); the printed values not repeated here did not change in a
+meaningful way from the first run.
+
+**Dev build** `sh native/player/test/run_docker.sh` (Debian 12, gcc 12.2, FFmpeg 5.1.9 shared):
+
+- ctest: `100% tests passed, 0 tests failed out of 5` (state, json, adts, mgvf, http_url).
+- integration: `integration: pass 32, fail 0 (152.8s)` (first run before the QA fixes: 31 tests,
+  141.6 s). Printed values from the first run: HTTP link
+  dropped by the test server: back after 3.02 s, played on to Ended; 107 MiB clip, 16 MiB queue
+  cap: queue 16.1 MiB, peak RSS 72.1 MiB; 4 MiB cap: 4.1 MiB, peak RSS 60.1 MiB; video on at
+  2564 ms: first frame +3 ms from the clock; video on at 12841 ms (after the last keyframe):
+  −8 ms, 215 frames to the end; 512 KiB-capped 206 responses: 7 requests, Ended at 9981 ms, 300
+  frames; `stop` during a hung DNS lookup answered in 0.00 s; MPEG-TS: 300 frames, decoder sw;
+  FAKE MSDK: first frame vs testsrc2 t=0 Y 0.27, worst block 3.17, U 0.36, V 0.37, FAKE library
+  counters `frames=182 resets=1 busy=1 moresurf=1`; FAKE hardware failure after 40 frames: 298
+  frames shown in total (software fallback). Re-run: FAKE MSDK holding a 16-frame DPB: `300 shown,
+  300 decoded, last 9967 ms`, Ended reached (the pre-fix drain hung in Playing on the same test:
+  `timeout waiting for state Ended`, posMs 25087 of 10000).
+- Earlier runs (2026-12-05/06) measured 29.5-32.2 frames/s for 30 fps clips over 2 s windows and
+  a 1080p full-range → 720p scale keeping Y 16..228 (same as ffmpeg's own scale).
+- `CD_PLAYER_SANITIZE=1` (ASan + UBSan, `-fno-sanitize-recover=all`, LeakSanitizer): ctest 5/5,
+  `integration: pass 32, fail 0 (156.5s)`; any sanitizer finding aborts the player and the tests assert exit code 0 for
+  every player process; the RSS limit is skipped (ASan RSS is about 326 MiB).
+
+**Release build** `sh native/player/release/build.sh` (Ubuntu 18.04.6, gcc 7.5.0, glibc 2.27,
+FFmpeg 5.1.11 static): C unit tests 5/5 with gcc 7.5; audit `PASS`: max `GLIBC_2.17` ≤ 2.27,
+NEEDED `libc.so.6 libdl.so.2 libm.so.6 libpthread.so.0`, PIE, BIND_NOW, RELRO, NX stack, no RPATH,
+no protocol/encoder/audio-decoder symbols, `CONFIG_GPL/NONFREE/VERSION3 0`, allow-listed
+components present. Binary 3 844 312 bytes, SHA-256 `8df23bde…c2ca8ede` (after the QA fixes;
+the first build was `d00c0357…d355d486`). The packaging audit
+`python3 -I release/elf_audit.py program dist/cinedrive-playerd-x86_64` accepts it (exit 0).
+
+**Release binary under test** `sh native/player/release/test_release.sh`:
+
+- Debian 12 dev image with the FAKE MSDK and slow-DNS shims: `integration: pass 32, fail 0 (148.5s)`.
+- Plain Ubuntu 18.04 (`ldd (Ubuntu GLIBC 2.27-3ubuntu1.6) 2.27`), no shims (the three shim tests
+  report "skipped" and pass trivially, the HEVC hardware part likewise): `integration: pass 32,
+  fail 0 (119.1s)`. So the release binary loads and plays on glibc 2.27 with the unit's loader
+  path (a symlink to Ubuntu's loader inside the container). Not on a car.
+
+What the integration tests cover (32 tests): protocol validation (hello gate, bad JSON, ids, field types and
+ranges, unknown/not-implemented commands, 64 KiB line limit, second client, peer uid, proto
+mismatch); MP4 and MKV: info event, states Resolving → Connecting → Buffering → Ready, no frames while
+video is off, MGVF header (magic, version, 1280x720, nslot 3, BT.709 limited, reserved zero, slot =
+seq mod 3, file size), first-frame pixel check, ~30 fps, `time` events, pause stops frames and the
+clock, seek while paused shows the target frame and moves the position, relative seek, play to
+Ended, final audio event, ADTS validity (sync, lengths, 48 kHz stereo, duration), audio restart at
+the seek point, stop releases the MGVF/media/source fds and removes the session dir; autoplay +
+rotation every 3 s; BT.601 SD and 1080p → 1280x720 cap; HEVC, H.264 10-bit, AC-3 refusals (codes,
+details, `info` first, no audio written); garbage → `bad_media`, missing → `source_gone`, mid-file
+damage plays on; HTTP Range playback with moov at the end (tail range), backward seek = new range,
+host-only logs; HTTP 401 / wrong password / 404 / https; drop + outage → reconnect flags → Ended;
+server down → `network` after the retry budget; bounded queue and RSS; suspend / resume / suspend
+timeout; client loss → paused + video off, then stopped; `clock` re-anchor above 120 ms only.
+Added after the review: video on mid-play (current frame, no Buffering, audio untouched; paused
+video off/on; after the last keyframe); audio files deleted 10 s behind the position (clock jump,
+deleted and kept files asserted); short 206 responses (server caps each range at 512 KiB); 1080p
+full range through the scaler (header, event and pixels); hung DNS (test-only LD_PRELOAD shim
+`fake_slow_dns`) does not block `stop` or a new `open`; strict option parsing (exit 2); a
+world-readable pre-existing frame file is refused; an audio file that cannot be created fails the
+session with `internal` / `audio_file`. Added for 0.1.0: `ctl_sessions` (Core socket strict
+hello, `session.open` field checks incl. userinfo and bad `auth`, single use, expiry, revoke,
+`bad_session`, `open {url}` refused, Basic credentials from the session reach the server, caps in
+hello/status); `ctl_peer_uid_is_checked`; `mpegts_playback`; `msdk_hardware_path_fake` (FAKE MSDK:
+caps, frames and pixels, seek = Reset, drain, close, `degraded:false`);
+`msdk_failure_falls_back_to_software` (init failure at probe with reason, failure after 40 frames
+mid-stream); `hevc_gate` (refused without a hardware path, plays on the FAKE HEVC plugin, `--sw-hevc`);
+`driving_mode_audio_only_and_idle_close` (ADR-0020 «Только звук» and «Пауза»);
+`clock_with_file_id_and_audio_player` (also: `monoMs` from another clock, from the future, 5 s old
+or 0 is ignored; 1.5 s old is used). Added after the 0.1.0 QA review:
+`msdk_drain_returns_a_full_dpb` (FAKE MSDK holding 16 frames: all 300 frames decoded and shown,
+Ended reached with video on; the old single-call drain hung in Playing on this test) and
+`degraded:false` on a software-only machine (`mpegts_playback`). Unit: `test_mgvf` covers mode 0660 on create, refusal of
+"other" bits, and owner checks (euid / allowed peer uid / other uid, as root in Docker).
+
+## 10. Unverified, gaps and TODOs
+
+**Unverified on car** (needs the car, see the checklist): that the release binary loads on the
+unit (glibc 2.27, loader path); everything about MSDK/VA-API (library ABI, HEVC plugin, render node
+access for the player uid, real `DecodeFrameAsync` behaviour: the loop was only run against
+`fake_msdk.c`); software decode CPU on Apollo Lake; the renderer accepting our MGVF file
+(owner/mode U-V4); the MediaPlayer playing our ADTS files, their rotation gap and the clock path;
+end-to-end A/V offset; memory on the unit; network behaviour through mgu-uplink.
+
+Gaps:
+
+1. No RAM ring cache; no `MemAvailable` < 600 MB fetch pause (the queue and audio caps are the
+   only memory bounds); no redirects; no chunked bodies; no keep-alive; no TLS (`https://` refused:
+   Core must hand out `http://` TorrServer URLs).
+2. HTTP read stalls are not distinguished from slow servers beyond the 15 s timeout; a 200 without
+   `Content-Length` that closes early is taken as the end of the file (§4.1). An abandoned DNS
+   lookup keeps its thread until libc returns.
+3. `stop` joins the session threads. Every wait in them honours abort (≤ 200 ms slices, DNS helper,
+   libavformat `interrupt_callback`); a libavcodec or MSDK call in progress (one frame) is not
+   interruptible. Not proven for every FFmpeg code path.
+4. Video resync after `video {on:true}` mid-play (and after a hardware fallback) re-reads up to one
+   GOP + the queue window from the source and decodes up to one GOP without showing. Video on in
+   `Ended` shows nothing.
+5. Audio: `Playing` does not wait for `audioPlayer: playing`; no Buffering on audio-file lead < 3 s;
+   `selectAudio`, `stats` not implemented; no ID3/iTunes tags in the ADTS files; non-AAC audio is
+   refused (ADR-0004); MediaPlayer reading a growing file is an assumption from media-client.
+6. Seek: no `seek_slow` cap for MKV without Cues; an in-flight network retry delays a seek until it
+   ends (abort is only checked for `stop`).
+7. MSDK: system-memory surfaces only (no video-memory / VA surface path, so one NV12 → I420 copy
+   per frame); a stream that changes resolution mid-way (`MFX_ERR_INCOMPATIBLE_VIDEO_PARAM`) is
+   treated as a hardware failure and continues in software; the HEVC plugin lookup follows the
+   dispatcher's `plugins.cfg` format, unverified against the unit's file.
+8. Fuzzing of the JSON reader and the ADTS/HTTP parsers (ARCHITECTURE §4.2, Phase 10) not done; unit
+   tests and sanitizer runs only.
+9. The dev Docker image is pinned by tag (`debian:bookworm`); the release image is pinned by digest
+   but its apt packages float within Ubuntu 18.04 (versions recorded in BUILDINFO).
+10. Release binary size 3.7 MiB stripped (the HEVC decoder is about a third); dropping it is a
+    configure change if the unit has no HEVC path at all.
+
+## 11. Release build (ADR-0023, ADR-0006)
+
+`sh native/player/release/build.sh` (Docker, linux/amd64) → `dist/` (git-ignored):
+
+| File | What |
+|---|---|
+| `cinedrive-playerd-x86_64` | stripped release binary (PIE, debuglink to the `.debug` file) |
+| `cinedrive-playerd-x86_64.debug` | separate debug info |
+| `cinedrive-playerd-BUILDINFO.txt` | versions of the toolchain packages, base image digest, toolchain image id, FFmpeg version + hash + configure line, the exact compile and link lines |
+| `cinedrive-playerd-audit.txt` | output of `audit_elf.sh` |
+| `cinedrive-playerd-objects.tar` | our object files (deterministic tar), to relink against a modified FFmpeg |
+| `ffmpeg-5.1.11.tar.xz` | the exact FFmpeg source the binary was built from |
+| `ffmpeg-5.1.11-CONFIGURE_LINE.txt` | FFmpeg's own record of its configure line (`FFMPEG_CONFIGURATION`) |
+| `LICENSE.FFmpeg-LGPL-2.1.txt` | FFmpeg's `COPYING.LGPLv2.1` |
+| `cinedrive-playerd-SHA256SUMS` | SHA-256 of all of the above |
+
+Steps:
+
+1. **Source**: `release/ffmpeg.lock` pins FFmpeg 5.1.11 (`https://ffmpeg.org/releases/ffmpeg-5.1.11.tar.xz`,
+   SHA-256 `e64f1d22416723f672da97db6f962d04e778f1826e46992d7ae10314d09ec999`, release-key
+   fingerprint and provenance note in the file) and the base image `ubuntu:18.04@sha256:152dc042…`.
+   The tarball is fetched once (or `CD_FFMPEG_TARBALL=path`), the hash is checked on the host and
+   again inside the image; a mismatch deletes the file and stops.
+2. **Toolchain image** (`release/Dockerfile`, tag = FFmpeg version + hash of Dockerfile, configure
+   script and lock): Ubuntu 18.04 = glibc 2.27, gcc 7.5, binutils 2.30, nasm; FFmpeg built static
+   with `release/ffmpeg_configure.sh`:
+   `--enable-static --disable-shared --enable-pic --disable-everything --disable-autodetect
+   --disable-programs --disable-doc --disable-network --disable-debug --disable-avdevice
+   --disable-avfilter --disable-swresample --disable-postproc --enable-avformat --enable-avcodec
+   --enable-avutil --enable-swscale --enable-demuxer=matroska,mov,mpegts
+   --enable-parser=h264,hevc,aac,ac3 --enable-decoder=h264,hevc
+   --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc`. No protocols, no encoders, no
+   AC-3/E-AC-3/AAC decoders (ADR-0004 legal gate, ADR-0023 §2), never `--enable-gpl`,
+   `--enable-nonfree`, `--enable-version3`.
+3. **Build** in a throwaway container (`release/in_container.sh`, source via `docker cp`): gcc 7.5
+   with `-O2 -fPIE -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Werror`, linked
+   `-pie -z relro -z now -z noexecstack --as-needed`, interpreter `/lib/ld-linux-x86-64.so.2`
+   (the unit's loader path, MGU_COMPATIBILITY §1), against the static `libavformat.a libavcodec.a
+   libswscale.a libavutil.a` and `-lm -lpthread -ldl`. Not fully static: `dlopen` of the unit's
+   MSDK and libva needs the dynamic loader. The C unit tests are built and run with the same
+   toolchain.
+4. **Audit** (`release/audit_elf.sh`, before and after stripping): ELF64 x86-64, PIE, interpreter,
+   highest `GLIBC_` version ≤ 2.27, no libstdc++ symbols, NEEDED ⊆ {libc, libm, libpthread, libdl,
+   librt}, no RPATH/RUNPATH, BIND_NOW, RELRO, non-executable stack, no FFmpeg protocol / encoder /
+   audio-decoder symbols, `CONFIG_GPL/NONFREE/VERSION3 0`; plus the allow-listed demuxers, decoders
+   and bsf must be present. Any failure stops the build.
+5. **Release test** (`release/test_release.sh`): the whole integration suite (§9) against the
+   release binary in the Debian 12 dev image (with the FAKE MSDK and slow-DNS shims) and, without
+   the shims, in a plain Ubuntu 18.04 container (glibc 2.27) to prove the binary loads and plays
+   there.
+
+**Relinking** (LGPL-2.1 §6): build FFmpeg (modified or not) with the configure line from
+`ffmpeg-*-CONFIGURE_LINE.txt` in a glibc ≤ 2.27 userland, unpack `cinedrive-playerd-objects.tar`
+and run the link line from `BUILDINFO.txt` with your `lib*.a`. Our source is MIT and public as well.
+
+**Reproducibility**: two builds on 2026-12-06 (about 45 minutes apart, same inputs and cached
+toolchain image) gave byte-identical `cinedrive-playerd-x86_64`, `.debug` and objects tar
+(`d00c0357…`, `d5c716d3…`, `d306aabf…`); only `BUILDINFO.txt` differs (build time). The
+rebuild after the QA fixes (new source, so new hashes) was not repeated for reproducibility. A fresh
+toolchain image pulls Ubuntu's current 18.04 packages, whose versions are recorded in BUILDINFO.
+
+**Car-side** (not this area): the unit file, uids, tmpfs, sockets and the MGVF pre-creation belong
+to the supervisor (ARCHITECTURE §3); the tool package (`release/build.py --player`) ships the
+binary as `bin/cinedrive-playerd`. Whether the binary runs on the unit is **unverified on car**
+(checklist §1).

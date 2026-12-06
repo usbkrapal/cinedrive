@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: MIT
+'use strict';
+// Pictures from Core (docs/CORE_API.md §5 image.get): the UI has no network and decodes no JPEG; Core
+// fetches, decodes, scales and premultiplies, and writes an RGBA file the UI reads at once. This is the
+// ImageCache loader: a key names (TMDB path, size bucket, box, fit); the first ask starts image.get and
+// returns PENDING, the file's bytes are kept (bounded) until the cache takes them, and onReady() asks the
+// host to draw again. Sizes are capped at 1024 px (renderer limit, MGU_COMPATIBILITY §4.4).
+const fs = require('fs');
+const { PENDING } = require('../../packages/ui/image_cache');
+
+const MAX_SIDE = 1024;
+const RETRY_MS = 15000;                 // a transient failure (Core down, timeout) is asked again after this
+const PERMANENT = ['not_found', 'bad_args', 'too_large', 'bad_reply', 'unknown_cmd', 'bad_file'];
+
+/** Picture key for an image request; '' when there is no path. */
+function pictureKey(path, size, w, h, fit) {
+    if (!path || !/^\/[A-Za-z0-9._-]{1,200}$/.test(path)) return '';
+    return 'tmdb|' + (size || 'w342') + '|' + Math.min(MAX_SIDE, Math.round(w)) + 'x' + Math.min(MAX_SIDE, Math.round(h)) + '|' + (fit || 'cover') + '|' + path;
+}
+function parseKey(key) {
+    const m = /^tmdb\|(w\d+|original)\|(\d+)x(\d+)\|(cover|contain|none)\|(\/[A-Za-z0-9._-]{1,200})$/.exec(String(key));
+    if (!m) return null;
+    const w = Number(m[2]), h = Number(m[3]);
+    if (!(w >= 1 && h >= 1 && w <= MAX_SIDE && h <= MAX_SIDE)) return null;
+    return { size: m[1], w: w, h: h, fit: m[4], path: m[5] };
+}
+
+/**
+ * @param {{core: {call: Function}, onReady?: function(string), log?: Object, now?: function(): number,
+ *   readFile?: Function, maxBytes?: number}} opts
+ */
+function createPictureSource(opts) {
+    const core = opts.core, log = opts.log || { warn() {} }, now = opts.now || Date.now;
+    const readFile = opts.readFile || fs.readFile;
+    const maxBytes = opts.maxBytes || 8 * 1024 * 1024;
+    const ready = new Map();            // key -> {w, h, rgba}
+    const inflight = new Map();         // key -> promise
+    const backoff = new Map();          // key -> retry-after time
+    let readyBytes = 0;
+    const stats = { requests: 0, failures: 0, dropped: 0 };
+    const waiters = [];
+
+    function settleWaiters() { if (!inflight.size) waiters.splice(0).forEach(fn => fn()); }
+    function keep(key, pic) {
+        const bytes = pic.rgba.length;
+        while (readyBytes + bytes > maxBytes && ready.size) {
+            const first = ready.keys().next().value;
+            readyBytes -= ready.get(first).rgba.length; ready.delete(first); stats.dropped++;
+        }
+        ready.set(key, pic); readyBytes += bytes;
+    }
+    function read(file, expect, again) {
+        return new Promise((resolve, reject) => readFile(file, (e, buf) => {
+            if (e) { reject(Object.assign(new Error('read ' + e.code), { code: e.code === 'ENOENT' && again ? 'retry' : 'bad_file' })); return; }
+            if (buf.length !== expect) { reject(Object.assign(new Error('size ' + buf.length + ' != ' + expect), { code: 'bad_file' })); return; }
+            resolve(buf);
+        }));
+    }
+    function fetch(key, req) {
+        stats.requests++;
+        const args = { path: req.path, size: req.size, w: req.w, h: req.h, fit: req.fit };
+        const once = again => core.call('image.get', args).then(r => {
+            if (r.format !== 'rgba8888' || r.premultiplied !== true || r.bytes !== r.w * r.h * 4 || r.w > MAX_SIDE || r.h > MAX_SIDE) throw Object.assign(new Error('unexpected picture'), { code: 'bad_file' });
+            return read(r.file, r.bytes, again).then(buf => ({ w: r.w, h: r.h, rgba: buf }));
+        });
+        const p = once(true).catch(e => (e && e.code === 'retry' ? once(false) : Promise.reject(e))).then(pic => {
+            inflight.delete(key);
+            keep(key, pic);
+            if (opts.onReady) opts.onReady(key);
+        }, e => {
+            inflight.delete(key);
+            stats.failures++;
+            const code = e && e.code;
+            backoff.set(key, PERMANENT.indexOf(code) >= 0 ? Infinity : now() + RETRY_MS);
+            if (PERMANENT.indexOf(code) < 0 && log.warn) log.warn('picture: ' + (code || e.message));
+            if (opts.onReady) opts.onReady(key);   // redraw: a permanent failure turns into a placeholder
+        }).then(settleWaiters, settleWaiters);
+        inflight.set(key, p);
+    }
+
+    /** ImageCache loader. */
+    function loader(key) {
+        const pic = ready.get(key);
+        if (pic) { ready.delete(key); readyBytes -= pic.rgba.length; return pic; }
+        const req = parseKey(key);
+        if (!req) return null;
+        if (inflight.has(key)) return PENDING;
+        const after = backoff.get(key);
+        if (after === Infinity) return null;
+        if (after && now() < after) return PENDING;
+        backoff.delete(key);
+        fetch(key, req);
+        return PENDING;
+    }
+    return {
+        loader: loader,
+        key: pictureKey,
+        stats: stats,
+        get inflight() { return inflight.size; },
+        /** Resolves when no request is in flight (tests). */
+        idle() { return inflight.size ? new Promise(r => waiters.push(r)) : Promise.resolve(); },
+        /** Core came back: transient failures may be asked again at once. */
+        resetBackoff() { backoff.forEach((v, k) => { if (v !== Infinity) backoff.delete(k); }); }
+    };
+}
+
+module.exports = { createPictureSource: createPictureSource, pictureKey: pictureKey, parseKey: parseKey, MAX_SIDE: MAX_SIDE };

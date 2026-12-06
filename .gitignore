@@ -1,0 +1,13 @@
+.kit/
+.dev/
+build/
+dist/
+node_modules/
+*.node
+oap-sdk/
+*.tgz
+*.mgu
+__pycache__/
+*.pyc
+.DS_Store
+.claude/

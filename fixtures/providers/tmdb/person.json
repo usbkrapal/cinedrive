@@ -1,0 +1,35 @@
+{
+  "_fixture": "FIXTURE: synthetic data written from the shapes in docs/API_COMPATIBILITY.md / FEATURE_PARITY.md; not real",
+  "adult": false,
+  "biography": "FIXTURE biography.",
+  "birthday": null,
+  "id": 700001,
+  "known_for_department": "Acting",
+  "name": "Fixture Person",
+  "profile_path": "/fixtureProfile.jpg",
+  "combined_credits": {
+    "cast": [
+      {
+        "adult": false,
+        "backdrop_path": "/fixtureBackdrop1.jpg",
+        "genre_ids": [
+          35
+        ],
+        "id": 900001,
+        "original_language": "en",
+        "original_title": "The General",
+        "overview": "FIXTURE overview.",
+        "popularity": 10.5,
+        "poster_path": "/fixturePoster1.jpg",
+        "release_date": "1926-12-31",
+        "title": "The General",
+        "video": false,
+        "vote_average": 8.1,
+        "vote_count": 1000,
+        "media_type": "movie",
+        "character": "FIXTURE role"
+      }
+    ],
+    "crew": []
+  }
+}

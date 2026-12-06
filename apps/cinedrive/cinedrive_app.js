@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: MIT
+'use strict';
+// The UI app on the kit (docs/adr/0011-ui-runtime-and-renderer-link.md, docs/UI.md). main.js passes the
+// kit's ctx and RenderClient class in, so everything here runs in tests with fakes.
+//   - The kit's Display must not draw or hold the renderer: its setting "renderer" is set to "software"
+//     (its documented switch), so the only renderer connection is ours (RenderLink).
+//   - Our surface is up only while MAIN is visible, has the HMI focus (no popup over it: options,
+//     Check Control warnings, calls) and the HMI's settings screen is not up, like the kit Display's
+//     _shown(); otherwise SHOW off and the grab released, so the popup is never covered.
+//   - Back: controller long press, tilt left at the left edge, the HMI's BTN_BACK bar button and the
+//     on-screen Back buttons pop our stack; at the root the app closes MAIN (the HMI takes over).
+//   - Controller: X_CCU while we hold it (the renderer's controller gate); the FrontCCU signal only
+//     when the renderer has no gate (then the HMI acts on the knob as well, MGU_COMPATIBILITY §5.2).
+//     Without the gate one knob press may reach both our focus and the HMI's focused bar button, so a
+//     BTN_BACK / BTN_HOME click within PRESS_TWIN_MS of a FrontCCU press is ignored (U-P10: unverified).
+//   - Services for the screens (ctx.app): Core link (core.sock, reconnecting), player link (player.sock),
+//     pictures from Core, park gate + drive lock (packages/platform), strings, navigation helpers.
+const EventEmitter = require('events');
+const ui = require('../../packages/ui');
+const { connectCore } = require('../../packages/core_api/core_client');
+const { connectPlayer } = require('../../packages/player_client/player_client');
+const { CoreLink } = require('./core_link');
+const { PlayerLink } = require('./player_link');
+const { createPictureSource } = require('./picture_source');
+const { createDriveState } = require('./drive_state');
+const { createPlatform } = require('../../packages/platform/platform_adapter');
+const strings = require('./cd_strings');
+const kit = require('./screen_kit');
+const { createScreens } = require('./screens');
+const { withCleared } = require('./settings_model');
+
+// Fallback only: the running version is the manifest's (ctx.spec.version, app.json). Kept equal to app.json
+// by apps/cinedrive/test/app.test.js, so a release bump changes package.json, app.json and this together.
+const APP_VERSION = '0.1.0';
+const MAIN = 'MAIN';
+const FRONT_CCU = 'de.bmw.infotainment.controlelements.FrontCCU';
+const SETTINGS = 'SETTINGS';            // the kit's settings screen (tracked by the kit when the app has settings)
+const PRESS_TWIN_MS = 400;              // a BTN_* click this close to a FrontCCU press is the same press
+const BTN_SETTLE_MS = 150;              // a BTN_* click waits this long for a FrontCCU press that comes after it
+const DEFAULT_CORE_SOCK = '/run/cinedrive/core.sock';       // ARCHITECTURE §3
+const DEFAULT_PLAYER_SOCK = '/run/cinedrive/player.sock';
+const VIDEO_ID = 1;
+
+/** MAIN is up and in front: visible, with the HMI focus, the settings screen not over it. */
+function mainShown(kui) {
+    if (!kui || !kui.isVisible) return false;
+    return !!kui.isVisible(MAIN) && (!kui.hasFocus || kui.hasFocus(MAIN) !== false) && !kui.isVisible(SETTINGS);
+}
+
+/** The push button is down in a FrontCCU state (numbers or kit/HMI enum names). */
+function pressed(v) {
+    const pb = v && v.frontRotaryEncoderPushButton;
+    if (typeof pb === 'number') return pb === 1 || pb === 2;
+    return typeof pb === 'string' && /^(1|2|DREHGEBER_(KURZ|LANG)(_GEDRUECKT)?)$/i.test(pb.trim());
+}
+
+/** Settings say first-run: nothing configured at all (wizard). */
+function unconfigured(values) {
+    if (!values) return false;
+    const key = values['tmdb.key'];
+    return !(key && key.set) && !(values.parsers && values.parsers.length) && !(values.torrservers && values.torrservers.length);
+}
+
+/**
+ * @param {object} ctx the kit's ctx (ui, settings, log, spec, signals)
+ * @param {{RenderClient: Function}} kitObjs
+ * @param {{link?: object, timers?: object, now?: function(): number, env?: object, core?: object,
+ *   connectCore?: Function, connectPlayer?: Function, gate?: object, readFile?: Function}} [opts]
+ *   tests: a fake link, fake timers, a connected core client, a fake park gate
+ */
+function start(ctx, kitObjs, opts) {
+    opts = opts || {};
+    const log = ctx.log || { info() {}, warn() {}, error() {} };
+    const env = opts.env || process.env;
+    // 1. the kit's Display stays off the renderer (it would open a second connection and run its own focus).
+    try {
+        if (ctx.settings && ctx.settings.get('renderer') !== 'software') ctx.settings.set('renderer', 'software');
+    } catch (e) { log.warn('renderer setting: ' + e.message); }
+    if (env.MGU_RENDERER && env.MGU_RENDERER !== 'software') log.warn('MGU_RENDERER=' + env.MGU_RENDERER + ' overrides the renderer setting: the kit Display keeps its own renderer connection beside ours (ADR-0011)');
+    if (ctx.display && ctx.display.gpu) log.warn('the kit Display still holds a renderer connection after renderer=software (ADR-0011)');
+
+    const timers = opts.timers || { setTimeout: setTimeout, clearTimeout: clearTimeout, setInterval: setInterval, clearInterval: clearInterval };
+    const now = opts.now || Date.now;
+
+    // 2. services
+    const app = new EventEmitter();
+    app.setMaxListeners(50);
+    const version = (ctx.spec && typeof ctx.spec.version === 'string' && ctx.spec.version) || APP_VERSION;
+    app.version = version;
+    app.log = log;
+    app.timers = timers;
+    app.now = now;
+    app.settings = null;           // public settings view from Core (secrets as {set})
+    app.schema = null;
+    app.net = { state: 'unknown', tmdb: 'unknown' };
+    app.searchHistory = [];
+    app.rowCache = new Map();      // rowId -> last good page (offline display)
+    app.lang = 'ru';
+    app.t = strings.translator('ru');
+    app.fmt = { time: strings.formatTime, size: strings.formatSize };
+    app.pendingCount = 0;
+    app.VIDEO_ID = VIDEO_ID;
+    const waiters = [];
+    /** Tracks a promise (tests wait for idle()); returns it. */
+    app.track = p => {
+        app.pendingCount++;
+        const done = () => { app.pendingCount--; if (!app.pendingCount) waiters.splice(0).forEach(fn => fn()); };
+        Promise.resolve(p).then(done, done);
+        return p;
+    };
+    app.core = opts.core ? new CoreLink({ client: opts.core, log: log, timers: timers })
+        : new CoreLink({ path: env.CINEDRIVE_CORE_SOCK || DEFAULT_CORE_SOCK, connect: opts.connectCore || connectCore, timers: timers, log: log, version: version });
+    app.player = new PlayerLink({ path: env.CINEDRIVE_PLAYER_SOCK || DEFAULT_PLAYER_SOCK, connect: opts.connectPlayer || connectPlayer, log: log, version: version });
+    app.call = (name, args, o) => app.track(app.core.call(name, args, o));
+
+    // 3. renderer link, text, pictures, host
+    const link = opts.link || new (ui.createRenderLinkClass(kitObjs.RenderClient))((ctx.spec && ctx.spec.id) || 'cinedrive', log, {});
+    const text = new ui.TextEngine(ui.defaultFaces());
+    let host = null;
+    app.pics = createPictureSource({ core: app.core, log: log, now: now, readFile: opts.readFile, onReady: () => { if (host) { host.scene.dirty = true; host.invalidate(); } } });
+    const images = new ui.ImageCache({ loader: app.pics.loader, log: log });
+    host = new ui.UiHost({
+        link: link, theme: ui.theme, text: text, images: images, log: log, timers: opts.timers, now: opts.now, extra: { app: app },
+        onExit: () => { if (ctx.ui && ctx.ui.close) Promise.resolve(ctx.ui.close(MAIN)).catch(e => log.warn('close: ' + e)); }
+    });
+    app.host = host;
+    app.images = images;
+    app.link = link;
+    app.idle = () => new Promise(resolve => {
+        const check = () => {
+            if (app.pendingCount || app.pics.inflight) {
+                if (app.pendingCount) waiters.push(check); else app.pics.idle().then(check);
+                return;
+            }
+            resolve();
+        };
+        check();
+    });
+    app.toast = (msg, ms) => kit.toast(host, msg, ms);
+    app.bannerText = () => {
+        if (app.core.state === 'down' && app.settings) return app.t('core.lost');
+        if (app.net.state === 'offline') return app.t('common.offlineCached');
+        return '';
+    };
+
+    // park gate + drive lock (ADR-0020): persisted arming goes through Core settings
+    // Platform Adapter (mgu | emu by CINEDRIVE_PLATFORM): park gate signals, car audio, monotonic clock
+    try { app.platform = opts.platform || createPlatform({ signals: ctx.signals, log: log, env: env }); } catch (e) { log.warn('platform: ' + (e && e.message || e)); app.platform = null; }
+    app.drive = createDriveState({
+        platform: app.platform, gate: opts.gate, log: log,
+        persist: patch => app.call('settings.set', { values: patch })
+    });
+
+    // 4. screens and navigation
+    const screens = createScreens(app);
+    app.screens = screens;
+    // ADR-0020: no on-screen keyboard while moving, whoever asks for it (settings, editors, wizard, search)
+    app.open = (name, args) => {
+        if (name === 'keyboard' && app.drive.moving()) { app.toast(app.t('common.movingBlocked')); return null; }
+        const s = screens[name](args || {});
+        // the rail section it belongs to, kept on the screen itself: still right when the section screen
+        // was evicted from a full stack (deep Details -> Person -> Details chains, nav_stack maxDepth)
+        if (s && !s.section && !s.fromSection) s.fromSection = kit.sectionOf({ host: host }, null);
+        host.push(s); return s;
+    };
+    app.openSection = id => {
+        const top = host.nav.top();
+        if (top && top.screen.section === id) return;
+        // a screen opened from that section (Details from Фильмы): back to the section screen, keeping its state
+        const es = host.nav.entries;
+        for (let i = es.length - 1; i >= 0; i--) {
+            if (!es[i].screen.section) continue;
+            if (es[i].screen.section === id) { while (host.nav.depth > i + 1) host.nav.pop(); host.invalidate(); return; }
+            break;
+        }
+        while (host.nav.depth > 1) host.nav.pop();
+        if (id !== 'home') host.push(screens.section(id));
+        host.invalidate();
+    };
+    app.refreshTop = () => { const s = host.topScreen(); if (s) host.refresh(s); };
+    app.setLanguage = lang => {
+        lang = lang === 'en' ? 'en' : 'ru';
+        if (lang === app.lang) return;
+        app.lang = lang;
+        app.t = strings.translator(lang);
+        host.nav.entries.forEach(e => { if (e !== host.nav.top()) e.root = null; });
+        app.refreshTop();
+    };
+
+    // 5. Core state -> settings, language, wizard, drive lock
+    let wizardShown = false;
+    const loadSettings = () => app.call('settings.get', {}).then(r => {
+        app.settings = withCleared(r.values, 'all');          // a full snapshot: an absent key is null
+        app.setLanguage(r.values['ui.language']);
+        app.drive.update(app.settings);
+        app.emit('settings', r.values, null);
+        if (!wizardShown && unconfigured(r.values)) { wizardShown = true; app.open('wizard'); }
+        else app.refreshTop();
+    }, e => log.warn('settings.get: ' + (e && (e.code || e.message))));
+    app.core.on('up', () => { app.pics.resetBackoff(); loadSettings(); app.emit('core', 'up'); });
+    app.core.on('down', () => { app.emit('core', 'down'); app.refreshTop(); });
+    app.core.on('settings.changed', ev => {
+        if (!app.settings) return;
+        const values = withCleared(ev.values, ev.keys);       // a changed key missing from values is null now
+        Object.keys(values).forEach(k => { app.settings[k] = values[k]; });
+        if (values['ui.language']) app.setLanguage(values['ui.language']);
+        app.drive.update(values);
+        app.emit('settings', app.settings, ev.keys || []);
+    });
+    app.core.on('net.state', ev => { const was = app.net.state; app.net = ev; if (was !== ev.state) app.refreshTop(); });
+    app.core.on('library.changed', ev => app.emit('library', ev));
+    // the rail shows the sections locked while moving (ADR-0020) as such: rebuild the screen on top
+    app.drive.onChange((d, parked) => { app.emit('drive', d, parked); app.refreshTop(); });
+
+    host.attach();
+    host.push(screens.home());
+
+    const gate = () => !!(link.native && link.xready && link.xready.caps && link.xready.caps.controller);
+    let lastPress = -Infinity;
+
+    // 6. RHMI screen visibility, HMI popups, HMI buttons
+    if (ctx.ui) {
+        const sync = () => host.setVisible(mainShown(ctx.ui));
+        if (ctx.ui.onVisible) ctx.ui.onVisible(name => { if (name === MAIN || name === SETTINGS) sync(); });
+        if (ctx.ui.onFocus) ctx.ui.onFocus(name => { if (name === MAIN) sync(); });
+        sync();
+        if (ctx.ui.onClick) {
+            const hmiButton = (name, fn) => ctx.ui.onClick(name, () => {
+                if (gate()) { fn(); return; }
+                const at = now();
+                timers.setTimeout(() => {
+                    if (Math.abs(lastPress - at) <= PRESS_TWIN_MS) { log.info(name + ' ignored: the same knob press drove our focus'); return; }
+                    try { fn(); } catch (e) { log.error(name + ': ' + (e && e.stack || e)); }
+                }, BTN_SETTLE_MS);
+            });
+            hmiButton('BTN_BACK', () => host.back('hmi-button'));
+            hmiButton('BTN_HOME', () => { while (host.nav.depth > 1) host.nav.pop(); host.invalidate(); });
+        }
+    }
+
+    // 7. FrontCCU signal: only without the renderer's controller gate
+    if (ctx.signals && ctx.signals.watch) {
+        Promise.resolve(ctx.signals.watch(FRONT_CCU, '1', {
+            statusRotaryEncoderState: v => {
+                if (gate()) return;
+                if (pressed(v) && host.shown) lastPress = now();
+                try { host.controller(v); } catch (e) { log.error('FrontCCU: ' + (e && e.stack || e)); }
+            }
+        })).catch(e => log.warn('FrontCCU: ' + (e && e.message || e)));
+    }
+
+    if (!opts.link) link.connect();
+    if (opts.core) loadSettings(); else app.core.start();
+    log.info('CINEDRIVE UI ' + version + ' started (theme ' + ui.theme.name + ')');
+    return { host: host, link: link, images: images, text: text, app: app, screens: screens };
+}
+
+module.exports = { start: start, mainShown: mainShown, unconfigured: unconfigured, MAIN: MAIN, PRESS_TWIN_MS: PRESS_TWIN_MS, BTN_SETTLE_MS: BTN_SETTLE_MS, APP_VERSION: APP_VERSION, VIDEO_ID: VIDEO_ID };

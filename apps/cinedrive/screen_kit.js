@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: MIT
+'use strict';
+// Shared building blocks of the CINEDRIVE screens (Midnight Cinema theme, sizes from the viewport the
+// renderer reported, never constants for 1920x720): the frame (safe area, navigation rail, toast and
+// banner layers), poster cards (the focus ring wraps the poster only, TASKS U-18), card rows with their
+// loading / error / empty states, list rows, choice rows, dialogs. Screens get ctx = host.screenCtx()
+// with ctx.app (the app's services, cinedrive_app.js).
+const ui = require('../../packages/ui');
+
+const RAIL = ['home', 'search', 'movies', 'series', 'cartoons', 'anime', 'library', 'settings'];
+const RAIL_LOCKED_MOVING = ['search', 'settings'];     // ADR-0020: no search, keyboard or settings in motion
+// Browse / Search grids stop at 10 pages (200 cards): the scene and the focus graph stay bounded on the head unit.
+const MAX_GRID_PAGES = 10;
+
+// 280 at 1790 px: the longest label («Мультфильмы», 219 px bold) + rail and item padding fits (test: rail labels fit).
+function railWidth(ctx) { return Math.max(200, Math.min(280, Math.round(ctx.view.safe.w * 0.16))); }
+/** Width of the main column right of the rail. */
+function mainWidth(ctx) { return ctx.view.safe.w - railWidth(ctx); }
+
+/**
+ * Rail geometry: all items must be visible in the layer (638 px on the 1920x720 display), so the item
+ * height is the layer height shared by the items, between touch.compactMin and touch.minTarget. The items
+ * touch each other (no gap): every pixel of the rail is a target, nothing between them is dead. Below
+ * compactMin per item (very short layers) the rail scrolls and focus scrolls it (ScrollView).
+ */
+function railMetrics(ctx) {
+    const t = ctx.theme, padY = t.space(1), padX = t.space(1), n = RAIL.length;
+    const per = Math.floor((ctx.view.safe.h - 2 * padY) / n);
+    const itemH = Math.max(t.touch.compactMin, Math.min(t.touch.minTarget, per));
+    return { padY: padY, padX: padX, itemH: itemH, fits: itemH <= per, padIn: t.space(2) };
+}
+/** Room for a rail label: rail width minus paddings. */
+function railLabelRoom(ctx) {
+    const r = railMetrics(ctx);
+    return railWidth(ctx) - 2 * r.padX - 2 * r.padIn;
+}
+
+/**
+ * The rail section to highlight for a screen: its own section, else the section of the nearest screen
+ * below it on the stack (Details opened from Search highlights «Поиск»), else Home. A screen opened by
+ * app.open carries the section it was opened from (fromSection), so a full stack that dropped the section
+ * screen still highlights it.
+ */
+function sectionOf(ctx, screen) {
+    const nav = ctx.nav || (ctx.host && ctx.host.nav);
+    const entries = nav ? nav.entries : [];
+    let i = entries.length - 1;
+    if (screen) { for (let k = entries.length - 1; k >= 0; k--) if (entries[k].screen === screen) { i = k; break; } }
+    for (; i >= 0; i--) { const sc = entries[i].screen; if (sc.section || sc.fromSection) return sc.section || sc.fromSection; }
+    return screen && (screen.section || screen.fromSection) || 'home';
+}
+
+/** Shows a short message at the bottom of the current screen for ms (default 2.5 s). */
+function toast(host, text, ms) {
+    const n = host.scene.find('toast'), label = host.scene.find('toast:label');
+    if (!n || !label) return;
+    label.set({ text: String(text) });
+    n.set({ visible: true });
+    host._toastToken = (host._toastToken || 0) + 1;
+    const token = host._toastToken;
+    host.later(ms || 2500, () => { if (host._toastToken === token && host.scene.find('toast') === n) n.set({ visible: false }); });
+    host.invalidate();
+}
+
+function rail(ctx, selected) {
+    const t = ctx.theme, app = ctx.app, r = railMetrics(ctx);
+    const sv = ui.ScrollView({ key: 'rail', direction: 'y', width: railWidth(ctx), background: t.colors.surface, padding: [r.padY, r.padX], gap: 0, align: 'stretch', focusScope: 'rail', focusDefault: 'rail:' + (selected || 'home') });
+    const moving = !!(app.drive && app.drive.moving());
+    RAIL.forEach(id => {
+        const on = id === selected, locked = moving && RAIL_LOCKED_MOVING.indexOf(id) >= 0;
+        // selected: accent tint, bold accent label (tint + weight + colour, never colour alone; docs/DESIGN.md §7).
+        // locked while moving (ADR-0020): disabled label colour; still focusable, a press explains the lock
+        const b = ui.Button({
+            key: 'rail:' + id, variant: 'rail', height: r.itemH, minHeight: r.itemH, padding: [0, r.padIn], justify: 'start',
+            background: on ? t.colors.accentTint : undefined, focusBackground: on ? t.colors.accentTintHi : undefined,
+            onPress: () => {
+                if (RAIL_LOCKED_MOVING.indexOf(id) >= 0 && app.drive.moving()) { toast(ctx.host, app.t('toast.moving')); return; }
+                app.openSection(id);
+            }
+        }, t);
+        b.add(ui.Text({ key: 'rail:' + id + ':label', text: app.t('rail.' + id), style: on ? t.type.bodyStrong : t.type.body, color: locked ? t.colors.textDisabled : on ? t.colors.accentHi : t.colors.textDim }));
+        sv.add(b);
+    });
+    return sv;
+}
+
+/**
+ * Screen frame: safe-area padding, the rail (railId null: no rail), the main node, a status banner
+ * (Core down / offline), the toast and any extra layers (dialogs) on top.
+ */
+function frame(ctx, railId, main, layers) {
+    const v = ctx.view, s = v.safe, t = ctx.theme, app = ctx.app;
+    const root = ui.Screen({ key: 'screen', padding: [s.y, v.w - s.x - s.w, v.h - s.y - s.h, s.x] });
+    const col = ui.Column({ key: 'main:col', grow: 1, align: 'stretch' });
+    const banner = app.bannerText ? app.bannerText() : '';
+    col.add(ui.Row({ key: 'banner', visible: !!banner, background: '#3A3017', padding: [t.space(1), t.space(3)] })
+        .add(ui.Text({ key: 'banner:text', text: banner || ' ', style: t.type.secondary, color: t.colors.warning })));
+    main.props.grow = main.props.grow || 1;
+    col.add(main);
+    const body = ui.Row({ key: 'body', fill: true, background: t.colors.bg, align: 'stretch' });
+    if (railId !== null) body.add(rail(ctx, railId));
+    body.add(col);
+    root.add(body);
+    const pill = ui.Row({ key: 'toast', visible: false, alignX: 'center', alignY: 'end', padding: [t.space(2), t.space(4)], background: t.colors.surfaceHigh, radius: t.radius.pill, border: { width: 2, color: t.colors.outline } });
+    pill.add(ui.Text({ key: 'toast:label', text: ' ', style: t.type.secondary, color: t.colors.text }));
+    root.add(ui.Stack({ key: 'toast-layer', fill: true, padding: [0, 0, t.space(4), railId !== null ? railWidth(ctx) : 0] }).add(pill));
+    (layers || []).forEach(l => { if (l) root.add(l); });
+    return root;
+}
+
+/** A vertically scrolling page column. */
+function page(ctx, key, opts) {
+    const t = ctx.theme, o = opts || {};
+    return ui.ScrollView(Object.assign({ key: key, direction: 'y', grow: 1, padding: o.padding || [t.space(3), t.space(4), t.space(4), t.space(4)], gap: o.gap != null ? o.gap : t.space(3), align: 'stretch' }, o.props || {}));
+}
+
+function heading(ctx, key, text, style) {
+    const t = ctx.theme;
+    return ui.Text({ key: key, text: text, style: style || t.type.section, color: t.colors.text });
+}
+function para(ctx, key, text, opts) {
+    const t = ctx.theme, o = opts || {};
+    return ui.Text({ key: key, text: text, style: o.style || t.type.body, color: o.color || t.colors.textDim, maxLines: o.maxLines || 3, width: o.width });
+}
+
+/** Poster card size for a row in the main column: height h, 2:3. */
+function posterSize(ctx, h) { return { w: Math.round(h * 2 / 3), h: Math.round(h) }; }
+
+/** "2019 · 7.4" line for a card. */
+function cardMeta(card) {
+    const a = [];
+    if (card.year) a.push(String(card.year));
+    if (card.rating) a.push(card.rating.toFixed(1));
+    if (card.character) a.push(card.character);
+    if (card.knownFor) a.push(card.knownFor);
+    return a.join(' · ');
+}
+
+/**
+ * A focusable poster card: poster (with an optional progress bar), title, meta line. The focus ring wraps
+ * the poster only (ringKey), so it never encloses the caption (U-18).
+ */
+function posterCard(ctx, key, card, size, onPress, opts) {
+    const t = ctx.theme, app = ctx.app, o = opts || {};
+    const path = card.tmdbType === 'person' ? card.profilePath : card.posterPath;
+    const btn = ui.Button({ key: key, variant: 'card', direction: 'column', width: size.w, gap: t.space(1), align: 'stretch', justify: 'start', ringKey: key + ':poster', onPress: onPress, padding: 0 }, t);
+    const poster = ui.Stack({ key: key + ':poster', width: size.w, height: size.h, radius: t.radius.md, background: t.colors.surfaceRaised });
+    poster.add(ui.Image({ key: key + ':img', fill: true, width: size.w, height: size.h, radius: t.radius.md, picture: app.pics.key(path, size.w > 300 ? 'w500' : 'w342', size.w, size.h, 'cover') || null }));
+    if (!path) poster.add(ui.Text({ key: key + ':ph', text: card.title, style: t.type.secondary, color: t.colors.textDim, maxLines: 4, width: size.w - t.space(2), alignX: 'center', alignY: 'center', textAlign: 'center' }));
+    if (o.progress > 0) poster.add(ui.Container({ key: key + ':pbar', alignY: 'end', padding: [0, t.space(1), t.space(1), t.space(1)] }).add(ui.ProgressBar(key + ':prog', o.progress, size.w - t.space(2), t)));
+    btn.add(poster, ui.Text({ key: key + ':title', text: card.title, style: t.type.secondary, color: t.colors.text, width: size.w }));
+    const meta = o.meta != null ? o.meta : cardMeta(card);
+    if (meta) btn.add(ui.Text({ key: key + ':meta', text: meta, style: t.type.secondary, color: t.colors.textDim, width: size.w }));
+    return btn;
+}
+
+/** Height a poster card takes with its caption lines (default 2: title and meta). */
+function cardHeight(ctx, size, lines) {
+    const t = ctx.theme, lh = ctx.text.metrics(t.type.secondary).lineHeight;
+    return size.h + (lines != null ? lines : 2) * (t.space(1) + lh);
+}
+
+/**
+ * A titled horizontal row. state: {status: 'loading'|'ok'|'error'|'empty', items, errorText, offline}.
+ * renderItem(item, i) -> node. onRetry for the error state.
+ */
+function cardRow(ctx, key, title, state, renderItem, opts) {
+    const t = ctx.theme, app = ctx.app, o = opts || {}, size = o.size || posterSize(ctx, 240);
+    const col = ui.Column({ key: key, gap: t.space(1.5), align: 'stretch' });
+    const head = ui.Row({ key: key + ':head', gap: t.space(2), align: 'center' });
+    head.add(ui.Text({ key: key + ':title', text: title, style: t.type.secondaryStrong, color: t.colors.text }));
+    if (state.offline) head.add(ui.Badge(key + ':offline', app.t('common.offlineCached'), 'warn', t));
+    col.add(head);
+    const sv = ui.ScrollView({ key: key + ':scroll', direction: 'x', gap: t.space(3), focusScope: key, padding: [t.space(1), t.space(1.5)], minHeight: cardHeight(ctx, size, o.lines) + t.space(2) });
+    if (state.status === 'loading') {
+        for (let i = 0; i < (o.skeletons || 7); i++) sv.add(ui.Column({ key: key + ':sk' + i, gap: t.space(1) }).add(ui.Skeleton(key + ':skp' + i, size.w, size.h, t), ui.Skeleton(key + ':skt' + i, Math.round(size.w * 0.7), 20, t, t.radius.sm)));
+    } else if (state.status === 'error') {
+        sv.add(ui.Column({ key: key + ':err', gap: t.space(2), padding: [t.space(2), 0] }).add(
+            ui.Text({ key: key + ':errText', text: state.errorText || app.t('home.rowError'), style: t.type.body, color: t.colors.danger }),
+            o.onRetry ? ui.Button({ key: key + ':retry', label: app.t('common.retry'), variant: 'secondary', onPress: o.onRetry }, t) : null));
+    } else if (!state.items || !state.items.length) {
+        sv.add(ui.Text({ key: key + ':empty', text: o.emptyText || app.t('home.rowEmpty'), style: t.type.body, color: t.colors.textDim }));
+    } else {
+        state.items.forEach((it, i) => sv.add(renderItem(it, i)));
+        if (o.more) sv.add(o.more);
+    }
+    col.add(sv);
+    return col;
+}
+
+/** A full-width list button: label left, value right. */
+function choiceRow(ctx, key, label, value, onPress, opts) {
+    const t = ctx.theme, o = opts || {};
+    const b = ui.Button({ key: key, variant: 'secondary', radius: t.radius.md, justify: 'spaceBetween', padding: [t.space(1), t.space(3)], gap: t.space(3), onPress: onPress, disabled: o.disabled === true, minHeight: t.touch.minTarget }, t);
+    b.add(ui.Text({ key: key + ':label', text: label, style: t.type.body, color: o.disabled ? t.colors.textDim : t.colors.text, maxLines: 1 }));
+    if (value != null && value !== '') b.add(ui.Text({ key: key + ':value', text: String(value), style: t.type.body, color: o.disabled ? t.colors.textDim : o.valueColor || t.colors.accentHi }));
+    return b;
+}
+
+/**
+ * Badges (chips) wrapped into as many rows as the width needs; a label wider than one row is truncated
+ * with an ellipsis. items: [{key, text, tone}]. Not focusable (status only).
+ */
+function chipRows(ctx, key, items, maxW) {
+    const t = ctx.theme, gap = t.space(1), padX = t.space(1.5), st = t.type.secondary;
+    const col = ui.Column({ key: key, gap: gap, align: 'start' });
+    let row = null, used = 0, n = 0;
+    items.forEach(it => {
+        const text = ctx.text.ellipsize(it.text, st, maxW - 2 * padX);
+        const w = Math.ceil(ctx.text.measure(text, st)) + 2 * padX;
+        if (!row || used + gap + w > maxW) { row = ui.Row({ key: key + ':r' + (n++), gap: gap, align: 'center' }); col.add(row); used = -gap; }
+        row.add(ui.Badge(it.key, text, it.tone, t));
+        used += gap + w;
+    });
+    return col;
+}
+
+/** A row of buttons. */
+function buttonRow(ctx, key, buttons, opts) {
+    const t = ctx.theme, o = opts || {};
+    const r = ui.Row({ key: key, gap: t.space(2), align: 'center', focusScope: o.scope ? key : undefined });
+    buttons.forEach(b => { if (b) r.add(ui.Button(Object.assign({ variant: 'secondary' }, b), t)); });
+    return r;
+}
+
+/** A centred message with optional buttons (loading, error, empty screens). */
+function messageBox(ctx, key, title, text, buttons) {
+    const t = ctx.theme;
+    const col = ui.Column({ key: key, grow: 1, justify: 'center', align: 'center', gap: t.space(3), padding: t.space(6) });
+    col.add(ui.Text({ key: key + ':title', text: title, style: t.type.section, color: t.colors.text, textAlign: 'center' }));
+    if (text) col.add(ui.Text({ key: key + ':text', text: text, style: t.type.body, color: t.colors.textDim, maxLines: 4, width: Math.min(1100, mainWidth(ctx) - t.space(12)), textAlign: 'center' }));
+    if (buttons && buttons.length) col.add(buttonRow(ctx, key + ':buttons', buttons));
+    return col;
+}
+
+/** A dialog layer (focus trapped). buttons: [{key, label, variant, onPress}]. */
+function dialog(ctx, key, title, text, buttons, opts) {
+    const t = ctx.theme, o = opts || {};
+    const kids = [ui.Text({ key: key + ':title', text: title, style: t.type.section, color: t.colors.text })];
+    if (text) kids.push(ui.Text({ key: key + ':text', text: text, style: t.type.body, color: t.colors.textDim, maxLines: 6, width: (o.width || 1000) - t.space(8) }));
+    if (o.extra) kids.push(o.extra);
+    kids.push(buttonRow(ctx, key + ':buttons', buttons));
+    return ui.Dialog(key, t, kids, { visible: o.visible, width: o.width });
+}
+
+/** Localized error text for a Core / player error. */
+function errorText(app, e) {
+    const code = e && e.code || 'internal';
+    if (code === 'not_configured' && e.detail) {
+        const k = 'err.not_configured.' + String(e.detail).split(':')[0];
+        const s = app.t(k);
+        if (s !== k) return s;
+    }
+    const s = app.t('err.' + code);
+    return s !== 'err.' + code ? s : app.t('err.generic', { code: code });
+}
+
+module.exports = {
+    RAIL: RAIL, RAIL_LOCKED_MOVING: RAIL_LOCKED_MOVING, MAX_GRID_PAGES: MAX_GRID_PAGES, railWidth: railWidth, mainWidth: mainWidth, railMetrics: railMetrics, railLabelRoom: railLabelRoom, sectionOf: sectionOf, toast: toast, frame: frame, page: page,
+    heading: heading, para: para, posterSize: posterSize, posterCard: posterCard, cardHeight: cardHeight, cardMeta: cardMeta, cardRow: cardRow,
+    choiceRow: choiceRow, buttonRow: buttonRow, chipRows: chipRows, messageBox: messageBox, dialog: dialog, errorText: errorText
+};

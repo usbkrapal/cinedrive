@@ -1,0 +1,28 @@
+{
+  "id": "cinedrive_video_demo",
+  "title": "CINEDRIVE video demo",
+  "description": "Development demo for the emulator only: draws op 19 for the fake MGVF test pattern. Not shipped.",
+  "version": "0.0.1",
+  "vendor": "custom",
+  "loggingId": "OACV",
+  "iconGlyph": "VD",
+  "maxDiskUsage": 1048576,
+  "cpuLimit": 60,
+  "memoryKB": 196608,
+  "mguHmi": ["ID7"],
+  "signals": {},
+  "screens": [
+    {
+      "name": "MAIN",
+      "kind": "canvas",
+      "title": " ",
+      "bar": false,
+      "buttons": [
+        ["BTN_HOME", "Menu"],
+        ["BTN_BACK", "Back"]
+      ]
+    }
+  ],
+  "settings": [],
+  "config": {}
+}

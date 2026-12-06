@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: MIT
+# cinedrive-d: root supervisor of CINEDRIVE's Core and player (ARCHITECTURE §3, ADR-0024).
+# Installed by mgu-deploy from the cinedrive-d tool package; whitelisted by recmgr from the next boot.
+# The supervisor restarts its children itself and never exits on their failure; Restart=always is
+# only the last resort. Values marked "design" are not verified on a car.
+[Unit]
+Description=CINEDRIVE service (Core + player supervisor)
+RequiresMountsFor=/var/opt
+After=persistency-fs.target mgu-uplink.service
+Wants=persistency-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/node /var/opt/cinedrive-d/current/services/supervisor/supervisor.js
+Restart=always
+RestartSec=5
+KillMode=control-group
+KillSignal=SIGTERM
+TimeoutStopSec=15
+# design: Core (~100 MiB) + player (PLAYER_RESEARCH D9: 320 MiB) + supervisor; ML uses MemoryLimit=
+MemoryLimit=640M
+TasksMax=256
+Nice=5
+UMask=0022
+NoNewPrivileges=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

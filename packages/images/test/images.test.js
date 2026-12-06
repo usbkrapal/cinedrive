@@ -1,0 +1,329 @@
+// SPDX-License-Identifier: MIT
+'use strict';
+// packages/images: JPEG/PNG decoders on untrusted input, resize/geometry, the RGBA disk store and
+// image.get over a loopback HTTP server. All pictures are synthetic FIXTUREs (fixtures/images/README.md).
+const assert = require('assert'), fs = require('fs'), path = require('path'), http = require('http'), zlib = require('zlib');
+const { describe, it, before, after } = require('../../../test/run');
+const tmp = require('../../../test/lib/tmp');
+const J = require('../jpeg_decoder');
+const { decodePng } = require('../png_decoder');
+const R = require('../image_resize');
+const { createImageStore } = require('../image_store');
+const { createImageService } = require('../image_service');
+const { createCancelSource } = require('../../networking/cancel_token');
+const { encodeJpeg } = require('./fake_jpeg_encoder');
+const { encodePng, decodePng: decodeTrustedPng, crc32 } = require('../../ui/png_codec');
+const { createNodeHttpAdapter } = require('../../providers/test/lib/node_http_adapter');
+
+const FIX = path.resolve(__dirname, '..', '..', '..', 'fixtures', 'images');
+
+function synth(w, h) {
+    const b = Buffer.alloc(w * h * 4);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        const o = (y * w + x) * 4;
+        b[o] = (x * 255 / Math.max(1, w - 1)) | 0; b[o + 1] = (y * 255 / Math.max(1, h - 1)) | 0; b[o + 2] = 128 + Math.round(60 * Math.sin(x / 5)); b[o + 3] = 255;
+    }
+    return b;
+}
+function psnr(a, b) {
+    let se = 0, n = 0;
+    for (let i = 0; i < a.length; i++) { if (i % 4 === 3) continue; const e = a[i] - b[i]; se += e * e; n++; }
+    return se === 0 ? 99 : 10 * Math.log10(255 * 255 / (se / n));
+}
+function rejectsCode(p, re) {
+    return p.then(() => { throw new assert.AssertionError({ message: 'expected a rejection' }); }, e => { if (e instanceof assert.AssertionError) throw e; assert.ok(re.test(String(e.code)), String(e.code) + ' ' + e.message); return e; });
+}
+function chunk(type, data) {
+    const len = Buffer.alloc(4); len.writeUInt32BE(data.length, 0);
+    const td = Buffer.concat([Buffer.from(type, 'latin1'), data]);
+    const c = Buffer.alloc(4); c.writeUInt32BE(crc32(td), 0);
+    return Buffer.concat([len, td, c]);
+}
+function pngOf(w, h, depth, ctype, raw, extra) {
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = depth; ihdr[9] = ctype;
+    return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ihdr)].concat(extra || [], [chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]));
+}
+
+describe('images/jpeg_decoder', () => {
+    it('decodes a sips-made 4:2:0 baseline JPEG like macOS ImageIO does (PSNR ≥ 35 dB)', () => {
+        const d = J.decodeJpeg(fs.readFileSync(path.join(FIX, 'fixture_small_97x61.jpg')));
+        const ref = decodeTrustedPng(fs.readFileSync(path.join(FIX, 'fixture_small_97x61.ref.png')));
+        assert.strictEqual(d.w, 97); assert.strictEqual(d.h, 61);
+        assert.ok(psnr(d.rgba, ref.rgba) >= 35, 'psnr ' + psnr(d.rgba, ref.rgba));
+    });
+    it('decodes a 300x450 poster quickly, async with yields', async () => {
+        const buf = fs.readFileSync(path.join(FIX, 'fixture_poster_300x450.jpg'));
+        assert.deepStrictEqual(J.jpegInfo(buf), { w: 300, h: 450, components: 3, progressive: false });
+        const d = await J.decodeJpegAsync(buf, { sliceMs: 1 });
+        assert.strictEqual(d.rgba.length, 300 * 450 * 4);
+        assert.deepStrictEqual(d.rgba, J.decodeJpeg(buf).rgba);
+    });
+    it('grayscale, 4:4:4, 4:2:0, restart intervals and long Huffman codes', () => {
+        const w = 53, h = 37, src = synth(w, h);
+        [{}, { subsample: false }, { restart: 3 }, { restart: 1, subsample: false }, { quality: 50 }].forEach(o => {
+            const d = J.decodeJpeg(encodeJpeg(src, w, h, o));
+            assert.ok(psnr(d.rgba, src) > 35, JSON.stringify(o) + ' psnr ' + psnr(d.rgba, src));
+        });
+        const g = J.decodeJpeg(encodeJpeg(src, w, h, { gray: true }));
+        assert.strictEqual(g.rgba[0], g.rgba[1]);
+        assert.strictEqual(g.rgba[3], 255);
+    });
+    it('refuses progressive, CMYK-like and oversized images without allocating them', () => {
+        const src = synth(16, 16);
+        assert.throws(() => J.decodeJpeg(encodeJpeg(src, 16, 16, { sof: 0xc2 })), e => e.code === 'EJPEG_UNSUPPORTED');
+        const big = encodeJpeg(src, 16, 16);
+        const sof = big.indexOf(Buffer.from([0xff, 0xc0]));
+        const huge = Buffer.from(big); huge[sof + 5] = 0xff; huge[sof + 6] = 0xff; huge[sof + 7] = 0xff; huge[sof + 8] = 0xff;
+        assert.throws(() => J.decodeJpeg(huge), e => e.code === 'EJPEG_TOO_LARGE');
+        assert.throws(() => J.decodeJpeg(Buffer.from('not a jpeg at all')), e => e.code === 'EJPEG');
+    });
+    it('truncated and randomly corrupted files throw EJPEG* or decode; never hang or crash', () => {
+        const base = encodeJpeg(synth(40, 24), 40, 24, { restart: 2 });
+        for (let cut = 2; cut < base.length; cut += 7) {
+            try { J.decodeJpeg(base.slice(0, cut)); } catch (e) { assert.ok(/^EJPEG/.test(e.code), 'cut ' + cut + ': ' + e.code + ' ' + e.message); }
+        }
+        let seed = 12345;
+        const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed; };
+        const started = Date.now();
+        for (let i = 0; i < 300; i++) {
+            const b = Buffer.from(base);
+            for (let k = 0; k < 1 + rnd() % 6; k++) b[rnd() % b.length] = rnd() & 255;
+            try { const d = J.decodeJpeg(b, { maxPixels: 1000000 }); assert.strictEqual(d.rgba.length, d.w * d.h * 4); } catch (e) { assert.ok(/^EJPEG/.test(e.code), 'mutation ' + i + ': ' + e.code + ' ' + e.message); }
+        }
+        assert.ok(Date.now() - started < 20000, 'fuzz loop bounded');
+    });
+});
+
+describe('images/png_decoder (untrusted)', () => {
+    it('RGBA, RGB, grey, grey+alpha, palette with tRNS, 16-bit and sub-byte depths', async () => {
+        const src = synth(9, 7);
+        src[3] = 0; src[7] = 100;
+        const d = await decodePng(encodePng(9, 7, src));
+        assert.deepStrictEqual(d.rgba, src);
+        const rows = (w, h, bpr, fill) => { const b = Buffer.alloc((bpr + 1) * h); for (let y = 0; y < h; y++) for (let i = 0; i < bpr; i++) b[y * (bpr + 1) + 1 + i] = fill(y, i); return b; };
+        const rgb = await decodePng(pngOf(2, 2, 8, 2, rows(2, 2, 6, (y, i) => 10 * i + y)));
+        assert.deepStrictEqual(Array.from(rgb.rgba.slice(0, 8)), [0, 10, 20, 255, 30, 40, 50, 255]);
+        const g16 = await decodePng(pngOf(2, 1, 16, 0, rows(2, 1, 4, (y, i) => [0xab, 0xcd, 0x12, 0x34][i])));
+        assert.deepStrictEqual(Array.from(g16.rgba), [0xab, 0xab, 0xab, 255, 0x12, 0x12, 0x12, 255]);
+        const ga = await decodePng(pngOf(1, 1, 8, 4, rows(1, 1, 2, (y, i) => [77, 128][i])));
+        assert.deepStrictEqual(Array.from(ga.rgba), [77, 77, 77, 128]);
+        const plte = chunk('PLTE', Buffer.from([255, 0, 0, 0, 255, 0])), trns = chunk('tRNS', Buffer.from([0]));
+        const pal = await decodePng(pngOf(4, 1, 2, 3, rows(4, 1, 1, () => 0x14), [plte, trns]));          // 00 01 01 00
+        assert.deepStrictEqual(Array.from(pal.rgba), [255, 0, 0, 0, 0, 255, 0, 255, 0, 255, 0, 255, 255, 0, 0, 0]);
+        const g1 = await decodePng(pngOf(8, 1, 1, 0, rows(8, 1, 1, () => 0xa5)));
+        assert.deepStrictEqual(Array.from(g1.rgba).filter((v, i) => i % 4 === 0), [255, 0, 255, 0, 0, 255, 0, 255]);
+    });
+    it('a zlib bomb stops at the declared size (EPNG_INFLATE), on every Node version', async () => {
+        const bomb = pngOf(16, 16, 8, 6, Buffer.alloc(64 * 1024 * 1024));          // 64 MiB of zeros, 16x16 declared
+        assert.ok(bomb.length < 200000);
+        await rejectsCode(decodePng(bomb), /^EPNG_INFLATE$/);
+    });
+    it('refuses interlaced, oversized, truncated and malformed files', async () => {
+        const ok = encodePng(4, 4, synth(4, 4));
+        const inter = Buffer.from(ok); inter[28] = 1;
+        await rejectsCode(decodePng(inter), /^EPNG/);
+        await rejectsCode(decodePng(pngOf(100000, 100000, 8, 6, Buffer.alloc(10))), /^EPNG_TOO_LARGE$/);
+        await rejectsCode(decodePng(pngOf(4, 4, 8, 6, Buffer.alloc(10))), /^EPNG$/);
+        await rejectsCode(decodePng(ok.slice(0, ok.length - 20)), /^EPNG/);
+        await rejectsCode(decodePng(Buffer.from('definitely not a png file, but long enough to pass the length check')), /^EPNG$/);
+    });
+});
+
+/** FIXTURE encoder for the test: rows filtered with filter type (y % 5), i.e. all of 0-4. */
+function filteredRaw(rowsData, rowBytes, step) {
+    const h = rowsData.length / rowBytes, out = Buffer.alloc((rowBytes + 1) * h);
+    const pa = (a, b, c) => { const p = a + b - c, x = Math.abs(p - a), y = Math.abs(p - b), z = Math.abs(p - c); return x <= y && x <= z ? a : y <= z ? b : c; };
+    for (let y = 0; y < h; y++) {
+        const ft = y % 5; out[y * (rowBytes + 1)] = ft;
+        for (let i = 0; i < rowBytes; i++) {
+            const cur = rowsData[y * rowBytes + i];
+            const a = i >= step ? rowsData[y * rowBytes + i - step] : 0, b = y > 0 ? rowsData[(y - 1) * rowBytes + i] : 0, c = y > 0 && i >= step ? rowsData[(y - 1) * rowBytes + i - step] : 0;
+            const pred = ft === 0 ? 0 : ft === 1 ? a : ft === 2 ? b : ft === 3 ? (a + b) >> 1 : pa(a, b, c);
+            out[y * (rowBytes + 1) + 1 + i] = (cur - pred) & 255;
+        }
+    }
+    return out;
+}
+
+describe('images/png_decoder: filters, slicing and caps', () => {
+    it('unfilters filter types 0-4 in place (8-bit RGBA and 16-bit RGB)', async () => {
+        const w = 13, h = 11, src = synth(w, h);
+        for (let i = 3; i < src.length; i += 4) src[i] = (i * 7) & 255;
+        const d8 = await decodePng(pngOf(w, h, 8, 6, filteredRaw(src, w * 4, 4)));
+        assert.deepStrictEqual(d8.rgba, src);
+        const rgb16 = Buffer.alloc(w * h * 6);
+        for (let p = 0; p < w * h; p++) for (let k = 0; k < 3; k++) { rgb16[p * 6 + k * 2] = src[p * 4 + k]; rgb16[p * 6 + k * 2 + 1] = (p * 31 + k) & 255; }
+        const d16 = await decodePng(pngOf(w, h, 16, 2, filteredRaw(rgb16, w * 6, 6)));
+        for (let p = 0; p < w * h; p++) for (let k = 0; k < 3; k++) assert.strictEqual(d16.rgba[p * 4 + k], src[p * 4 + k]);
+    });
+    it('a big PNG decodes in slices: the event loop gets turns while it runs', async function () {
+        this.timeout(20000);
+        const w = 1500, h = 1500;
+        const raw = Buffer.alloc((w * 4 + 1) * h);
+        for (let y = 0; y < h; y++) raw[y * (w * 4 + 1)] = 2;             // filter "up" on every row
+        let turns = 0;
+        const iv = setInterval(() => { turns++; }, 0);
+        const d = await decodePng(pngOf(w, h, 8, 6, raw), { sliceMs: 1 });
+        clearInterval(iv);
+        assert.strictEqual(d.rgba.length, w * h * 4);
+        assert.ok(turns >= 3, 'timers ran during the decode: ' + turns);
+    });
+    it('PNG pixel cap is 4 Mpx by default (lower than JPEG), canceled decode rejects ECANCELED', async () => {
+        await rejectsCode(decodePng(pngOf(2001, 2000, 8, 6, Buffer.alloc(10))), /^EPNG_TOO_LARGE$/);
+        const ac = { aborted: false, addEventListener: () => {}, removeEventListener: () => {} };
+        const w = 1000, h = 1000;
+        const p = decodePng(pngOf(w, h, 8, 6, Buffer.alloc((w * 4 + 1) * h)), { signal: ac, sliceMs: 1 });
+        setImmediate(() => { ac.aborted = true; });
+        await rejectsCode(p, /^ECANCELED$/);
+    });
+    it('resizeSteps/premultiplySteps give the same result as the sync calls', () => {
+        const { runSync } = require('../slice_runner');
+        const src = synth(40, 30);
+        for (let i = 3; i < src.length; i += 4) src[i] = i & 255;
+        const a = R.premultiply(Buffer.from(src)), b = runSync(R.premultiplySteps(Buffer.from(src)));
+        assert.deepStrictEqual(a, b);
+        assert.deepStrictEqual(R.resize(a, 40, 30, null, 17, 11), runSync(R.resizeSteps(a, 40, 30, null, 17, 11)));
+    });
+});
+
+describe('images/image_resize', () => {
+    it('geometry: cover crops to the exact box, contain keeps the aspect, none caps at 1024', () => {
+        assert.deepStrictEqual(R.geometry(500, 750, { fit: 'cover', w: 200, h: 200 }), { crop: { x: 0, y: 125, w: 500, h: 500 }, dw: 200, dh: 200 });
+        const c = R.geometry(500, 750, { fit: 'contain', w: 200, h: 200 });
+        assert.strictEqual(c.dh, 200); assert.strictEqual(c.dw, 133);
+        assert.deepStrictEqual(R.geometry(3000, 1500, { fit: 'none' }).dw, 1024);
+        assert.strictEqual(R.geometry(92, 138, { fit: 'contain', w: 300 }).dw, 300);
+    });
+    it('area downscale of a flat picture stays flat; premultiply', () => {
+        const src = Buffer.alloc(30 * 20 * 4, 200);
+        const out = R.resize(src, 30, 20, { x: 0, y: 0, w: 30, h: 20 }, 7, 5);
+        assert.ok(out.every(v => v === 200));
+        const up = R.resize(src, 30, 20, { x: 0, y: 0, w: 30, h: 20 }, 61, 41);
+        assert.strictEqual(up.length, 61 * 41 * 4);
+        assert.ok(up.every(v => v === 200));
+        const p = R.premultiply(Buffer.from([200, 100, 50, 128]));
+        assert.deepStrictEqual(Array.from(p), [100, 50, 25, 128]);
+    });
+});
+
+describe('images/image_store', () => {
+    let dir;
+    before(() => { dir = tmp.mkdtemp('cd-imgstore-'); });
+    after(() => tmp.rmrf(dir));
+    it('writes 0640 files, evicts least recently used over the budget, clears, empties at open', () => {
+        const st = createImageStore({ dir: path.join(dir, 'img'), maxBytes: 3 * 400 });
+        st.open();
+        const px = Buffer.alloc(10 * 10 * 4, 9);
+        ['a1', 'b2', 'c3'].forEach(k => st.put(k, { w: 10, h: 10 }, px));
+        if (process.platform !== 'win32') assert.strictEqual(fs.statSync(path.join(dir, 'img', 'a1.rgba')).mode & 0o777, 0o640);
+        assert.ok(st.get('a1'));                     // a1 is now the most recent
+        st.put('d4', { w: 10, h: 10 }, px);
+        assert.strictEqual(st.get('b2'), null, 'b2 evicted');
+        assert.ok(st.get('a1') && st.get('c3') && st.get('d4'));
+        assert.strictEqual(st.clear(), 1200);
+        st.put('e5', { w: 10, h: 10 }, px);
+        const again = createImageStore({ dir: path.join(dir, 'img') });
+        again.open();
+        assert.ok(!fs.existsSync(path.join(dir, 'img', 'e5.rgba')), 'files of an earlier run are removed');
+    });
+});
+
+describe('images/image_service over loopback HTTP', () => {
+    let dir, server, origin, hits = 0, closedHang = 0;
+    const hanging = [];
+    const jpeg = fs.readFileSync(path.join(FIX, 'fixture_poster_300x450.jpg'));
+    before(async () => {
+        dir = tmp.mkdtemp('cd-imgsvc-');
+        server = http.createServer((req, res) => {
+            hits++;
+            if (req.url === '/t/p/w342/fixturePoster1.jpg') { res.writeHead(200, { 'Content-Type': 'image/jpeg' }); res.end(jpeg); return; }
+            if (req.url === '/t/p/w92/fixtureLogo.png') { res.writeHead(200); res.end(encodePng(20, 10, synth(20, 10))); return; }
+            if (req.url === '/t/p/w342/fixtureProgressive.jpg') { res.writeHead(200); res.end(encodeJpeg(synth(16, 16), 16, 16, { sof: 0xc2 })); return; }
+            if (req.url === '/t/p/w342/fixtureHuge.jpg') { res.writeHead(200); res.end(Buffer.alloc(3 * 1024 * 1024, 1)); return; }
+            if (/^\/t\/p\/w342\/fixtureHang\d+\.jpg$/.test(req.url)) { hanging.push(res); req.on('close', () => { closedHang++; }); return; }   // a host that never answers
+            res.writeHead(404); res.end();
+        });
+        await new Promise(r => server.listen(0, '127.0.0.1', r));
+        origin = 'http://127.0.0.1:' + server.address().port;
+    });
+    after(async () => { hanging.forEach(r => { try { r.destroy(); } catch (e) { /* ignore */ } }); await new Promise(r => server.close(r)); tmp.rmrf(dir); });
+
+    function svc() {
+        const store = createImageStore({ dir: path.join(dir, 'img') });
+        store.open();
+        const adapter = createNodeHttpAdapter({ map: { 'https://img.fixture.invalid': origin } });
+        return { store: store, s: createImageService({ store: store, http: adapter, imageBase: () => 'https://img.fixture.invalid/t/p' }), adapter: adapter };
+    }
+
+    it('fetches, decodes, crops to cover and writes premultiplied RGBA; second call is a cache hit', async () => {
+        const x = svc();
+        const r = await x.s.get({ path: '/fixturePoster1.jpg', size: 'w342', w: 200, h: 200, fit: 'cover' });
+        assert.deepStrictEqual([r.w, r.h, r.stride, r.bytes, r.format, r.premultiplied], [200, 200, 800, 160000, 'rgba8888', true]);
+        assert.strictEqual(fs.statSync(r.file).size, 160000);
+        assert.ok(/^img_[0-9a-f]{40}$/.test(r.key));
+        const before1 = hits;
+        const again = await x.s.get({ path: '/fixturePoster1.jpg', size: 'w342', w: 200, h: 200, fit: 'cover' });
+        assert.strictEqual(again.file, r.file);
+        assert.strictEqual(hits, before1, 'no second fetch');
+        assert.ok(x.adapter.seen.every(q => !/api_key|Authorization/i.test(q.url + JSON.stringify(q.headers || {}))), 'image requests carry no key');
+    });
+    it('switching tmdb.imageBase never serves pictures fetched from the previous server', async () => {
+        const store = createImageStore({ dir: path.join(dir, 'img-base') });
+        store.open();
+        let base = 'https://img.fixture.invalid/t/p';
+        const s = createImageService({ store: store, http: createNodeHttpAdapter({ map: { 'https://img.fixture.invalid': origin } }), imageBase: () => base });
+        const a = { path: '/fixturePoster1.jpg', size: 'w342', w: 50, h: 50, fit: 'cover' };
+        const r = await s.get(a);
+        base = 'https://img-other.fixture.invalid/t/p';                             // not mapped: unreachable
+        const e = await s.get(a).then(() => null, err => err);
+        assert.ok(e && e.ipcCode, 'no cached picture from the old base');
+        base = 'https://img.fixture.invalid/t/p';
+        assert.strictEqual((await s.get(a)).key, r.key);
+    });
+    it('a host that never answers: work is bounded (busy beyond maxJobs, ≤ maxFetches requests) and aborted when the last waiter leaves', async () => {
+        const store = createImageStore({ dir: path.join(dir, 'img-hang') });
+        store.open();
+        const s = createImageService({ store: store, http: createNodeHttpAdapter({ map: { 'https://img.fixture.invalid': origin } }), imageBase: () => 'https://img.fixture.invalid/t/p', maxJobs: 6, maxFetches: 2 });
+        const sources = [], pending = [];
+        const before0 = hanging.length;
+        for (let i = 0; i < 6; i++) {
+            const src = createCancelSource();
+            sources.push(src);
+            pending.push(s.get({ path: '/fixtureHang' + i + '.jpg', size: 'w342', fit: 'cover' }, src.token).then(() => 'ok', e => e.ipcCode));
+        }
+        // the same key again shares the job (a second waiter), it is not a new job
+        const twin = createCancelSource();
+        const twinP = s.get({ path: '/fixtureHang0.jpg', size: 'w342', fit: 'cover' }, twin.token).then(() => 'ok', e => e.ipcCode);
+        const busy = await s.get({ path: '/fixtureHang9.jpg', size: 'w342', fit: 'cover' }).then(() => null, e => e.ipcCode);
+        assert.strictEqual(busy, 'busy');
+        for (let i = 0; i < 50 && hanging.length - before0 < 2; i++) await new Promise(r => setTimeout(r, 10));
+        await new Promise(r => setTimeout(r, 50));
+        assert.strictEqual(hanging.length - before0, 2, 'only maxFetches requests reach the host');
+        assert.strictEqual(s.stats().jobs, 6);
+        // one of two waiters leaves: the job goes on
+        sources[0].cancel('timeout');
+        assert.strictEqual(s.stats().jobs, 6);
+        twin.cancel('timeout');
+        sources.slice(1).forEach(src => src.cancel('timeout'));
+        assert.deepStrictEqual(await Promise.all(pending.concat([twinP])), ['canceled', 'canceled', 'canceled', 'canceled', 'canceled', 'canceled', 'canceled']);
+        assert.strictEqual(s.stats().jobs, 0, 'no zombie work after every caller left');
+        assert.strictEqual(s.stats().aborted, 6);
+        for (let i = 0; i < 100 && closedHang < 2; i++) await new Promise(r => setTimeout(r, 10));
+        assert.ok(closedHang >= 2, 'the hanging fetches were aborted (' + closedHang + ')');
+        // and the service still works
+        const ok = await s.get({ path: '/fixturePoster1.jpg', size: 'w342', w: 40, h: 40, fit: 'cover' });
+        assert.strictEqual(ok.w, 40);
+    });
+    it('PNG with alpha comes out premultiplied; errors map to contract codes', async () => {
+        const x = svc();
+        const r = await x.s.get({ path: '/fixtureLogo.png', size: 'w92', fit: 'none' });
+        assert.deepStrictEqual([r.w, r.h], [20, 10]);
+        await rejectsCode(x.s.get({ path: '/missing.jpg', size: 'w342', fit: 'cover' }).catch(e => { throw Object.assign(e, { code: e.ipcCode }); }), /^not_found$/);
+        const prog = await x.s.get({ path: '/fixtureProgressive.jpg', size: 'w342', fit: 'cover' }).then(() => null, e => e);
+        assert.strictEqual(prog.ipcCode, 'upstream');
+        assert.ok(/unsupported/.test(prog.ipcDetail));
+        const huge = await x.s.get({ path: '/fixtureHuge.jpg', size: 'w342', fit: 'cover' }).then(() => null, e => e);
+        assert.strictEqual(huge.ipcCode, 'upstream');
+    });
+});

@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT
+# Pinned FFmpeg source for the cinedrive-playerd release build (ADR-0003, ADR-0006, docs/PLAYER.md §11).
+# Read by build.sh (sh `.`-sourced: KEY=value only). Changing any value needs a review of the
+# configure line (ffmpeg_configure.sh) and a new entry in docs/PLAYER.md §11.
+#
+# Provenance (2026-12-06): downloaded from FFMPEG_URL; the detached signature FFMPEG_URL.asc was
+# checked with gpg against https://ffmpeg.org/ffmpeg-devel.asc ("FFmpeg release signing key
+# <ffmpeg-devel@ffmpeg.org>", primary key fingerprint FFMPEG_KEY_FPR): "Good signature", made
+# 2026-12-04 20:53:25 UTC. The SHA-256 below was then recorded; build.sh checks only the SHA-256.
+FFMPEG_VERSION=5.1.11
+FFMPEG_URL=https://ffmpeg.org/releases/ffmpeg-5.1.11.tar.xz
+FFMPEG_SHA256=e64f1d22416723f672da97db6f962d04e778f1826e46992d7ae10314d09ec999
+FFMPEG_KEY_FPR=FCF986EA15E6E293A5644F10B4322F04D67658D8
+# Build userland: Ubuntu 18.04 = glibc 2.27, gcc 7.5 (MGU_COMPATIBILITY §1: the unit's glibc).
+BASE_IMAGE=ubuntu:18.04@sha256:152dc042452c496007f07ca9127571cb9c29697f42acbfad72324b2bb2e43c98
