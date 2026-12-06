@@ -61,12 +61,21 @@ function env(name) { const v = process.env[name]; if (!v) die(name + ' is not se
 
 async function tg(method, body) {
     const token = env('TELEGRAM_BOT_TOKEN');
-    let res;
-    try {
-        res = await fetch(TG + '/bot' + token + '/' + method, {
-            method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {})
-        });
-    } catch (e) { die('Telegram ' + method + ': network error'); }
+    let res = null;
+    // transient connect failures happen on CI runners; the error text is not printed (it holds the URL)
+    for (let i = 1; i <= 4 && !res; i++) {
+        try {
+            res = await fetch(TG + '/bot' + token + '/' + method, {
+                method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}),
+                signal: AbortSignal.timeout(15000)
+            });
+        } catch (e) {
+            const code = String((e && e.cause && e.cause.code) || (e && e.name) || 'error').replace(/[^A-Za-z0-9_]/g, '').slice(0, 40);
+            if (i === 4) die('Telegram ' + method + ': network error (' + code + ')');
+            console.log('Telegram ' + method + ': network error (' + code + '), retrying');
+            await new Promise(r => setTimeout(r, 3000));
+        }
+    }
     const data = await res.json().catch(() => null);
     if (!res.ok || !data || data.ok !== true) {
         // description is Telegram's own text (never contains the token); the URL is never printed
