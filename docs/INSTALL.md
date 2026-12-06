@@ -27,7 +27,7 @@ addresses or keys. You enter your own TMDB key, your own parser and your own Tor
 
 ### Установка
 
-1. После публикации первого релиза (пока его нет) в MGU Store добавьте источник **`usbkrapal/cinedrive`** в режиме **Releases** (раздел Releases
+1. В MGU Store добавьте источник **`usbkrapal/cinedrive`** в режиме **Releases** (раздел Releases
    репозитория на GitHub). Официальный источник Store не отключайте: из
    него приходят mgu-uplink, mgu-render и mgu-deploy.
 2. Установите **CINEDRIVE**. Store сам поставит сервис `cinedrive-d` и платформенные компоненты.
