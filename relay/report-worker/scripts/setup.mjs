@@ -119,17 +119,19 @@ const commands = {
     async smoke(url) {
         if (!/^https:\/\/[^/?#]+$/.test(url || '')) die('usage: smoke https://<worker>.<subdomain>.workers.dev');
         const endpoint = url + '/report';
+        let notConfigured = false;
         for (let i = 1; i <= 12; i++) {
             try {
                 const res = await fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
                 const data = await res.json().catch(() => null);
                 if (res.status === 400 && data && data.error === 'bad_schema') { console.log('relay answers: 400 bad_schema (as expected)'); return; }
-                if (res.status === 503 && data && data.error === 'not_configured') die('relay says not_configured: secrets or the REPORT_GATE binding missing');
+                // new secrets take a few seconds to reach every Cloudflare location: keep trying
+                notConfigured = res.status === 503 && !!data && data.error === 'not_configured';
                 console.log('attempt ' + i + ': HTTP ' + res.status + ', waiting');
             } catch (e) { console.log('attempt ' + i + ': not reachable yet, waiting'); }
             await new Promise(r => setTimeout(r, 10000));
         }
-        die('relay did not answer as expected');
+        die(notConfigured ? 'relay still says not_configured: secrets or the REPORT_GATE binding missing' : 'relay did not answer as expected');
     },
     async 'send-test'(chatFile) {
         if (!chatFile) die('usage: send-test CHAT_FILE');
