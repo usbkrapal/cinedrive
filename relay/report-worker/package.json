@@ -1,0 +1,17 @@
+{
+  "name": "cinedrive-report-relay",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "description": "Cloudflare Worker that forwards CINEDRIVE error reports to the owner's Telegram chat (ADR-0028). Not part of the car packages.",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/worker.test.mjs test/setup.test.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "4.169.1"
+  }
+}

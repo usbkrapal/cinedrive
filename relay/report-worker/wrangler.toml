@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT
+# CINEDRIVE report relay (README.md). Deployed as is by the deploy workflow. Secrets are not here:
+# TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are Worker secrets set with `wrangler secret put` (stdin).
+name = "cinedrive-report"
+main = "src/worker.js"
+compatibility_date = "2026-10-01"
+workers_dev = true
+preview_urls = false
+
+[vars]
+RL_PER_IP_HOUR = "5"
+RL_GLOBAL_DAY = "50"
+
+# Rate limits and de-duplication: one SQLite-backed Durable Object (src/ratelimit.js, class ReportGate).
+[[durable_objects.bindings]]
+name = "REPORT_GATE"
+class_name = "ReportGate"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ReportGate"]

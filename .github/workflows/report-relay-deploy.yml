@@ -1,0 +1,151 @@
+# SPDX-License-Identifier: MIT
+# Deploys the error-report relay (relay/report-worker, ADR-0028) to the owner's Cloudflare account and
+# points it at the owner's Telegram chat. Manual only. Secrets used: TELEGRAM_BOT_TOKEN,
+# CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID; optional REPO_VARIABLES_TOKEN (fine-grained PAT with
+# "Variables: read and write" on this repository) to set the repo variable CINEDRIVE_REPORT_URL, because
+# GITHUB_TOKEN has no permission for Actions variables. No step prints a token; the chat id is masked.
+# Before running: open the bot in Telegram from your own account and send /start (getUpdates keeps
+# updates for 24 hours); store that account's @username as the secret TELEGRAM_OWNER_USERNAME (a secret,
+# not a workflow input: inputs of a public repository's runs are visible to everyone). wrangler comes from
+# relay/report-worker/package-lock.json (exact versions + integrity), installed without lifecycle scripts
+# except esbuild's and workerd's own binary checks.
+name: report-relay-deploy
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: report-relay-deploy
+  cancel-in-progress: false
+
+env:
+  WRANGLER_VERSION: '4.169.1'
+  WORKER_NAME: cinedrive-report
+  WRANGLER_SEND_METRICS: 'false'
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: relay/report-worker
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Relay unit tests (no network)
+        run: node --test test/worker.test.mjs test/setup.test.mjs
+
+      - name: Secrets present
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set +x
+          missing=""
+          [ -n "$TELEGRAM_BOT_TOKEN" ] || missing="$missing TELEGRAM_BOT_TOKEN"
+          [ -n "$CLOUDFLARE_API_TOKEN" ] || missing="$missing CLOUDFLARE_API_TOKEN"
+          [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || missing="$missing CLOUDFLARE_ACCOUNT_ID"
+          if [ -n "$missing" ]; then echo "::error::repository secrets not set:$missing"; exit 1; fi
+          echo "::add-mask::$CLOUDFLARE_ACCOUNT_ID"
+
+      - name: Bot token works (getMe)
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: node scripts/setup.mjs check-token
+
+      - name: Owner chat (newest private /start from the given @username)
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_USERNAME: ${{ secrets.TELEGRAM_OWNER_USERNAME }}
+        run: node scripts/setup.mjs find-chat "$RUNNER_TEMP/chat_id" "$TG_USERNAME"
+
+      - name: Install wrangler ${{ env.WRANGLER_VERSION }} from the lockfile (no lifecycle scripts)
+        run: |
+          grep -q "\"wrangler\": \"$WRANGLER_VERSION\"" package.json || { echo "::error::package.json does not pin wrangler $WRANGLER_VERSION"; exit 1; }
+          npm ci --ignore-scripts --no-audit --no-fund
+          # only the two first-party binary checks wrangler needs; every other install script stays off
+          npm rebuild esbuild workerd
+          npx --no-install wrangler --version
+
+      # Durable Object ReportGate (rate limits, de-duplication) is created by the migration in
+      # wrangler.toml on the first deploy; later deploys reuse it.
+      - name: Deploy the Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --no-install wrangler deploy
+
+      # Only the Cloudflare credentials are in wrangler's environment; the bot token reaches wrangler on
+      # stdin only (read from a 0600 file in RUNNER_TEMP written by a step without wrangler).
+      - name: Bot token to a private temp file (never printed)
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: |
+          set +x
+          umask 077
+          printf '%s' "$TELEGRAM_BOT_TOKEN" > "$RUNNER_TEMP/bot_token"
+
+      - name: Worker secrets (stdin, never printed)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set +x
+          npx --no-install wrangler secret put TELEGRAM_BOT_TOKEN < "$RUNNER_TEMP/bot_token"
+          rm -f "$RUNNER_TEMP/bot_token"
+          tr -d '\n' < "$RUNNER_TEMP/chat_id" | npx --no-install wrangler secret put TELEGRAM_CHAT_ID
+
+      - name: Worker URL
+        id: url
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          url=$(node scripts/setup.mjs worker-url "$WORKER_NAME")
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "Relay URL: $url"
+
+      - name: Smoke test (POST {} must be refused with 400; nothing is sent to Telegram)
+        env:
+          RELAY_URL: ${{ steps.url.outputs.url }}
+        run: node scripts/setup.mjs smoke "$RELAY_URL"
+
+      - name: Test message to the chat
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: node scripts/setup.mjs send-test "$RUNNER_TEMP/chat_id"
+
+      - name: Repository variable CINEDRIVE_REPORT_URL
+        env:
+          GH_TOKEN: ${{ secrets.REPO_VARIABLES_TOKEN }}
+          RELAY_URL: ${{ steps.url.outputs.url }}
+        run: |
+          set +x
+          if [ -n "$GH_TOKEN" ] && gh variable set CINEDRIVE_REPORT_URL --repo "$GITHUB_REPOSITORY" --body "$RELAY_URL"; then
+            echo "CINEDRIVE_REPORT_URL set; the next release build will carry it"
+            how="set by this workflow"
+          else
+            echo "::warning::CINEDRIVE_REPORT_URL was not set (GITHUB_TOKEN cannot write Actions variables; REPO_VARIABLES_TOKEN missing or refused). Set it by hand: gh variable set CINEDRIVE_REPORT_URL --body \"$RELAY_URL\""
+            how="NOT set: run gh variable set CINEDRIVE_REPORT_URL --body \"$RELAY_URL\" (or Settings → Secrets and variables → Actions → Variables)"
+          fi
+          {
+            echo "### Report relay deployed"
+            echo ""
+            echo "- URL: \`$RELAY_URL\`"
+            echo "- Repository variable CINEDRIVE_REPORT_URL: $how"
+            echo "- A test message was sent to the chat."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove generated files
+        if: always()
+        run: rm -f "$RUNNER_TEMP/chat_id" "$RUNNER_TEMP/bot_token"

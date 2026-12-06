@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: MIT
+.dev.vars
+.wrangler/
+wrangler.deploy.toml
+node_modules/
