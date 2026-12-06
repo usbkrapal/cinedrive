@@ -37,7 +37,7 @@ function wizardScreen(app) {
         go(STEPS[Math.max(0, i - 1)]);
         return true;
     };
-    function kb(title, value, mode, fn, max) { app.open('keyboard', { title: title, value: value || '', mode: mode, maxLength: max || 2048, onDone: v => { fn(v); refresh(); } }); }
+    function kb(title, value, mode, fn, max) { app.open('keyboard', { title: title, value: value || '', mode: mode, maxLength: max || 2048, parkedOnly: true, onDone: v => { fn(v); refresh(); } }); }
     function saveThen(patch, next) {
         if (w.busy) return;
         if (app.drive.moving()) { app.toast(app.t('common.movingBlocked')); return; }
@@ -71,6 +71,7 @@ function wizardScreen(app) {
         if (s === 'ts') {
             if (!w.tsUrl) { go('prefs'); return; }
             if (!urlOk(w.tsUrl)) return;
+            if (!SM.tsUserOk(w.tsUser)) { app.toast(app.t('settings.ts.userColon'), 4000); return; }
             saveThen({ torrservers: [tsItem(w.tsUrl, w.tsUser, w.tsPass)] }, 'prefs');
             return;
         }

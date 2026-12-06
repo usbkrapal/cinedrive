@@ -1,10 +1,121 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Changelog
 
-All notable changes. Versions follow semver; the `0.x` line is experimental. **No version has been
-run on a car.** Every result below comes from a laptop (macOS, emulator) or Docker (linux/amd64).
+All notable changes. Versions follow semver; the `0.x` line is experimental. **No version is verified
+on a car end to end; 0.1.3 has not been run on a car at all.** Car observations of 0.1.1 and 0.1.2 are
+reported by a human and marked as such. Every test result below comes from a laptop (macOS, emulator)
+or Docker (linux/amd64).
+
+## 0.1.3 (experimental, not yet tagged)
+
+Fix round after the car test of 0.1.2 (BMW iDrive 7 MGU, reported by a human). **0.1.3 has not been run
+on a car.** Every result below comes from a laptop (macOS, emulator) or Docker (linux/amd64); the exact
+test counts are in the release run (see STATUS.md).
+
+What the car showed with 0.1.2 (reported by a human, not re-measured here): the catalogue, the parser
+and the TorrServer preload work. The service runs Node 8.16.2 with OpenSSL 1.1.1t. Core found no
+mgu-uplink lease file while names resolved through the system DNS (one earlier ETIMEOUT). player-ctl was
+connected and the park state read as parked. The owner also confirmed that the TorrServer address is
+`https`, and that the player, which speaks only http, cannot open it. This was reproduced on the desk
+with a real TorrServer. So the 0.1.2 DNS explanation was **not confirmed** for this car, and why 0.1.1
+failed is **unknown**.
+
+### Fixed
+
+- **https TorrServer plays through a loopback relay in Core** (ADR-0029). `cinedrive-playerd` opens only
+  plain http (`https_unsupported`, then `bad_url`, and the UI showed «Сервер ответил ошибкой» right after
+  «Открытие…»). For an https TorrServer Core now listens on `127.0.0.1` and gives the player a local
+  http URL with a random per-playback token and no credentials; TLS, trust, lease DNS and the TorrServer
+  `Authorization` header stay in Core. Plain-http TorrServers are unchanged. Only `GET`/`HEAD` and
+  `bytes=N-` ranges are forwarded; tokens expire and are limited in number; logs carry no URLs, paths,
+  tokens or headers. Desk-tested with the real TorrServer and the real player; **not tested on a car**.
+- **Launch errors stay visible** on the screen.
+- **Relay hardening** (ADR-0029, desk only). The relay token follows the monotonic clock, so a wall-clock
+  jump no longer ends a playing film. The token of the previous session lives 90 s after the next
+  `playback.prepare` succeeds (or until one more prepare), so the old session can still be read; a
+  TorrServer change or Core closing ends all tokens at once. Connections without a valid request are
+  closed after 10 s, at most 16 wait at a time. A response without `Content-Length` never goes out
+  chunked (the player refuses that): a 206 gets its length from `Content-Range`, other responses end
+  with the connection.
+- **Player hardening** (`native/player`, docs/PLAYER.md; desk and Docker with a FAKE MSDK only). A 206 that
+  closes before any body byte counts as a failed attempt and backs off (1/2/4/8/15 s); `reconnecting`
+  clears at the first body byte; the retry budget also bounds an attempt already started. The start-up
+  hardware probe has a 10 s watchdog (software caps, `hw.reason` `probe_timeout`; with a wedged driver
+  the sockets appear about 10 s after start). `hello`, `status` and the codec preflight show the current
+  capabilities: after hardware is disabled HEVC is refused as `unsupported_video_codec` and Core asks
+  `status` again on `sources.find`. An abandoned hardware session disables hardware (`hw_timeout`); with
+  two abandoned sessions still stuck, `playerd` exits with code 3 so that the supervisor restarts it.
+  A stop during a hardware open returns quietly. No data race on the info buffer.
+- **Drive safety** (ADR-0020 rev 4, `drive_safety.test.js`). Every parked-to-moving change reaches the
+  screens (the dedupe is reset on each gate flip, `park_gate.recheck()`, one throwing listener no longer
+  stops the others). Switching mode 3 off works at once and without Core (`app.driveOff`), and is sent
+  again when Core is back. Arming asks the live gate, not a stale reading. Search, Settings and
+  Diagnostics that were open when the car started refuse their actions. The player's off button moved
+  to the top bar.
+- **Dialogs block touch.** A tap beside a dialog (prepare, keyed-link consent, «Только звук» warning) no
+  longer presses what is behind it; the list behind stops scrolling.
+- **Touch across a screen rebuild.** A drag or tap in progress survives `host.refresh()` (the list no longer
+  snaps back to the focused row; a tap runs the handler captured at finger down). A vertical drag that
+  starts on a horizontal poster row scrolls the page.
+- **Player screen.** Error, `Error` and `Ended` events of the old session no longer stick on the new one
+  after an audio-track change or «Повторить» (the real player can send them after the `open` reply);
+  «Повторить» counts «Открываем снова… N с» and cancels on leaving; the stall and error states have a
+  short button row that fits the 1790 px layer; the opening watchdog is 16 s (above Core's 14 s
+  hand-off); after a Core restart an `expired` on «Повторить» searches the sources again from the
+  current position (the release may differ, the audio track is not carried over). The report screen
+  returns to idle on `expired`. The host error frame follows the language.
+- Fixes for **title length**, **a login containing a colon** and **preload of small files**.
+
+### Added
+
+- **Error reports with preview and consent** (ADR-0028, contract API 1.2.0, additive). «Сообщить
+  разработчику» composes a report in Core, shows its exact text, and sends it only after «Отправить».
+  The report goes through the owner's relay to Telegram; secrets, addresses, magnets and info-hashes are
+  masked (Core, then again in the relay). Reports that cannot be sent are kept and retried. The relay
+  address comes from the release build; a build without it has no reports. Only while parked. Not
+  tested on a car.
+- **Search and Settings while moving, for passengers only** (ADR-0020 revision 4). Search, the keyboard
+  and Settings open in motion only in «Видео в движении (для пассажиров)» when it is armed with a valid
+  consent. In «Пауза» and «Только звук» they stay blocked. The agreement gained point 5 and its version
+  went from 1 to 2: **a consent given in 0.1.2 is no longer valid; accept the agreement again** (parked).
+  Core repairs mode 3 to «Пауза» on load until then. Arming, the agreement and the first-run wizard stay
+  parked-only.
+- **Off stays off** (ADR-0020 revision 4). Switching mode 3 off survives a restart of the UI even when the
+  service could not save it: the app's data keeps a positive permission (`driveVideo`: allowed, mode,
+  consent), so lost data fails closed. Core also counts an off in memory when `config.json` cannot be
+  written, and still returns the error. After an unexpected app exit (the unit wipes the app's data) mode 3 is off until
+  the agreement is accepted again, parked. A keyboard covered by another screen closes when the car starts.
+- **One «Смотреть» button** on the details screen, with «Выбрать вручную» for the source list.
+- **Player waits, watchdogs and progress**: waiting for the player is bounded by timeouts and
+  watchdogs, and the new player `progress` event drives the progress display (details in docs/PLAYER.md).
+- **«‹ Назад»** button on screens; smoother lists.
+- Core `session.open` has a 5 s timeout and one reconnect.
+
+### Not changed or still open
+
+- **Known limits of the fixes above** (desk only): a UI restart after an off that neither Core nor the
+  app's own write could save (read-only file system, power cut) still brings Core's mode 3 back; the
+  safety fuzz does not cover UI restarts. A Core restart during an https film ends it (ADR-0029). If a
+  Core hangs while the prepare dialog is open, the dialog stays until the request times out. The Settings
+  parser and TorrServer row handlers capture their list, so a tap across a rebuild that changed the list
+  would write the older one. Two successful prepares in quick succession still end a session being read.
+- `dev/fake_player.js` sends the `open` reply before the events, while the real player's events of an old
+  session can arrive after the reply; it has not been aligned (TASKS REL-25).
+
+- The DNS path of 0.1.2 (ADR-0027) stays as a fallback: lease DNS when a lease exists, system DNS
+  otherwise. Whether the lease is readable by the service uids on the car is still unknown.
+- Why 0.1.1 failed on the car is unknown.
+
+### Versions and release notes
+
+- The version numbers in `package.json`, `app.json` and `mgu-repo.json` are still 0.1.2 in this tree;
+  the bump to 0.1.3 happens after the integration work finishes.
+- `BUILD_FLOOR` in `packages/core/clock_floor.js` must be moved to the release date (TASKS.md REL-13).
 
 ## 0.1.2 (experimental, not yet tagged)
+
+> **Update after the car test of 0.1.2:** the DNS explanation below was not confirmed for this car
+> (Core found no lease file and names resolved through the system DNS). See 0.1.3.
 
 Fix round after the first car test of 0.1.1 (BMW iDrive 7 MGU, reported by a human): TorrServer by IP
 address passed «Проверить», but TMDB (`api.themoviedb.org`) and a Jackett/JacRed parser by host name

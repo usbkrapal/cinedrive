@@ -10,6 +10,8 @@
 //     entered first when the scope remembers nothing); props.focusTrap keeps focus
 //     inside the last shown trap (a dialog).
 //   - Scroll-into-view: focusing a node inside scroll views scrolls them so it shows (with a margin).
+//     restore() (a rebuilt or returning screen) leaves the views the finger scrolled last (state.touched)
+//     where they are; the next real focus move inside them scrolls as usual.
 //   - Focus never triggers actions: only activate() (press / tap) calls a node's onPress.
 const { scrollBy } = require('./scene');
 
@@ -28,23 +30,37 @@ class FocusEngine {
         /** @type {Map<string, string>} scope key -> last focused node key */
         this.memory = new Map();
         this.listeners = [];
+        this._all = null;           // focusables, cached for one operation (_op)
+        this._restoring = false;    // inside restore(): no snap back to the focused node after a touch scroll
         if (this.opts.onChange) this.listeners.push(this.opts.onChange);
     }
     onChange(fn) { this.listeners.push(fn); }
 
-    /** Focusable, shown, enabled nodes in tree order (inside the active trap, if any). */
+    /**
+     * Focusable, shown, enabled nodes in tree order (inside the active trap, if any). One walk of the tree;
+     * within one focus operation (move, rotate, focus, ensure) the list is computed once (_all).
+     */
     focusables() {
-        const root = this.scene.root, out = [];
+        if (this._all) return this._all;
+        const root = this.scene.root;
+        let out = [], trap = null;
         if (!root) return out;
-        let trap = null;
-        root.walk(n => { if (n.props.focusTrap && n.isShown()) trap = n; });
-        const visit = n => {
+        const visit = (n, list, top) => {
             if (n.props.visible === false) return;
-            if (n.props.focusable && n.props.disabled !== true) out.push(n);
-            n.children.forEach(visit);
+            if (n !== top && n.props.focusTrap) trap = n;   // shown: every ancestor was visited
+            if (n.props.focusable && n.props.disabled !== true) list.push(n);
+            for (let i = 0; i < n.children.length; i++) visit(n.children[i], list, top);
         };
-        visit(trap || root);
+        visit(root, out, null);
+        if (root.props.focusTrap && !trap) trap = root;
+        if (trap && trap !== root) { const t = trap; out = []; visit(t, out, t); }
         return out;
+    }
+    /** Runs fn with the focusables list computed at most once (the tree does not change inside). */
+    _op(fn) {
+        if (this._all) return fn();
+        this._all = this.focusables();
+        try { return fn(); } finally { this._all = null; }
     }
     scopeOf(node) {
         const s = node.parent ? node.parent.closest(n => !!n.props.focusScope) : null;
@@ -69,18 +85,20 @@ class FocusEngine {
         const node = typeof target === 'string' ? this.scene.find(target) : target;
         if (!node || !node.props.focusable || !node.isShown() || node.props.disabled === true) return false;
         this.scene.layout();
-        const prev = this.current();
+        const prev = this._op(() => this.current());
         this.currentKey = node.key;
         this.lastReason = reason || 'api';
         this.memory.set(this.scopeOf(node), node.key);
         this.scrollIntoView(node);
         this.scene.setFocusTarget(node);
+        this._all = null;           // listeners may change the tree
         if (prev !== node) this.listeners.forEach(fn => { try { fn(node, prev, reason || 'api'); } catch (e) { if (this.opts.log) this.opts.log.warn('focus listener: ' + e.message); } });
         return true;
     }
 
     /** Focus stays valid: back to the remembered or preferred node, else the first focusable. */
-    ensure(preferredKey) {
+    ensure(preferredKey) { return this._op(() => this._ensure(preferredKey)); }
+    _ensure(preferredKey) {
         if (this.current()) { this.scene.setFocusTarget(this.current()); return true; }
         const all = this.focusables();
         if (!all.length) { this.currentKey = null; this.scene.setFocusTarget(null); return false; }
@@ -95,6 +113,9 @@ class FocusEngine {
         const d = DIRS[dir];
         if (!d) return false;
         this.scene.layout();
+        return this._op(() => this._move(d));
+    }
+    _move(d) {
         const cur = this.current();
         if (!cur) return this.ensure();
         const all = this.focusables(), scope = this.scopeOf(cur);
@@ -117,6 +138,9 @@ class FocusEngine {
     /** Knob: steps along the current scope; false at its end. */
     rotate(steps) {
         if (!steps) return false;
+        return this._op(() => this._rotate(steps));
+    }
+    _rotate(steps) {
         const cur = this.current();
         if (!cur) return this.ensure();
         const list = this.scopeList(this.scopeOf(cur));
@@ -125,11 +149,14 @@ class FocusEngine {
         return this.focus(list[j], 'rotate');
     }
 
-    /** Press / tap: runs the focused node's onPress. The only way focus leads to an action. */
-    activate(node) {
-        const n = node || this.current();
-        if (!n || n.props.disabled === true || typeof n.props.onPress !== 'function') return false;
-        try { n.props.onPress(n); } catch (e) { if (this.opts.log) this.opts.log.error('onPress ' + n.key + ': ' + (e && e.stack || e)); }
+    /**
+     * Press / tap: runs the focused node's onPress. The only way focus leads to an action.
+     * onPress: the handler to run instead of the node's own (a tap that outlived a rebuild, ui_host.js).
+     */
+    activate(node, onPress) {
+        const n = node || this.current(), fn = n && (onPress || n.props.onPress);
+        if (!n || n.props.disabled === true || typeof fn !== 'function') return false;
+        try { fn(n); } catch (e) { if (this.opts.log) this.opts.log.error('onPress ' + n.key + ': ' + (e && e.stack || e)); }
         return true;
     }
 
@@ -139,6 +166,8 @@ class FocusEngine {
         let moved = false;
         for (let sv = node.parent; sv; sv = sv.parent) {
             if (sv.kind !== 'scroll') continue;
+            if (this._restoring && sv.state.touched) continue;
+            sv.state.touched = false;
             const f = node.frame, v = sv.frame, horizontal = sv.props.direction !== 'y';
             const start = horizontal ? f.x - v.x : f.y - v.y, size = horizontal ? f.w : f.h, view = horizontal ? v.w : v.h;
             let delta = 0;
@@ -160,7 +189,8 @@ class FocusEngine {
         this.memory = new Map();
         this.currentKey = null;
         if (snap) Object.keys(snap.memory || {}).forEach(k => this.memory.set(k, snap.memory[k]));
-        return this.ensure(snap && snap.key);
+        this._restoring = true;
+        try { return this.ensure(snap && snap.key); } finally { this._restoring = false; }
     }
 }
 

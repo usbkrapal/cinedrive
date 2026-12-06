@@ -27,6 +27,18 @@ static int64_t now_ms(void)
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+int64_t cd_http_now_ms(void) { return now_ms(); }
+
+/* timeout_ms clipped to the session deadline (h->deadline, 0 none). */
+static int clip_ms(const cd_http *h, int timeout_ms)
+{
+    int64_t left;
+    if (!h->deadline) return timeout_ms;
+    left = h->deadline - now_ms();
+    if (left < 0) left = 0;
+    return left < timeout_ms ? (int)left : timeout_ms;
+}
+
 void cd_http_init(cd_http *h, volatile int *abort)
 {
     memset(h, 0, sizeof *h);
@@ -34,6 +46,7 @@ void cd_http_init(cd_http *h, volatile int *abort)
     h->size = -1;
     h->body_end = -1;
     h->connect_timeout_ms = 5000;
+    h->header_timeout_ms = 60000;
     h->idle_timeout_ms = 15000;
     h->dns_timeout_ms = 10000;
     h->abort = abort;
@@ -153,7 +166,7 @@ void cd_http_close(cd_http *h)
 /* Waits for `events` on fd in slices, honouring abort. Returns 1 ready, 0 timeout, <0 error. */
 static int wait_fd(cd_http *h, short events, int timeout_ms)
 {
-    int64_t deadline = now_ms() + timeout_ms;
+    int64_t deadline = now_ms() + clip_ms(h, timeout_ms);
     for (;;) {
         struct pollfd pfd;
         int64_t left = deadline - now_ms();
@@ -311,7 +324,8 @@ int cd_http_needs_dns(const char *host)
 static int do_connect(cd_http *h)
 {
     struct addrinfo *res = NULL, *ai;
-    int rc, budget = h->dns_timeout_ms;
+    int rc, budget = clip_ms(h, h->dns_timeout_ms);
+    h->why = "dns";
     if (cd_http_needs_dns(h->host)) {
         /* On the head unit the system resolver answers no internet names: ask the mgu-uplink
          * lease's DNS servers first (dns.h). No lease: the system resolver, as before. */
@@ -327,6 +341,7 @@ static int do_connect(cd_http *h)
                 sa.sin_family = AF_INET;
                 sa.sin_port = htons((uint16_t)atoi(h->port));
                 sa.sin_addr = ips[i];
+                h->why = "connect";
                 rc = connect_one(h, AF_INET, SOCK_STREAM, 0, (const struct sockaddr *)&sa, sizeof sa);
                 if (rc != CD_HTTP_E_NET) break;
             }
@@ -339,9 +354,11 @@ static int do_connect(cd_http *h)
             if (budget < 500) return CD_HTTP_E_NET;
         }
     }
+    if (budget <= 0) return CD_HTTP_E_NET;
     rc = cd_http_resolve(h->host, h->port, budget, h->abort, &res);
     if (rc != CD_HTTP_OK) return rc;
     rc = CD_HTTP_E_NET;
+    h->why = "connect";
     for (ai = res; ai; ai = ai->ai_next) {
         rc = connect_one(h, ai->ai_family, ai->ai_socktype, ai->ai_protocol, ai->ai_addr, ai->ai_addrlen);
         if (rc != CD_HTTP_E_NET) break;
@@ -367,8 +384,9 @@ static int send_all(cd_http *h, const char *s, size_t n)
     return CD_HTTP_OK;
 }
 
-/* Reads more bytes into buf (appending). Returns >0, 0 on close, <0 error. */
-static long fill(cd_http *h)
+/* Reads more bytes into buf (appending), waiting at most timeout_ms for them. Returns >0, 0 on
+ * close, <0 error (CD_HTTP_E_NET with h->why "stalled" on a timeout, "recv" on a socket error). */
+static long fill(cd_http *h, int timeout_ms)
 {
     for (;;) {
         ssize_t k;
@@ -378,10 +396,10 @@ static long fill(cd_http *h)
         if (k > 0) { h->blen += (size_t)k; return k; }
         if (k == 0) return 0;
         if (errno == EINTR) continue;
-        if (errno != EAGAIN && errno != EWOULDBLOCK) return CD_HTTP_E_NET;
-        r = wait_fd(h, POLLIN, h->idle_timeout_ms);
+        if (errno != EAGAIN && errno != EWOULDBLOCK) { h->why = "recv"; return CD_HTTP_E_NET; }
+        r = wait_fd(h, POLLIN, timeout_ms);
         if (r == CD_HTTP_E_ABORT) return r;
-        if (r <= 0) return CD_HTTP_E_NET; /* read stall */
+        if (r <= 0) { h->why = r == 0 ? "stalled" : "recv"; return CD_HTTP_E_NET; } /* read stall */
     }
 }
 
@@ -400,31 +418,44 @@ int cd_http_open(cd_http *h, int64_t off)
     int n, rc, status = 0, chunked = 0;
     int64_t clen = -1, cr_start = -1, cr_end = -1, cr_total = -1;
     char *hend, *line;
+    int64_t hdr_deadline;
     cd_http_close(h);
     h->body_end = -1;
     h->ranged = 0;
-    if ((rc = do_connect(h)) != CD_HTTP_OK) return rc;
+    h->status = 0;
+    if ((rc = do_connect(h)) != CD_HTTP_OK) { if (rc == CD_HTTP_E_ABORT) h->why = "aborted"; return rc; }
     n = snprintf(req, sizeof req,
                  "GET %s HTTP/1.1\r\nHost: %s\r\nRange: bytes=%lld-\r\nUser-Agent: cinedrive-playerd/0\r\n"
                  "Accept-Encoding: identity\r\nConnection: close\r\n%s%s%s\r\n",
                  h->path, h->hosthdr, (long long)off,
                  h->auth[0] ? "Authorization: Basic " : "", h->auth, h->auth[0] ? "\r\n" : "");
-    if (n < 0 || (size_t)n >= sizeof req) { cd_http_close(h); return CD_HTTP_E_URL; }
+    if (n < 0 || (size_t)n >= sizeof req) { cd_http_close(h); h->why = "url"; return CD_HTTP_E_URL; }
+    h->why = "send";
     rc = send_all(h, req, (size_t)n);
     cd_wipe(req, sizeof req); /* drop the auth copy (cd_wipe: not optimised away) */
-    if (rc != CD_HTTP_OK) { cd_http_close(h); return rc; }
-    /* Read the header block (bounded by buf). */
+    if (rc != CD_HTTP_OK) { cd_http_close(h); if (rc == CD_HTTP_E_ABORT) h->why = "aborted"; return rc; }
+    /* Read the header block (bounded by buf). The first header byte may take long: TorrServer
+     * answers a Range request only once the piece is there (header_timeout_ms, 60 s); once the
+     * header has started, the idle timeout (15 s) applies between bytes. */
+    hdr_deadline = now_ms() + h->header_timeout_ms;
     for (;;) {
         long k;
+        int64_t left;
         hend = memmem(h->buf, h->blen, "\r\n\r\n", 4);
         if (hend) break;
-        if (h->blen >= 16384) { cd_http_close(h); return CD_HTTP_E_PROTO; }
-        k = fill(h);
-        if (k <= 0) { cd_http_close(h); return k == CD_HTTP_E_ABORT ? (int)k : CD_HTTP_E_NET; }
+        if (h->blen >= 16384) { cd_http_close(h); h->why = "proto"; return CD_HTTP_E_PROTO; }
+        left = h->blen ? h->idle_timeout_ms : hdr_deadline - now_ms();
+        if (left < 0) left = 0;
+        k = fill(h, (int)left);
+        if (k == 0) h->why = "closed";
+        else if (k < 0 && h->why && strcmp(h->why, "stalled") == 0) h->why = "no_headers";
+        if (k <= 0) { cd_http_close(h); if (k == CD_HTTP_E_ABORT) h->why = "aborted"; return k == CD_HTTP_E_ABORT ? (int)k : CD_HTTP_E_NET; }
     }
     *hend = '\0';
     line = (char *)h->buf;
-    if (sscanf(line, "HTTP/1.%*d %d", &status) != 1) { cd_http_close(h); return CD_HTTP_E_PROTO; }
+    if (sscanf(line, "HTTP/1.%*d %d", &status) != 1) { cd_http_close(h); h->why = "proto"; return CD_HTTP_E_PROTO; }
+    h->status = status;
+    h->why = "http_status";
     line = strstr(line, "\r\n");
     while (line) {
         const char *v;
@@ -455,6 +486,7 @@ int cd_http_open(cd_http *h, int64_t off)
     if (status == 404 || status == 410) { cd_http_close(h); return CD_HTTP_E_GONE; }
     if (status == 416) { cd_http_close(h); return CD_HTTP_E_EOF; }
     if (status >= 500) { cd_http_close(h); return CD_HTTP_E_NET; }
+    h->why = "proto";
     if (chunked) { cd_http_close(h); return CD_HTTP_E_PROTO; }
     if (status == 206) {
         if (cr_start != off || cr_end < cr_start) { cd_http_close(h); return CD_HTTP_E_PROTO; }
@@ -470,13 +502,14 @@ int cd_http_open(cd_http *h, int64_t off)
         return CD_HTTP_E_PROTO;
     }
     h->pos = off;
+    h->why = NULL;
     return CD_HTTP_OK;
 }
 
 long cd_http_read(cd_http *h, uint8_t *dst, size_t n)
 {
     size_t avail;
-    if (h->fd < 0) return CD_HTTP_E_NET;
+    if (h->fd < 0) { h->why = "closed"; return CD_HTTP_E_NET; }
     if (h->body_end >= 0) {
         if (h->pos >= h->body_end) return 0;
         if ((int64_t)n > h->body_end - h->pos) n = (size_t)(h->body_end - h->pos);
@@ -484,8 +517,10 @@ long cd_http_read(cd_http *h, uint8_t *dst, size_t n)
     if (h->blen == h->boff) {
         long k;
         h->blen = h->boff = 0;
-        k = fill(h);
+        k = fill(h, h->idle_timeout_ms);
+        if (k == CD_HTTP_E_ABORT) h->why = "aborted";
         if (k < 0) return k;
+        if (k == 0 && h->body_end >= 0) h->why = "closed";
         if (k == 0) return h->body_end >= 0 ? CD_HTTP_E_NET : 0; /* closed early vs. end of body */
     }
     avail = h->blen - h->boff;

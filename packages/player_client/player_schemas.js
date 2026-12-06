@@ -61,6 +61,15 @@ const EVENTS = {
     audioFile: obj({ fileId: { type: 'int', min: 0, max: 4294967295 }, path: { type: 'string', max: 1024 }, startMs: { type: 'int', min: -10000, max: 864000000 }, final: opt({ type: 'bool' }) }),
     audioAppend: obj({ fileId: { type: 'int', min: 0, max: 4294967295 }, untilMs: { type: 'int', min: -10000, max: 864000000 }, closed: opt({ type: 'bool' }), final: opt({ type: 'bool' }) }),
     time: obj({ posMs: MEDIA_MS, durationMs: opt(MEDIA_MS), bufferedMs: opt(MEDIA_MS) }),
+    // 0.1.3 player (docs/PLAYER.md §7): what the player waits for, at most one per 500 ms; without
+    // this entry the event was dropped as unknown and screen_player's on('progress') never fired
+    progress: obj({
+        stage: { type: 'enum', values: ['connecting', 'reconnecting', 'buffering'] },
+        attempt: opt({ type: 'int', min: 1, max: 1000000 }),
+        waitedMs: opt({ type: 'int', min: 0, max: 864000000 }),
+        bytes: opt({ type: 'int', min: 0, max: Number.MAX_SAFE_INTEGER }),
+        percent: opt({ type: 'int', min: 0, max: 99 })
+    }),
     error: obj({ code: { type: 'string', max: 32 }, retriable: opt({ type: 'bool' }), detail: opt({ type: 'string', max: 200 }) })
 };
 

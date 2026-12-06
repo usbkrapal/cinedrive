@@ -193,6 +193,9 @@ function torrserverHandler(opts, state) {
                 const st = JSON.parse(JSON.stringify(e.status));
                 const step = state.stallStat ? steps[0] : steps[i];
                 st.preloaded_bytes = step[0]; st.preload_size = step[1]; st.stat = 2;
+                // like MatriX.152 with a file smaller than its preload size (seen in tests/e2e/real_chain):
+                // the preload ended early, preload_size still says the full size
+                if (state.smallFile) { st.preloaded_bytes = 8126464; st.preload_size = 33554432; st.stat = state.smallFile === 'preloading' ? 2 : 3; }
                 return send(res, 200, st);
             }
             if (ctx.query.preload !== undefined) { state.log.push('preload:' + h); return send(res, 200, ''); }

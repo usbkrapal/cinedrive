@@ -30,6 +30,12 @@ typedef struct {
     cd_vdec_cfg vdec;          /* decoder choice (MSDK / software), see vdec.h */
     const cd_caps *caps;       /* probed once at start by main.c */
     int idle_close_ms;         /* close the decoder (and its MSDK session) after video was off this long: 60000 */
+    int open_timeout_ms;       /* Resolving + Connecting cap: 120000, then error network */
+    int http_connect_ms;       /* HTTP timeouts, 0 = http.c defaults: connect 5000, first header 60000, */
+    int http_header_ms;        /*   idle between bytes 15000 */
+    int http_idle_ms;
+    int stop_timeout_ms;       /* bounded join of the session threads on stop: 3000, then abandoned */
+    int progress_ms;           /* minimum interval between `progress` events: 500 */
 } cd_config;
 
 void cd_config_defaults(cd_config *c);
@@ -39,6 +45,9 @@ typedef struct cd_player cd_player;
 /* Event sink: called with a complete JSON object line ("{...}\n", no seq) from any thread.
  * The sink must copy it and must not call back into the player. */
 typedef void (*cd_emit_fn)(void *ud, const char *line, int coalescable);
+/* coalescable kinds: a queued event of the same kind is replaced by a newer one */
+#define CD_COAL_TIME 1
+#define CD_COAL_PROGRESS 2
 
 cd_player *cd_player_new(const cd_config *cfg, cd_emit_fn emit, void *ud);
 void cd_player_free(cd_player *p);
@@ -77,6 +86,17 @@ void cd_player_status(cd_player *p, char *buf, size_t cap);
 /* Periodic tick from the control thread (~250 ms): time events, suspend timeout. */
 void cd_player_tick(cd_player *p, int suspend_timeout_ms);
 cd_state cd_player_state(cd_player *p);
+/* 1 after a stop whose session threads did not end within stop_timeout_ms: the player already
+ * reported Idle, is muted, and must be replaced (cd_player_new) and released (cd_player_release).
+ * cd_player_open on such a player returns "wedged" and does nothing. */
+int cd_player_wedged(cd_player *p);
+/* Gives a wedged player to its reaper thread: freed once the stuck threads end (maybe never). */
+void cd_player_release(cd_player *p);
+/* Abandoned (wedged) players whose threads have not ended yet. */
+int cd_player_abandoned(void);
+/* Decoder in use for ctl status: kind, flags.degraded and its reason (hw_timeout, hw_open,
+ * hw_failed or NULL). */
+void cd_player_decoder(cd_player *p, cd_dec_kind *kind, int *degraded, const char **reason);
 
 int64_t cd_now_ms(void);
 

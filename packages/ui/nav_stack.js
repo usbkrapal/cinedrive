@@ -9,6 +9,8 @@
 //
 // A screen is { id, build(ctx) -> root node, initialFocus?: key, onShow?(), onHide?(), onPop?() }:
 // onHide when covered or closed, onPop only when it leaves the stack (pop / reset / dropped past maxDepth).
+// A push whose mount throws is undone (the entry gets onPop, the screen below is mounted and shown again)
+// and the error goes to the caller: the stack never keeps a screen that has no tree.
 
 class NavStack {
     /**
@@ -36,10 +38,30 @@ class NavStack {
         }
         const entry = { screen: screen, root: null, focus: null };
         this.entries.push(entry);
-        this.mount(entry, 'push');
+        try { this.mount(entry, 'push'); } catch (e) {
+            // a screen that cannot be built or mounted never stays half-pushed: the previous screen comes
+            // back (mounted, focus restored, onShow) and the caller gets the error
+            this._unpush(entry);
+            throw e;
+        }
         this.focus.restore({ key: screen.initialFocus || null, memory: {} });
         if (screen.onShow) screen.onShow();
         return entry;
+    }
+
+    /** push() failed in mount: drops the entry (onPop for its cleanup) and remounts the one below. */
+    _unpush(entry) {
+        const i = this.entries.lastIndexOf(entry);
+        if (i >= 0) this.entries.splice(i, 1);
+        try { if (entry.screen.onPop) entry.screen.onPop(); } catch (e) { /* the mount error is the one reported */ }
+        const top = this.top();
+        if (!top) return;
+        try {
+            this.mount(top, 'pop');
+            this.focus.restore(top.focus);
+            top.focus = null;
+            if (top.screen.onShow) top.screen.onShow();
+        } catch (e) { /* the previous screen failing too: the caller still gets the first error */ }
     }
 
     /** Replaces the whole stack with one screen. */
@@ -61,6 +83,16 @@ class NavStack {
         this.focus.restore(top.focus);
         top.focus = null;
         if (top.screen.onShow) top.screen.onShow();
+        return true;
+    }
+
+    /** Closes one screen wherever it is: on top like pop(), covered without touching what is shown. Never the root. */
+    remove(screen) {
+        const entry = this.entryOf(screen), i = this.entries.lastIndexOf(entry);
+        if (i < 1) return false;
+        if (entry === this.top()) return this.pop();
+        this.entries.splice(i, 1);
+        if (screen.onPop) screen.onPop();
         return true;
     }
 

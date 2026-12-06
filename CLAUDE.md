@@ -45,7 +45,8 @@ Platform Adapter `mgu` / `emu` selected by `CINEDRIVE_PLATFORM` (ARCHITECTURE §
 - **Park gate fails closed** (ARCHITECTURE §9.5): video only with a fresh valid speed < 1 km/h and
   P where the selector exists; unknown = driving. Video while driving only in mode «Видео в движении
   (для пассажиров)» after the user's recorded consent and arming while parked (RideTube drive lock,
-  ADR-0020); otherwise fail-closed.
+  ADR-0020); otherwise fail-closed. Search, the keyboard and Settings in motion only under that same
+  condition (passengers, ADR-0020 rev 4); arming, the agreement and the first-run wizard are parked-only.
 - **No preset content**: no source URLs, server addresses, API keys, tokens or credentials in code,
   config, fixtures or docs. Defaults are empty (ADR-0007, ADR-0008). The one exception is the owner's
   TMDB key, which exists only in the GitHub secret `TMDB_API_KEY` and is injected into the cinedrive-d
@@ -142,8 +143,8 @@ must carry the same version. Agents never tag, push or publish.
 Desk end-to-end run (tests/e2e/README.md; MOCK servers, FIXTURE data, never a car):
 
 ```sh
-node tests/e2e/run.js --media FILE              # 19 steps, FAKE player, current Node (also inside npm test)
-sh tests/e2e/run_docker.sh [MEDIA]              # 19 steps, REAL release player, Node 8.16.2, ubuntu:18.04
+node tests/e2e/run.js --media FILE              # 20 steps, FAKE player, current Node (also inside npm test)
+sh tests/e2e/run_docker.sh [MEDIA]              # 20 steps, REAL release player, Node 8.16.2, ubuntu:18.04
 node tests/e2e/serve.js --media FILE --configure --write-env ENV && env $(cat ENV) node dev/emu.js --no-open --port 8092
 node dev/emu.js --fake-core [--fake-profile demo|empty]   # emulator with dev/fake_core.js + dev/fake_player.js
 ```
@@ -200,7 +201,7 @@ Emulator patches: put a module in `dev/emu_patches/*.js` exporting `apply(staged
 | [0015](docs/adr/0015-provider-client-details.md) | Provider client details: SourceResult extensions, redirects, torrent ownership, failover |
 | [0016](docs/adr/0016-provider-review-fixes.md) | Keyed torrent links need consent, foreign torrents never removed, Atmos is a flag, JacRed probe by header |
 | [0017](docs/adr/0017-player-poc-scope.md) | Player PoC scope and protocol deltas (incl. PoC-only Basic auth from URL userinfo) |
-| [0020](docs/adr/0020-driving-playback-setting.md) | Setting «Воспроизведение в движении»: Пауза (default) / Только звук / Видео в движении (для пассажиров) after consent, armed only while parked (RideTube model) |
+| [0020](docs/adr/0020-driving-playback-setting.md) | Setting «Воспроизведение в движении»: Пауза (default) / Только звук / Видео в движении (для пассажиров) after consent, armed only while parked (RideTube model); revision 4: Search, the keyboard and Settings in motion for passengers in that armed mode only |
 | [0021](docs/adr/0021-core-api-contract-v1.md) | Core API contract v1 (one table in `packages/core_api`), player session hand-off; `tmdb.key` is a legacy setting since 0.1.1 (ADR-0026), `diag.status` gained `tmdbKeySource`/`tmdbKeyError` without a contract bump |
 | [0022](docs/adr/0022-platform-adapter-details.md) | Platform Adapter: park gate freshness 2 s, selector rules, drive lock details, emu |
 | [0023](docs/adr/0023-player-release-0-1-0.md) | Player release 0.1.0: glibc 2.27 build, sessions, MSDK path, decode caps |
@@ -208,3 +209,5 @@ Emulator patches: put a module in `dev/emu_patches/*.js` exporting `apply(staged
 | [0025](docs/adr/0025-core-implementation-0-1-0.md) | Core 0.1.0: images decoded in Core, catalogue cache, selection, playback |
 | [0026](docs/adr/0026-built-in-tmdb-key.md) | Built-in TMDB key from the `TMDB_API_KEY` secret, only in cinedrive-d; wins over a stored key; no key item in Settings/wizard |
 | [0027](docs/adr/0027-uplink-lease-dns.md) | Core resolves names through the mgu-uplink lease DNS (`/run/mgu-uplink/lease.json`), system resolver without a lease; network failures keep their cause (contract API 1.1: `dns`, `cause`, `clockSuspect`, `diag.net`) |
+| [0028](docs/adr/0028-error-reports.md) | Error reports «Сообщить разработчику»: redacted in Core, shown in full in a preview, sent only on «Отправить» through the owner's relay (`relay/report-worker`) to Telegram; offline queue; no bot token in the packages |
+| [0029](docs/adr/0029-https-torrserver-proxy.md) | https TorrServer through a loopback relay in Core (`packages/core/stream_proxy.js`): the http-only player gets a tokenized 127.0.0.1 URL and no credentials; plain http is unchanged |

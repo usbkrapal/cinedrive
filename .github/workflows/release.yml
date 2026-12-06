@@ -67,9 +67,13 @@ jobs:
       # variable (never on a command line, never echoed). GitHub masks secret values in logs; build.py
       # fails when it is empty (no keyless release) and never prints it or the package contents.
       # Secrets do not change the token: this job keeps contents: read.
+      # ADR-0028: the error-report relay address comes from the repository VARIABLE (not a secret)
+      # CINEDRIVE_REPORT_URL, set by .github/workflows/report-relay-deploy.yml or by the maintainer.
+      # Empty: the release has no relay file and the app says «Отправка отчётов не настроена».
       - name: Tool package (with the built-in TMDB key)
         env:
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          CINEDRIVE_REPORT_URL: ${{ vars.CINEDRIVE_REPORT_URL }}
         run: |
           if [ -z "$TMDB_API_KEY" ]; then
             echo "::error::The repository secret TMDB_API_KEY is empty or missing: refusing a release without the built-in TMDB key (ADR-0026)"
@@ -77,6 +81,9 @@ jobs:
           fi
           out="$RUNNER_TEMP/out"
           mkdir -p "$out"
+          if [ -z "$CINEDRIVE_REPORT_URL" ]; then
+            echo "::warning::Repository variable CINEDRIVE_REPORT_URL is not set: this release cannot send error reports (ADR-0028)"
+          fi
           python3 release/build.py --out "$out" --native build/native --player build/player/cinedrive-playerd
       - name: App package (no key), catalog
         run: |

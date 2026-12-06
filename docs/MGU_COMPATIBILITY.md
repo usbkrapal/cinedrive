@@ -96,8 +96,10 @@ App Privacy 1.7.2. Treat this as unverified until someone reads it from the car 
     (`RT/.../systemd/jap-ridetube-d.service`, comment above `ExecStart`). VERIFIED.
   - Node 8 TLS cannot skip only the certificate's date check (`RT/native/jap-ridetube-d/README.md`,
     "Security notes"). VERIFIED.
-- The OpenSSL version and TLS 1.3 support of the system Node: **UNKNOWN**. This matters for
-  user-configured HTTPS parsers and TMDB. Test on the car.
+- The OpenSSL version of the service's Node: **VERIFIED (on-car, reported by a human, 0.1.2, one unit)**:
+  Node 8.16.2 with OpenSSL 1.1.1t. TLS 1.3 support of that build is not recorded here (Node 8 with
+  OpenSSL 1.1.1 may have it, but nothing was measured): **UNKNOWN**. TMDB, the parser and the TorrServer
+  preload worked over the car's network with 0.1.2 (human report).
 
 ### 2.2 Shipping a newer runtime: yes, as a Store tool
 
@@ -464,6 +466,13 @@ come from mgu-deploy, which we do not have. Notes:
     **Car status:** the root cause is INFERRED from the README and the symptom; CINEDRIVE has not
     measured the lease or the resolver on a car, and the 0.1.2 fix is UNVERIFIED ON CAR. Also
     unverified: that uids 3941 and 3942 can read the lease file and send UDP to its DNS servers.
+    **Car follow-up with 0.1.2 (human report, one unit):** Core found **no** mgu-uplink lease file, and
+    host names resolved through the system DNS (one earlier ETIMEOUT). So the explanation above was **not
+    confirmed** for this car, and **why 0.1.1 failed is UNKNOWN**. Whether the file exists only while the
+    uplink is online, or is somewhere else, or is unreadable for uids 3941/3942, is UNKNOWN.
+    **https TorrServer (owner-confirmed on the car, human report):** the owner's TorrServer address is
+    `https`. `cinedrive-playerd` speaks only plain http, so 0.1.3 relays https through Core on loopback
+    (ADR-0029); this is desk-tested only and **UNVERIFIED ON CAR**.
   - **UNKNOWN:** whether the uplink is needed at all when the car is on the user's home Wi-Fi via the
     Store's uplink, versus a LAN-only TorrServer. The head unit has **no internet route of its own**;
     BMW traffic goes through the TCB (`IA/README.md` §4.7).

@@ -7,7 +7,10 @@
 //   gate.isParked()          // true only with a fresh valid speed < 1 km/h and P where reported
 //   gate.reason()            // why not: 'no_speed' | 'invalid_speed' | 'stale_speed' | 'moving' | ...
 //   const off = gate.onChange((parked, reason) => ...);  // on every flip, incl. a reading going stale
+//   gate.recheck()           // evaluates now (no wait for the tick), notifies a flip, returns isParked()
 //   gate.stop();
+// isParked() is never true before the listeners were told 'parked': so whoever saw parked always gets the
+// next 'moving' notification (the gate notifies flips only).
 //
 // Rule (UNVERIFIED ON CAR; signal names and scales are VERIFIED code facts from the references):
 // - speed = Vehicle2.statusCarSpeed2.speedVehicleCentreOfGravity * 0.015625 km/h; raw 65535 = invalid;
@@ -218,8 +221,9 @@ function start(signals, opts) {
     return {
         isParked() {
             if (stopped) return false;
-            try { return evaluate(st, now(), o).parked; } catch (e) { return false; }
+            try { return last.parked && evaluate(st, now(), o).parked; } catch (e) { return false; }
         },
+        recheck() { recompute(); return this.isParked(); },
         reason() {
             if (stopped) return 'stopped';
             try { return evaluate(st, now(), o).reason; } catch (e) { return 'error'; }

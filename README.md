@@ -9,14 +9,18 @@ BMW iDrive 7 (головное устройство MGU). Без браузер�
 через протокол рендерера mgu-render, видео декодирует отдельный нативный плеер.
 
 Что умеет: каталог TMDB (главная, фильмы, сериалы, мультфильмы, аниме), поиск с экранной клавиатурой,
-карточка с актёрами, сезонами и сериями, поиск раздач через ваш парсер, просмотр через ваш
-TorrServer во встроенном плеере, «Продолжить», закладки и история, настройки, режим движения.
+карточка с актёрами, сезонами и сериями, поиск раздач через ваш парсер (кнопка «Смотреть», «Выбрать вручную»), просмотр через ваш
+TorrServer (http или https) во встроенном плеере, «Продолжить», закладки и история, настройки, режим
+движения, отправка отчёта об ошибке разработчику («Сообщить разработчику»: сначала предпросмотр, отправка
+только после вашего «Отправить»).
 
-### Статус: экспериментальная версия 0.1.2
+### Статус: экспериментальная версия 0.1.3 (в разработке)
 
-> **Версия 0.1.2 на автомобиле не проверена.** При первой поездке с 0.1.1 имена TMDB и парсеров не
-> находились (у mgu-uplink нет DNS); 0.1.2 ищет имена через DNS mgu-uplink, но это ещё предстоит
-> проверить на машине. Остальное тоже: версия собрана и проверена только на компьютере
+> **Версия 0.1.3 на автомобиле не проверена.** По сообщению владельца, на 0.1.2 в машине работают каталог,
+> парсер и предзагрузка TorrServer, но адрес TorrServer — https, а плеер умеет только http. В 0.1.3 https
+> идёт через ретранслятор в Core (проверено на компьютере с настоящим TorrServer, на машине — нет).
+> Объяснение про DNS из 0.1.2 для этой машины не подтвердилось, почему не работала 0.1.1 — неизвестно.
+> Остальное тоже: версия собрана и проверена только на компьютере
 > (эмулятор, Docker, тестовые серверы-заглушки). Как она поведёт себя на головном устройстве —
 > датчики стоянки, звук через динамики, аппаратное декодирование, сеть, установка через Store —
 > никто ещё не измерял. Всё, что зависит от машины, написано по документации платформы и при
@@ -62,6 +66,9 @@ TorrServer во встроенном плеере, «Продолжить», з�
   остановке и не включается на ходу (как блокировка в RideTube). Отменить согласие или выключить
   режим можно в любой момент.
 
+В режиме для пассажиров поиск и настройки доступны и на ходу; в «Пауза» и «Только звук» на ходу они закрыты.
+С 0.1.3 текст соглашения новый (версия 2): согласие, данное в 0.1.2, нужно принять заново (на стоянке).
+
 Если скорость или положение селектора неизвестны или устарели, приложение считает, что машина едет.
 Водитель не должен смотреть видео во время движения; соблюдайте правила дорожного движения. Как эти
 сигналы ведут себя в реальной машине, **не проверено**.
@@ -95,14 +102,18 @@ unit). No browser, Chromium, WebView or HTML: the UI is drawn through the mgu-re
 and video is decoded by a separate native player.
 
 It offers a TMDB catalogue (home, movies, series, cartoons, anime), search with an on-screen keyboard,
-details with cast, seasons and episodes, source search through your parser, playback through your
-TorrServer in the built-in player, continue watching, bookmarks, history, settings and a driving mode.
+details with cast, seasons and episodes, source search through your parser (one «Смотреть» button, «Выбрать
+вручную»), playback through your TorrServer (http or https) in the built-in player, continue watching,
+bookmarks, history, settings, a driving mode, and error reports to the developer (preview first; sent only
+after you press «Отправить»).
 
-### Status: experimental 0.1.2
+### Status: experimental 0.1.3 (in development)
 
-> **0.1.2 has not been run on a car.** The first car test of 0.1.1 showed that TMDB and parser host
-> names did not resolve (mgu-uplink has no DNS); 0.1.2 resolves names through the uplink lease DNS,
-> which still has to be checked on the car. Everything else is unverified too: the code was built and tested only on a laptop (emulator,
+> **0.1.3 has not been run on a car.** The owner reported that with 0.1.2 the catalogue, the parser and
+> the TorrServer preload work on the car, but the TorrServer address is https and the player speaks only
+> http. 0.1.3 relays https through Core (desk-tested with a real TorrServer, not on the car). The 0.1.2
+> DNS explanation was not confirmed for this car, and why 0.1.1 failed is unknown.
+> Everything else is unverified too: the code was built and tested only on a laptop (emulator,
 > Docker, mock servers). Its behaviour on the head unit (park signals, car audio, hardware decoding,
 > network, Store install) has not been measured. Everything car-specific is written to the
 > documented platform facts and fails safe (no picture, software decode, an error message). Install
@@ -147,6 +158,9 @@ some labels in Russian):
 - **Video while driving (for passengers)**: only after you read and accept the agreement (the consent
   page opens only while parked). The mode arms at the next stop and never while moving (like the
   RideTube drive lock). You can revoke the consent or switch the mode off at any time.
+
+In the passenger mode Search and Settings also work while moving; in Pause and Audio only they stay blocked.
+Since 0.1.3 the agreement has a new version (2): a consent given in 0.1.2 must be accepted again (parked).
 
 Unknown or stale speed or gear selector values count as driving. The driver must not watch video while
 driving; obey traffic law. How these signals behave in a real car is **not verified**.

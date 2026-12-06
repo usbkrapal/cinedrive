@@ -22,6 +22,7 @@ function python() { const r = cp.spawnSync('python3', ['--version'], { encoding:
 function py(args, env) {
     const e = Object.assign({}, process.env);
     delete e.TMDB_API_KEY;
+    delete e.CINEDRIVE_REPORT_URL;
     return cp.spawnSync('python3', args, { cwd: ROOT, encoding: 'utf8', env: Object.assign(e, env || {}) });
 }
 // a per-run FIXTURE stand-in for the owner's TMDB v3 key (32 hex characters, generated, never written down)
@@ -182,6 +183,8 @@ describe('release/build.py tool package (FIXTURE native placeholders)', function
         assert.deepStrictEqual(p.incomplete, ['cinedrive-playerd', 'native', 'tmdb-key']);
         assert.deepStrictEqual(p.tmdbKey, { present: false });
         assert.ok(!byName[KEY_FILE], 'no key file without TMDB_API_KEY');
+        assert.deepStrictEqual(p.reportRelay, { present: false });
+        assert.ok(!byName['files/services/cinedrive-core/report_relay.json'], 'no relay file without CINEDRIVE_REPORT_URL');
         assert.strictEqual(p.identitySha256, sha(fs.readFileSync(path.join(ROOT, 'services/supervisor/identity.json'))));
     });
     it('publish.py prepare refuses it; --dry-run prepares a marked schema-2 catalog', () => {
@@ -285,6 +288,39 @@ describe('release/build.py tool package (FIXTURE native placeholders)', function
             const { loadBuiltinTmdbKey } = require('../packages/core/builtin_tmdb_key');
             assert.deepStrictEqual(loadBuiltinTmdbKey({ file: path.join(tmpd, 'k.json'), env: {} }), { key: key, origin: 'package', error: null });
         } finally { rmrf(tmpd); }
+    });
+    it('ADR-0028: CINEDRIVE_REPORT_URL becomes report_relay.json in the tool package only; Core reads it; bad values fail', function () {
+        this.timeout(60000);
+        const url = 'https://relay-fixture.fake.invalid/', out = path.join(dir, 'relay');
+        let r = py(['release/build.py', '--out', out, '--fake-native', '--dry-run'], { CINEDRIVE_REPORT_URL: url });
+        assert.strictEqual(r.status, 0, r.stderr);
+        const tool = untgz(fs.readFileSync(path.join(out, ID.toolId + '@' + PKG.version + '.tgz')));
+        const name = 'files/services/cinedrive-core/report_relay.json';
+        const entry = tool.filter(e => e.name === name)[0];
+        assert.ok(entry, 'relay file present');
+        assert.deepStrictEqual(JSON.parse(entry.data.toString('utf8')), { schema: 1, url: 'https://relay-fixture.fake.invalid' });
+        assert.strictEqual(entry.mode, 0o644);
+        assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(out, 'tool-provenance.json'), 'utf8')).reportRelay, { present: true });
+        const tmpd = mkdtemp('cd-relayfile-');
+        try {
+            fs.writeFileSync(path.join(tmpd, 'r.json'), entry.data);
+            const { loadReportRelay } = require('../packages/core/report_relay');
+            assert.deepStrictEqual(loadReportRelay({ file: path.join(tmpd, 'r.json'), env: {} }), { url: 'https://relay-fixture.fake.invalid', origin: 'package', error: null });
+        } finally { rmrf(tmpd); }
+        const out2 = path.join(dir, 'relay2');
+        r = py(['release/build.py', '--out', out2, '--fake-native', '--dry-run'], { CINEDRIVE_REPORT_URL: 'https://relay-fixture.fake.invalid/report' });
+        assert.strictEqual(r.status, 0, r.stderr);
+        const tool2 = untgz(fs.readFileSync(path.join(out2, ID.toolId + '@' + PKG.version + '.tgz')));
+        assert.deepStrictEqual(JSON.parse(tool2.filter(e => e.name === name)[0].data.toString('utf8')), { schema: 1, url: 'https://relay-fixture.fake.invalid' }, 'a /report path is removed');
+        ['http://relay-fixture.fake.invalid', 'https://u:p@relay-fixture.fake.invalid', 'https://relay-fixture.fake.invalid/base', 'https://relay-fixture.fake.invalid/x/report', 'https://relay-fixture.fake.invalid/?k=1', 'https://relay-fixture.fake.invalid/#x'].forEach((bad, i) => {
+            r = py(['release/build.py', '--out', path.join(dir, 'relaybad' + i), '--fake-native', '--dry-run'], { CINEDRIVE_REPORT_URL: bad });
+            assert.ok(r.status !== 0 && /CINEDRIVE_REPORT_URL must be an https URL/.test(r.stderr), bad + ': ' + r.stderr);
+        });
+    });
+    it('ADR-0028: release.yml passes the repository variable (vars, not secrets) CINEDRIVE_REPORT_URL to the tool build', () => {
+        const wf = fs.readFileSync(path.join(ROOT, '.github/workflows/release.yml'), 'utf8');
+        assert.ok(/CINEDRIVE_REPORT_URL: \$\{\{ vars\.CINEDRIVE_REPORT_URL \}\}/.test(wf));
+        assert.ok(!/secrets\.CINEDRIVE_REPORT_URL/.test(wf));
     });
     it('ADR-0026: a release build (no --dry-run) fails without TMDB_API_KEY or with a malformed one, before building, without echoing it', () => {
         const out = path.join(dir, 'nokey');

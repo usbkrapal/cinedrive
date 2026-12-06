@@ -20,6 +20,8 @@
 //   current one, and vehicleAllowsVideoInMotion() is not false ('unknown' does not block, ADR-0020).
 // - Arming happens only while the gate says parked: switching mode 3 on while moving keeps the picture
 //   off until the next stop, where the lock arms itself and persists vimArmed = true.
+// - opts.isParked (live gate read) is asked again at the moment of arming: a cached "parked" whose speed
+//   reading went stale since never arms.
 // - Switching off, revoking consent or a consent version bump disarm at once, even while moving.
 // - The persisted armed state is trusted only on the first update() that carries all three keys (the
 //   full settings.get snapshot at start / restart while moving), whatever partial updates came before;
@@ -63,6 +65,7 @@ function create(opts) {
     const persist = typeof opts.persist === 'function' ? opts.persist : null;
     const vim = typeof opts.vim === 'function' ? opts.vim : () => 'unknown';
     const log = opts.log || null;
+    const live = typeof opts.isParked === 'function' ? opts.isParked : () => true;
     const listeners = [];
     const s = { mode: 'pause', consentOk: false, armed: false, parked: false, initialized: false, userDisarmed: false };
     let consentKey = 'null';
@@ -95,9 +98,12 @@ function create(opts) {
 
     function eligible() { return s.mode === 'videoForPassengers' && s.consentOk; }
 
+    /** Parked for arming: the last gate state and, where given, the live gate. */
+    function parkedNow() { try { return s.parked && live() === true; } catch (e) { return false; } }
+
     /** Arm if eligible and parked; returns the persist promise (or null). */
     function maybeArm() {
-        if (!s.armed && !s.userDisarmed && s.parked && eligible()) {
+        if (!s.armed && !s.userDisarmed && eligible() && parkedNow()) {
             s.armed = true;
             return write(true);
         }
@@ -131,7 +137,7 @@ function create(opts) {
                 if (!stored) s.armed = false;
                 else if (!s.armed) {
                     if (s.userDisarmed) { warn('vimArmed after an explicit off: refused'); pending = write(false); }
-                    else if (first || s.parked) s.armed = true;   // restart while moving keeps the parked "yes"
+                    else if (first || parkedNow()) s.armed = true;   // restart while moving keeps the parked "yes"
                     else if (!s.initialized) { /* before the full snapshot: neither trusted nor written back */ }
                     else { warn('vimArmed set while not parked: refused'); pending = write(false); }
                 }

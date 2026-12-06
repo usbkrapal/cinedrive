@@ -47,7 +47,8 @@ describe('screen snapshots (FAKE Core, 1920x720, app area 108,82 1790x638)', fun
     it('Details of a movie', async () => {
         reset(); h.app.open('details', { tmdbType: 'movie', tmdbId: 900002 });
         await shot('details_movie');
-        assert.ok(h.find('det:watch') && h.find('det:sources') && h.find('det:bookmark'));
+        assert.ok(h.find('det:watch') && h.find('det:bookmark'));
+        assert.ok(!h.find('det:sources'), 'one way to the sources: Смотреть (0.1.3)');
     });
     it('Details of a series: seasons and episodes', async () => {
         reset(); h.app.open('details', { tmdbType: 'tv', tmdbId: 950001 });
@@ -98,6 +99,14 @@ describe('screen snapshots (FAKE Core, 1920x720, app area 108,82 1790x638)', fun
         reset(); h.app.open('consent', { onAccept() {} });
         await shot('consent');
         assert.strictEqual(h.host.focus.currentKey, 'consent:cancelTop', 'never pre-focused on accept');
+    });
+    it('Report preview «Отчёт разработчику» (ADR-0028): header with «← Назад», Отправить / Отмена, the body in blocks', async () => {
+        reset(); h.app.openReport({ kind: 'error', origin: 'sources', error: { code: 'sources.playFailed:player_down', title: 'FIXTURE movie', message: 'Не удалось запустить', at: 1700000000000 } });
+        await h.settle();
+        await shot('report_preview');
+        assert.strictEqual(h.host.focus.currentKey, 'rep:b0', 'focus on the content, never on «Отправить»');
+        ['hdr:back', 'rep:send', 'rep:cancel', 'rep:status', 'rep:summary'].forEach(k => assert.ok(h.find(k), k));
+        h.host.focus.focusables().forEach(n => assert.ok(n.frame.h >= 88 || /^rail:/.test(n.key), n.key + ' ' + n.frame.h));
     });
     it('touch targets are at least 88 px tall on every screen above (rail items: touch.compactMin, contiguous)', () => {
         reset(); h.clk.advance(1);

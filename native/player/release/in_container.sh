@@ -39,7 +39,7 @@ echo "== link"
 $CC $LDFLAGS -o obj/cinedrive-playerd obj/*.o $LIBS
 
 echo "== unit tests (gcc 7.5 / glibc 2.27)"
-for t in state json adts mgvf http_url dns; do
+for t in state json adts mgvf http_url dns net_timeouts; do
     # shellcheck disable=SC2086
     $CC $CFLAGS -o "obj/test_$t" "test/test_$t.c" obj/state.o obj/json.o obj/adts.o obj/mgvf.o obj/http.o obj/dns.o obj/source.o obj/log.o -lm -lpthread
     "obj/test_$t"

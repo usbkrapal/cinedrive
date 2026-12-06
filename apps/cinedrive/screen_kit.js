@@ -8,7 +8,7 @@
 const ui = require('../../packages/ui');
 
 const RAIL = ['home', 'search', 'movies', 'series', 'cartoons', 'anime', 'library', 'settings'];
-const RAIL_LOCKED_MOVING = ['search', 'settings'];     // ADR-0020: no search, keyboard or settings in motion
+const RAIL_LOCKED_MOVING = ['search', 'settings'];     // ADR-0020: no search, keyboard or settings in motion (rev 4: unless mode 3 is armed)
 // Browse / Search grids stop at 10 pages (200 cards): the scene and the focus graph stay bounded on the head unit.
 const MAX_GRID_PAGES = 10;
 // Selected section (rail, Settings categories): a fill that is itself a non-text cue of >= 3:1 against the
@@ -56,20 +56,29 @@ function sectionOf(ctx, screen) {
 
 /** Shows a short message at the bottom of the current screen for ms (default 2.5 s). */
 function toast(host, text, ms) {
-    const n = host.scene.find('toast'), label = host.scene.find('toast:label');
-    if (!n || !label) return;
-    label.set({ text: String(text) });
-    n.set({ visible: true });
+    // The message lives on the host, not only on the scene node: a rebuild that comes right after (the
+    // prepare dialog closing, a refreshSoon) re-creates the node from frame(), which reads this state, so
+    // the message survives it. 0.1.2 lost every toast raised together with a refresh (car test: the
+    // «Открытие…» dialog closed with no visible error).
     host._toastToken = (host._toastToken || 0) + 1;
     const token = host._toastToken;
-    host.later(ms || 2500, () => { if (host._toastToken === token && host.scene.find('toast') === n) n.set({ visible: false }); });
+    host._toast = { text: String(text), token: token };
+    const n = host.scene.find('toast'), label = host.scene.find('toast:label');
+    if (n && label) { label.set({ text: String(text) }); n.set({ visible: true }); }
+    host.later(ms || 2500, () => {
+        if (host._toastToken !== token) return;
+        host._toast = null;
+        const m = host.scene.find('toast');
+        if (m) m.set({ visible: false });
+        host.invalidate();
+    });
     host.invalidate();
 }
 
 function rail(ctx, selected) {
     const t = ctx.theme, app = ctx.app, r = railMetrics(ctx);
     const sv = ui.ScrollView({ key: 'rail', direction: 'y', width: railWidth(ctx), background: t.colors.surface, padding: [r.padY, r.padX], gap: 0, align: 'stretch', focusScope: 'rail', focusDefault: 'rail:' + (selected || 'home') });
-    const moving = !!(app.drive && app.drive.moving());
+    const moving = !!(app.drive && app.drive.restricted());   // ADR-0020 rev 4: open for passengers when mode 3 is armed
     RAIL.forEach(id => {
         const on = id === selected, locked = moving && RAIL_LOCKED_MOVING.indexOf(id) >= 0;
         // selected: SELECTED fill (>= 3:1 non-text cue), bold white label (fill + weight, never colour alone; docs/DESIGN.md §7).
@@ -78,7 +87,7 @@ function rail(ctx, selected) {
             key: 'rail:' + id, variant: 'rail', height: r.itemH, minHeight: r.itemH, padding: [0, r.padIn], justify: 'start',
             background: on ? SELECTED.fill : undefined, focusBackground: on ? SELECTED.focusFill : undefined,
             onPress: () => {
-                if (RAIL_LOCKED_MOVING.indexOf(id) >= 0 && app.drive.moving()) { toast(ctx.host, app.t('toast.moving')); return; }
+                if (RAIL_LOCKED_MOVING.indexOf(id) >= 0 && app.drive.restricted()) { toast(ctx.host, app.t('toast.moving')); return; }
                 app.openSection(id);
             }
         }, t);
@@ -105,8 +114,9 @@ function frame(ctx, railId, main, layers) {
     if (railId !== null) body.add(rail(ctx, railId));
     body.add(col);
     root.add(body);
-    const pill = ui.Row({ key: 'toast', visible: false, alignX: 'center', alignY: 'end', padding: [t.space(2), t.space(4)], background: t.colors.surfaceHigh, radius: t.radius.pill, border: { width: 2, color: t.colors.outline } });
-    pill.add(ui.Text({ key: 'toast:label', text: ' ', style: t.type.secondary, color: t.colors.text }));
+    const ts = app && app.host && app.host._toast;
+    const pill = ui.Row({ key: 'toast', visible: !!ts, alignX: 'center', alignY: 'end', padding: [t.space(2), t.space(4)], background: t.colors.surfaceHigh, radius: t.radius.pill, border: { width: 2, color: t.colors.outline } });
+    pill.add(ui.Text({ key: 'toast:label', text: ts ? ts.text : ' ', style: t.type.secondary, color: t.colors.text }));
     root.add(ui.Stack({ key: 'toast-layer', fill: true, padding: [0, 0, t.space(4), railId !== null ? railWidth(ctx) : 0] }).add(pill));
     (layers || []).forEach(l => { if (l) root.add(l); });
     return root;
@@ -239,6 +249,44 @@ function button(ctx, props) {
     return ui.Button(p, t);
 }
 
+/**
+ * «← Назад» of a nested screen (Details, Person, Sources, Files, the Settings editors, Diagnostics, the
+ * report preview): the same as the HMI's back, for touch and for the knob. Touch target height
+ * (touch.minTarget); never on the rail sections (their back is the rail) or the player (pl:back).
+ */
+function backButton(ctx, key) {
+    const t = ctx.theme, app = ctx.app;
+    return ui.Button({ key: key || 'hdr:back', label: app.t('common.backArrow'), variant: 'secondary', minHeight: t.touch.minTarget, padding: [0, t.space(3)], onPress: () => app.host.back('button') }, t);
+}
+/** Header row of a nested screen: «← Назад», the title (optional), then extra nodes (buttons). */
+function header(ctx, key, title, extras, opts) {
+    const t = ctx.theme, o = opts || {};
+    const r = ui.Row({ key: key, gap: o.gap != null ? o.gap : t.space(3), align: 'center' });
+    r.add(backButton(ctx));
+    if (title) r.add(heading(ctx, key + ':title', title, o.style));
+    (extras || []).forEach(n => { if (n) r.add(n); });
+    // a long title (Sources: «Источники: <title> · SxEy») gives way to the back button and the
+    // extras and is ellipsized to what is left of the row (layout shrink), instead of running past it
+    r.children.forEach(c => { if (c.kind === 'text' && c.props.shrink == null) c.props.shrink = 1; });
+    return r;
+}
+
+/**
+ * «Сообщить разработчику» (ADR-0028) is offered only when Core has the report command (caps 'report',
+ * API 1.2), Core is up and the car is parked (the UI's park gate; Core does not read vehicle signals).
+ */
+function canReport(app) {
+    if (!app || !app.core || !app.core.up || (app.drive && app.drive.moving())) return false;
+    const caps = app.core.hello && app.core.hello.caps;
+    return Array.isArray(caps) && caps.indexOf('report') >= 0;
+}
+/** The report button for a failure shown on persistent UI (never a toast); null when not offered. */
+function reportButton(ctx, key, reportArgs, label) {
+    const app = ctx.app;
+    if (!canReport(app)) return null;
+    return button(ctx, { key: key, label: label || app.t('report.button'), onPress: () => app.openReport(typeof reportArgs === 'function' ? reportArgs() : reportArgs) });
+}
+
 /** A row of buttons. */
 function buttonRow(ctx, key, buttons, opts) {
     const t = ctx.theme, o = opts || {};
@@ -313,5 +361,5 @@ function errorText(app, e) {
 module.exports = {
     RAIL: RAIL, RAIL_LOCKED_MOVING: RAIL_LOCKED_MOVING, MAX_GRID_PAGES: MAX_GRID_PAGES, railWidth: railWidth, mainWidth: mainWidth, railMetrics: railMetrics, railLabelRoom: railLabelRoom, sectionOf: sectionOf, toast: toast, frame: frame, page: page,
     heading: heading, para: para, posterSize: posterSize, posterCard: posterCard, cardHeight: cardHeight, cardMeta: cardMeta, cardRow: cardRow,
-    choiceRow: choiceRow, buttonRow: buttonRow, button: button, radio: radio, netBannerText: netBannerText, SELECTED: SELECTED, chipRows: chipRows, messageBox: messageBox, dialog: dialog, errorText: errorText
+    choiceRow: choiceRow, buttonRow: buttonRow, button: button, backButton: backButton, header: header, canReport: canReport, reportButton: reportButton, radio: radio, netBannerText: netBannerText, SELECTED: SELECTED, chipRows: chipRows, messageBox: messageBox, dialog: dialog, errorText: errorText
 };

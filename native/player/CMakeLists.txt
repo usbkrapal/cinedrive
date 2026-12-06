@@ -36,7 +36,7 @@ target_compile_definitions(cinedrive-playerd PRIVATE CD_VERSION="0.1.0-dev")
 target_link_libraries(cinedrive-playerd PRIVATE cdcore PkgConfig::FFMPEG Threads::Threads m ${CMAKE_DL_LIBS})
 
 enable_testing()
-foreach(t state json adts mgvf http_url dns)
+foreach(t state json adts mgvf http_url dns net_timeouts)
   add_executable(test_${t} test/test_${t}.c)
   target_link_libraries(test_${t} PRIVATE cdcore m)
   add_test(NAME ${t} COMMAND test_${t})

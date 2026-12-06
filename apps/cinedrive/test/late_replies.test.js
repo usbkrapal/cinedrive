@@ -22,7 +22,7 @@ describe('revoked consent (settings.set reply and settings.changed omit null key
         this.timeout && this.timeout(20000);
         const h = await startHarness({});
         try {
-            assert.ok(await SM.save(h.app, { 'playback.vimConsent': { version: SM.CONSENT_VERSION }, 'playback.drivingMode': 'videoForPassengers' }, { quiet: true }));
+            assert.ok(await h.app.driveOn({ 'playback.vimConsent': { version: SM.CONSENT_VERSION }, 'playback.drivingMode': 'videoForPassengers' }));
             assert.strictEqual(h.app.settings['playback.vimConsent'].version, SM.CONSENT_VERSION);
             assert.strictEqual(h.app.drive.lockState().consentOk, true);
             assert.ok(await SM.save(h.app, { 'playback.vimConsent': { version: 0 } }, { quiet: true }));
@@ -38,7 +38,7 @@ describe('revoked consent (settings.set reply and settings.changed omit null key
         this.timeout && this.timeout(20000);
         const h = await startHarness({});
         try {
-            assert.ok(await SM.save(h.app, { 'playback.vimConsent': { version: SM.CONSENT_VERSION }, 'playback.drivingMode': 'videoForPassengers' }, { quiet: true }));
+            assert.ok(await h.app.driveOn({ 'playback.vimConsent': { version: SM.CONSENT_VERSION }, 'playback.drivingMode': 'videoForPassengers' }));
             await h.core.call('settings.set', { values: { 'playback.vimConsent': { version: 0 } } });   // not through SM.save
             for (let i = 0; i < 20 && h.app.settings['playback.vimConsent']; i++) { await wait(10); await h.settle(1); }
             assert.strictEqual(h.app.settings['playback.vimConsent'], null);

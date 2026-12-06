@@ -8,7 +8,7 @@
 //   CINEDRIVE_PLATFORM    mgu (default) | emu
 //   CINEDRIVE_APP_UID     the app's uid, the only accepted peer            required on mgu
 //   CINEDRIVE_LOG_LEVEL   TRACE..FATAL (default INFO)
-//   CINEDRIVE_VERSION     reported in hello/diag.status (default 0.1.2)
+//   CINEDRIVE_VERSION     reported in hello/diag.status (default 0.1.3)
 //   CINEDRIVE_IMG_DIR     decoded pictures for the UI (default <state>/img; on mgu /run/cinedrive/img,
 //                         group A, prepared by the supervisor)
 //   CINEDRIVE_CACHE_DIR   TMDB JSON cache (default <state>/cache)
@@ -18,9 +18,16 @@
 //                         outbound name is resolved through the lease's dns servers when the lease
 //                         exists (the car's own resolver answers no internet names), else through the
 //                         system resolver. The launcher rebuilds the environment on the car.
+//   CINEDRIVE_REPORT_URL  desk/emulator/e2e only: the error-report relay (https) used when this tree has
+//                         no report_relay.json (ADR-0028). On the car only the package file counts.
 //   CINEDRIVE_TMDB_KEY    desk/emulator/e2e only: a TMDB key used like the built-in one when this tree
 //                         has no tmdb_builtin_key.json (ADR-0026). On the car the launcher rebuilds the
 //                         environment, so there the key comes only from the package file.
+//
+// Error-report relay (ADR-0028): ./report_relay.json {"schema":1,"url":"<https URL>"}, written by
+// release/build.py from the GitHub repository variable CINEDRIVE_REPORT_URL. Not a secret. Without it
+// diag.status says reportRelay 'none' and report.send answers not_configured. The last log lines are
+// kept in memory (createLogRing) for report.preview; nothing is sent without the user's report.send.
 //
 // Built-in TMDB key (ADR-0026): ./tmdb_builtin_key.json, written by release/build.py from the GitHub
 // Actions secret into the cinedrive-d package only. Loaded once here, registered with the log
@@ -47,14 +54,17 @@
 const path = require('path');
 const { createCore } = require('../../packages/core/core_service');
 const { createPeerCheck } = require('../../packages/ipc/ipc_peer');
-const { createLogger } = require('../../packages/log/log');
+const { createLogger, createLogRing, defaultSink } = require('../../packages/log/log');
 const { addSecret } = require('../../packages/log/redact');
 const { loadBuiltinTmdbKey, FILE_NAME } = require('../../packages/core/builtin_tmdb_key');
+const relayLoader = require('../../packages/core/report_relay');
 
 const env = process.env;
 const builtin = loadBuiltinTmdbKey({ file: path.join(__dirname, FILE_NAME), env: env });
 if (builtin.key) addSecret(builtin.key);
-const log = createLogger({ name: 'core' });
+const logRing = createLogRing(300);
+const log = createLogger({ name: 'core', sink: logRing.tee(defaultSink) });
+const relay = relayLoader.loadReportRelay({ file: path.join(__dirname, relayLoader.FILE_NAME), env: env });
 
 function configError(msg) {
     log.fatal(msg);
@@ -104,6 +114,8 @@ function main() {
     }
     if (builtin.error) log.warn('built-in TMDB key ignored', { reason: builtin.error });
     log.info('tmdb key', { builtin: builtin.origin });
+    if (relay.error) log.warn('report relay ignored', { reason: relay.error });
+    log.info('report relay', { origin: relay.origin });
     const core = createCore({
         stateDir: env.CINEDRIVE_STATE_DIR,
         socketPath: env.CINEDRIVE_CORE_SOCK,
@@ -111,14 +123,16 @@ function main() {
         checkPeer: checkPeer,
         allowAnyPeer: false,            // never from main: every connection goes through checkPeer
         log: log,
-        version: env.CINEDRIVE_VERSION || '0.1.2',
+        version: env.CINEDRIVE_VERSION || '0.1.3',
         platform: platform,
         imgDir: env.CINEDRIVE_IMG_DIR || undefined,
         cacheDir: env.CINEDRIVE_CACHE_DIR || undefined,
         playerCtlPath: env.CINEDRIVE_PLAYER_CTL_SOCK || undefined,
         appUid: appUid,
         builtinTmdbKey: builtin.key,
-        builtinTmdbKeyError: builtin.error   // diag.status tmdbKeyError: a damaged key file, not 'no key'
+        builtinTmdbKeyError: builtin.error,  // diag.status tmdbKeyError: a damaged key file, not 'no key'
+        reportRelayUrl: relay.url,
+        logRing: logRing
     });
     let stopping = false;
     const shutdown = sig => {

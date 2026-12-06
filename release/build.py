@@ -16,6 +16,12 @@ Inputs:
                  of the same name. Required unless --dry-run: a release without it fails. Written only
                  into this tool package as files/services/cinedrive-core/tmdb_builtin_key.json, never
                  into the app package, never printed, never in provenance (only "present").
+  CINEDRIVE_REPORT_URL (environment, optional) the owner's error-report relay (ADR-0028), from the
+                 GitHub repository VARIABLE of the same name (not a secret: it is only the address of the
+                 relay, which holds the Telegram credentials itself). Must be an https URL without
+                 userinfo, query or fragment. Written into this tool package only as
+                 files/services/cinedrive-core/report_relay.json {"schema":1,"url":...}. Empty or unset:
+                 no file, the app shows «Отправка отчётов не настроена» (not an error).
 
 Writes into --out (must be empty): the tool .tgz, tool-provenance.json and components.json (the
 catalog row of the tool). release/publish.py turns them into catalog.json + SHA256SUMS and refuses
@@ -67,6 +73,12 @@ SEMVER = re.compile(r'(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)')
 TMDB_KEY_ENV = 'TMDB_API_KEY'
 TMDB_KEY_FILE = 'services/cinedrive-core/tmdb_builtin_key.json'
 TMDB_V3_KEY = re.compile(r'[0-9a-fA-F]{32}')
+# ADR-0028: the error-report relay address (read by packages/core/report_relay.js)
+REPORT_URL_ENV = 'CINEDRIVE_REPORT_URL'
+REPORT_URL_FILE = 'services/cinedrive-core/report_relay.json'
+# origin only: Core appends '/report' itself. A trailing '/report' (or '/') is tolerated and removed;
+# any other path would make Core POST to <path>/report, which the relay answers with 404.
+REPORT_URL = re.compile(r'https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/report)?/?')
 
 
 def sha(path):
@@ -218,6 +230,29 @@ def tmdb_key_from_env(dry_run, environ=None):
     return value
 
 
+def report_url_from_env(environ=None):
+    """The report relay URL from $CINEDRIVE_REPORT_URL, normalised (no trailing slash), or None."""
+    environ = os.environ if environ is None else environ
+    value = environ.get(REPORT_URL_ENV, '').strip()
+    if not value:
+        return None
+    if len(value) > 512 or not REPORT_URL.fullmatch(value):
+        raise SystemExit(REPORT_URL_ENV + ' must be an https URL without userinfo, path, query or fragment '
+                         '(ADR-0028), e.g. https://<worker>.<account>.workers.dev')
+    value = value.rstrip('/')
+    if value.endswith('/report'):
+        value = value[:-len('/report')]
+    return value
+
+
+def stage_report_url(files, url):
+    target = files / REPORT_URL_FILE
+    if target.exists():
+        raise RuntimeError('Duplicate payload path: ' + REPORT_URL_FILE)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps({'schema': 1, 'url': url}) + '\n', encoding='ascii')
+
+
 def stage_tmdb_key(files, key):
     target = files / TMDB_KEY_FILE
     if target.exists():
@@ -259,7 +294,7 @@ def deterministic_tgz(stage, artifact):
         gz.write(raw.getvalue())
 
 
-def build_tool(work, output, version, native=None, player=None, fake_native=False, dry_run=False, tmdb_key=None):
+def build_tool(work, output, version, native=None, player=None, fake_native=False, dry_run=False, tmdb_key=None, report_url=None):
     ident = identity()
     stage = Path(work) / 'tool'
     files = stage / 'files'
@@ -269,6 +304,8 @@ def build_tool(work, output, version, native=None, player=None, fake_native=Fals
     player_record = stage_player(files, player) if player else None
     if tmdb_key:
         stage_tmdb_key(files, tmdb_key)
+    if report_url:
+        stage_report_url(files, report_url)
     record = {
         'schema': 1, 'version': version, 'tool': ident['toolId'], 'dryRun': bool(dry_run),
         'identitySha256': sha(ROOT / 'services/supervisor/identity.json'),
@@ -276,6 +313,7 @@ def build_tool(work, output, version, native=None, player=None, fake_native=Fals
         'native': native_record,
         'player': player_record or {'present': False},
         'tmdbKey': {'present': bool(tmdb_key)},
+        'reportRelay': {'present': bool(report_url)},
         'incomplete': ([] if player_record else ['cinedrive-playerd']) + (['native'] if fake_native else []) + ([] if tmdb_key else ['tmdb-key']),
     }
     text = json.dumps(record, indent=2, sort_keys=True) + '\n'
@@ -315,6 +353,7 @@ def main():
     if not args.player and not args.dry_run:
         parser.error('--player is required (or --dry-run)')
     tmdb_key = tmdb_key_from_env(args.dry_run)
+    report_url = report_url_from_env()
     if hasattr(os, 'geteuid') and os.geteuid() == 0:
         raise SystemExit('Refusing to build as root')
     version = args.version or package_version()
@@ -325,7 +364,7 @@ def main():
     if list(output.iterdir()):
         raise SystemExit('Release output must be empty')
     with tempfile.TemporaryDirectory(prefix='cinedrive-release-') as temporary:
-        entry = build_tool(Path(temporary), output, version, args.native, args.player, args.fake_native, args.dry_run, tmdb_key)
+        entry = build_tool(Path(temporary), output, version, args.native, args.player, args.fake_native, args.dry_run, tmdb_key, report_url)
     (output / 'components.json').write_text(json.dumps([entry], indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
     print(json.dumps(entry, indent=2, ensure_ascii=False))
 

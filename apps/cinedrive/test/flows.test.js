@@ -120,7 +120,7 @@ describe('playback and the park gate (ADR-0020)', () => {
             const pg = h.find('consent:page'); pg.state.scroll = pg.state.max; h.clk.advance(1);
             consent.accept(); await h.settle();
             assert.strictEqual(h.fake.settings['playback.drivingMode'], 'videoForPassengers');
-            assert.strictEqual(h.fake.settings['playback.vimConsent'].version, 1);
+            assert.strictEqual(h.fake.settings['playback.vimConsent'].version, require('../settings_model').CONSENT_VERSION);
             assert.strictEqual(h.fake.settings['playback.vimArmed'], true, 'armed at once: parked');
             h.app.openSection('home'); await h.settle();
             await playMovie(h, 900002);
@@ -160,6 +160,55 @@ describe('playback and the park gate (ADR-0020)', () => {
             h.app.open('details', { tmdbType: 'movie', tmdbId: 900003 }); await h.settle();
             assert.ok(h.find('det:continue'), '«Продолжить» button');
             assert.ok(/2:05/.test(h.find('det:continue:label').props.text));
+        } finally { await h.stop(); }
+    });
+    it('«Выбрать вручную» while Смотреть searches turns autoplay off; a manual pick still plays', async function () {
+        this.timeout && this.timeout(30000);
+        const h = await startHarness({ player: true });
+        try {
+            h.app.open('sources', { item: { tmdbType: 'movie', tmdbId: 900003 }, title: 'FIXTURE movie', autoplay: true, resume: false });
+            assert.strictEqual(h.top().id, 'sources');
+            h.top().manual();
+            await h.settle(); await wait(60); await h.settle();
+            for (let i = 0; i < 20 && h.top().model.status !== 'done'; i++) { await wait(20); await h.settle(); }
+            assert.strictEqual(h.top().model.status, 'done');
+            await wait(60); await h.settle();
+            assert.strictEqual(h.top().id, 'sources', 'nothing started by itself');
+            assert.ok(!h.find('src:manual'), 'the button is gone once autoplay is off');
+            assert.ok(h.top().model.byId.size > 0, 'sources listed');
+            const all = Array.from(h.top().model.byId.values());
+            h.top().play(all.filter(s => s.verdict.level === 'ok' && !(s.verdict.reasons || []).some(r => r.code === 'keyed_link'))[0] || all[0]); await h.settle();
+            for (let i = 0; i < 40 && h.top().id === 'sources'; i++) { await wait(20); await h.settle(); }
+            assert.ok(h.top().id === 'player' || h.top().id === 'files', 'manual pick opens: ' + h.top().id);
+        } finally { await h.stop(); }
+    });
+    it('a failed prepare keeps its error visible: the toast survives the redraw that closes the dialog, and a note stays', async function () {
+        const h = await startHarness();
+        try {
+            const call = h.app.call.bind(h.app);
+            h.app.call = function (name, a, o) {
+                if (name === 'playback.prepare') return new Promise((_, rej) => setTimeout(() => { const e = new Error('down'); e.code = 'player_down'; rej(e); }, 30));
+                return call(name, a, o);
+            };
+            h.app.open('sources', { item: { tmdbType: 'movie', tmdbId: 900003 }, title: 'FIXTURE movie', autoplay: false });
+            for (let i = 0; i < 20 && !h.top().model.byId.size; i++) { await wait(20); await h.settle(); }
+            h.top().play(Array.from(h.top().model.byId.values())[0]); await h.settle();
+            assert.ok(h.find('src:prep'), 'dialog while preparing');
+            await wait(100); await h.settle(); await wait(40); await h.settle();
+            assert.ok(!h.find('src:prep'), 'dialog closed');
+            const toastNode = h.host.scene.find('toast');
+            assert.ok(toastNode && toastNode.props.visible, 'toast visible after the redraw (0.1.2 lost it)');
+            assert.ok(/Плеер/.test(h.host.scene.find('toast:label').props.text));
+            assert.ok(/Не удалось запустить/.test(h.find('src:status').props.text), h.find('src:status').props.text);
+        } finally { await h.stop(); }
+    });
+    it('Смотреть shows «Выбрать вручную» while the search runs', async function () {
+        const h = await startHarness();
+        try {
+            h.app.open('sources', { item: { tmdbType: 'movie', tmdbId: 900003 }, title: 'FIXTURE movie', autoplay: true, resume: false });
+            h.host.refresh(h.top());
+            assert.ok(h.find('src:manual'), '«Выбрать вручную» during the search');
+            assert.ok(/сам/.test(h.find('src:status').props.text), h.find('src:status').props.text);
         } finally { await h.stop(); }
     });
     it('a keyed tracker link asks for consent once; a two-part release shows the file picker', async function () {

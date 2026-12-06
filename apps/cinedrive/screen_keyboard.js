@@ -3,7 +3,10 @@
 // On-screen keyboard (packages/ui/osk.js): RU / EN / digits / symbols, URL quick keys, masked secrets.
 // Full width (no rail), five rows of 88 px keys under the field so it fits the 638 px app area.
 // «Готово» closes it and hands the value to args.onDone; Back closes it without a change.
-// ADR-0020: it does not open while moving (app.open refuses) and closes without a change when the car starts.
+// ADR-0020 rev 4: it does not open while moving (app.open refuses) and closes without a change when the car
+// starts, unless mode 3 is armed (passengers; drive.restricted()). args.parkedOnly (wizard): never while moving.
+// Covered by another screen at that moment, it leaves the stack all the same; coming on top (onShow) and every
+// key press ask the live gate again, so it is never shown or typed on while blocked.
 // Keys update the field node in place (no rebuild per key press); layout changes rebuild.
 const ui = require('../../packages/ui');
 const kit = require('./screen_kit');
@@ -17,13 +20,19 @@ function keyboardScreen(app, args) {
     const scr = { id: 'keyboard', initialFocus: null };
     scr.osk = osk;
     let open = true;
-    const onDrive = () => {
-        if (!open || !app.drive.moving()) return;
+    const blocked = () => (args.parkedOnly ? app.drive.moving() : app.drive.restricted());
+    /** Blocked now: off the stack, on top or covered, without a change. */
+    const shut = () => {
+        if (!blocked()) return false;
+        const was = open;
         open = false;
-        if (app.host.topScreen() === scr) app.host.back('moving');
-        app.toast(app.t('common.movingBlocked'));
+        app.host.close(scr);
+        if (was) app.toast(app.t('common.movingBlocked'));
+        return true;
     };
+    const onDrive = () => { shut(); };
     app.on('drive', onDrive);
+    scr.onShow = onDrive;
     scr.onPop = () => { open = false; app.removeListener('drive', onDrive); };
 
     function label(k) {
@@ -41,10 +50,10 @@ function keyboardScreen(app, args) {
         app.host.invalidate();
     }
     function press(k) {
+        if (shut()) return;
         const shiftBefore = osk.shift;
         const r = osk.press(k.id);
         if (r.done) {
-            if (app.drive.moving()) { onDrive(); return; }
             const v = osk.value;
             app.host.back('done');
             try { args.onDone(v); } catch (e) { app.log.error('keyboard onDone: ' + (e && e.stack || e)); }

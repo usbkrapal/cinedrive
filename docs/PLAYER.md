@@ -73,8 +73,8 @@ capping, a `MemAvailable` fetch pause, any car measurement.
 | `native/player/test/integration.py` | integration tests against a real binary (Python stdlib); `--bin` takes the dev or the release binary |
 | `native/player/test/gen_media.sh` | synthetic fixture clips (testsrc2 + sine) generated in Docker |
 | `native/player/test/run_docker.sh`, `in_container.sh` | one command: dev build + unit + integration in Docker |
-| `native/player/test/fake_slow_dns.c` | TEST ONLY LD_PRELOAD shim: `getaddrinfo` hangs for `*.fixture-slow-dns.invalid` |
-| `native/player/test/fake_msdk.c` | TEST ONLY FAKE libmfxhw64 + libva + HEVC plugin (decodes with libavcodec, hands out NV12 surfaces) |
+| `native/player/test/fake_slow_dns.c` | TEST ONLY LD_PRELOAD shim: `getaddrinfo` hangs for `*.fixture-slow-dns.invalid`; `pread` hangs while `FAKE_PREAD_HANG_ARM` exists |
+| `native/player/test/fake_msdk.c` | TEST ONLY FAKE libmfxhw64 + libva + HEVC plugin (decodes with libavcodec, hands out NV12 surfaces; can hang an open, a close or a decode call: `FAKE_MSDK_HANG`) |
 | `native/player/release/ffmpeg.lock` | pinned FFmpeg version, URL, SHA-256, release-key fingerprint, base image digest |
 | `native/player/release/ffmpeg_configure.sh` | the one FFmpeg configure line of the release |
 | `native/player/release/Dockerfile` | release toolchain image: Ubuntu 18.04 (glibc 2.27, gcc 7.5) + static FFmpeg subset |
@@ -114,6 +114,9 @@ cinedrive-playerd --socket /tmp/p.sock --ctl-socket /tmp/pc.sock --mgvf /dev/shm
 #          --vq-max-ms N --vq-max-bytes N --buffer-ms N --audio-chunk-ms N --audio-max-bytes N
 #          --net-retry-ms N --suspend-timeout-ms N --orphan-ms N --threads N --idle-close-ms N
 #          --dns-lease PATH (default /run/mgu-uplink/lease.json; "" = system resolver only)
+#          --open-timeout-ms N (120000) --http-connect-ms N (5000) --http-header-ms N (60000)
+#          --http-idle-ms N (15000) --hw-open-timeout-ms N (10000) --stop-timeout-ms N (3000)
+#          --progress-ms N (500)   (§4.1, §4.4, §4.5; the tests shorten them)
 # numbers are parsed strictly (whole value, range-checked: e.g. --peer-uid 0..2^31-2, --threads 1..8,
 # --orphan-ms / --suspend-timeout-ms 0..86400000); a bad value exits 2 (no atol: "abc" is not uid 0)
 ```
@@ -157,6 +160,19 @@ cinedrive-playerd --socket /tmp/p.sock --ctl-socket /tmp/pc.sock --mgvf /dev/shm
   parked with the picture hidden) vout closes the decoder and with it an MSDK session (RideTube
   reports about 4 % of a core for an idle MSDK session, unverified here); `video {on:true}` reopens
   it and does a video resync. `status.decoderOpen` shows it.
+- **Bounded stop (0.1.3)**: stop joins the session threads and tears the session down in a reaper
+  thread; the control thread waits at most `--stop-timeout-ms` (3 s). If a thread is stuck (a driver
+  or decoder call, e.g. a hung `MFXClose`), the player reports `state Idle` at once, logs
+  `player: session threads did not stop within N ms: abandoned to the reaper`, mutes the old player
+  and main.c puts a fresh player in its place; the reaper frees the old one if its threads ever end.
+  Session dirs are numbered process-wide, so the fresh player never collides with the old one. So
+  `session.open` on player-ctl.sock and every UI command keep answering. An abandoned session's video
+  queue and audio files are freed at once. If it had a hardware decoder, hardware is switched off for
+  the process (§4.4), so the next session does not go back to the same driver. With **2** abandoned
+  sessions still stuck, playerd logs it and exits with code **3**; the supervisor starts a clean
+  process (both clients reconnect, open session tokens are lost). A thread in uninterruptible kernel
+  sleep can delay that exit. Quit with a thread still stuck uses `_exit(0)`: exit handlers could wait
+  for it.
 - **Fail-safes**: UI disconnect → video off + pause; no UI client for `--orphan-ms` (30 s) → stop.
   `PR_SET_DUMPABLE 0`, `RLIMIT_CORE 0`, `SIGPIPE` ignored. Logs carry the host only (never path,
   query, userinfo or headers); tests check this.
@@ -171,7 +187,29 @@ player does exactly that instead of FFmpeg's `http` protocol (no ADR deviation n
 - 206 must echo the requested start; 200 is accepted only at offset 0; 416 = end of file;
   401 → `auth`; 403 → `source_refused` (TorrServer: file larger than its `MaxSize`, API_COMPATIBILITY
   §1.4; the credentials are fine); 404/410 → `source_gone`; 5xx, connect/read failure, 15 s read
-  stall → retry. URL schemes are case-insensitive (`HTTP://` works, `HTTPS://` → `https_unsupported`).
+  stall → retry.
+- **Timeouts (0.1.3)**: connect 5 s (`--http-connect-ms`); **first response header 60 s**
+  (`--http-header-ms`): a real TorrServer (MatriX.152) sends no header at all until the piece at the
+  requested offset is downloaded, e.g. a cold mp4 tail while its Preload is still busy; once header
+  bytes arrive, and between body bytes, the idle timeout is 15 s (`--http-idle-ms`). Before 0.1.3 the
+  15 s idle timeout also applied to the first header byte, so a cold piece looked like a dead link
+  and retried for minutes.
+- **One budget per outage, one cap per open (0.1.3)**: the retry budget (`--net-retry-ms`, 120 s)
+  belongs to the outage, not to a single read: FFmpeg reads again after a failed read (another
+  offset, the next probe step) and every such read continues the same outage; the outage ends only
+  when body bytes flow again. Once the budget is spent the source gives up for good and every
+  further read fails at once. The budget also ends a wait already running (a header wait started at
+  110 s gets 10 s, not 60 s). Resolving + Connecting together are capped at `--open-timeout-ms`
+  (120 s): no connect, header wait or backoff goes past that deadline; then `error {code:"network",
+  detail:"<reason> <head|tail> <offset>"}` with reason `no_headers` (no response header in time),
+  `stalled` (no body byte for 15 s), `connect`, `dns`, `closed` (connection closed early),
+  `http_status` (5xx), `send`, `recv`; `tail` = the offset lies in the second half of a known size
+  (e.g. the mp4 `moov` at the end), else `head`. Example: `"no_headers tail 3641267"`. A control
+  thread safety net fails a session still Resolving/Connecting 15 s after the cap
+  (`detail:"open_timeout"`).
+- **Per-attempt log lines**: `net: attempt N to <host> at <offset> (<head|tail>) failed: <reason>,
+  http <status>, <ms> ms (outage <ms> ms)`, then `net: link back to <host> (attempt N)` or
+  `net: giving up on <host> after N attempts, <ms> ms: <reason> <head|tail> <offset>` (host only). URL schemes are case-insensitive (`HTTP://` works, `HTTPS://` → `https_unsupported`).
 - A 206 may cover less than the open-ended range asked for: at its end, if the resource size is
   known and not reached (or unknown), the client asks again from there (416 then means the end).
   A connection closed before the end of a 206 or of a 200 with `Content-Length` is a dropped link
@@ -202,6 +240,9 @@ player does exactly that instead of FFmpeg's `http` protocol (no ADR deviation n
   abandoned and frees itself when it returns. So a hung resolver never blocks the control socket.
   Nothing else in the player resolves names or fetches anything: no subtitles, no https, no
   redirects (see "Not done" below).
+- After a drop that followed real data one retry is immediate. A response that brings no body byte
+  (206 header, then close) counts as a failed attempt: the schedule below applies, and
+  `flags.reconnecting` clears only when body bytes (or a 416 = end) arrive, not on headers.
 - Retry schedule 1, 2, 4, 8 s, then every 15 s within `--net-retry-ms` (120 s default, PLAYER_RESEARCH
   §5.6); then `network` (retriable). While retrying, the `flags.reconnecting` bit is set; if the
   queue runs dry the state becomes `Reconnecting`.
@@ -259,7 +300,9 @@ ARCHITECTURE §3).
   (UID `33a61c0b…`), for HEVC through that plugin. The session is closed again. Any failure leaves
   `hw.ok:false` with a reason (`no_library`, `missing_symbol`, `no_device`, `va_display`, `va_init`, `mfx_init`,
   `set_handle`; `off` with `--hw off`) and software
-  decode. `--hw off` skips the probe.
+  decode. `--hw off` skips the probe. The probe runs under the same watchdog as an open (below): if it
+  does not return within `--hw-open-timeout-ms`, the sockets come up with software caps,
+  `hw.reason:"probe_timeout"` and `hw.openTimeouts:1`.
 - **Caps**: `h264` = `hw` if MSDK reported it, else `sw`; `hevc` = `hw` if MSDK + plugin reported
   it, `sw` only with `--sw-hevc` (the owner's U-V3 measurement), else `none`. A stream whose codec
   is `none` is refused at preflight with `unsupported_video_codec` (after `info`). 10-bit and
@@ -279,6 +322,21 @@ ARCHITECTURE §3).
   the decoder opens and on machines or codecs with only software decoding (emulator, laptop,
   `--sw-hevc`). `info.video.decoder` (the decoder tried first) and `status.decoder` (the one in
   use) say which one.
+- **Open watchdog (0.1.3)**: `cd_msdk_open` (dlopened libva + MSDK init) has no timeout of its own;
+  it runs in a detached helper thread with copies of its inputs and the caller waits at most
+  `--hw-open-timeout-ms` (10 s). On timeout the session decodes in software, `flags.degraded` is
+  `true` and `status.degradedReason` / ctl `status.degradedReason` is `hw_timeout` (other reasons:
+  `hw_open` = the open failed, `hw_failed` = mid-stream fallback). A late open is closed when it
+  returns. After one timeout the process uses software only (the stuck call may still hold the
+  device); `hw.openTimeouts` in `hello` / `status` counts them (probe included). At most one helper
+  exists: if a session was stopped while opening, the next open waits for that helper, but not past
+  the timeout counted from its start. A stop during the open opens no software decoder.
+- **Caps after hardware was switched off** (open timeout, or an abandoned hardware session, §4):
+  `hello`, `status`, `info` and the preflight then report `h264:"sw"`, `hevc:"none"` (`"sw"` with
+  `--sw-hevc`), no `msdk` / `hevc` in `caps`, `hw.ok:false`, `hw.reason:"hw_timeout"`. HEVC is refused
+  with `unsupported_video_codec`; only the session that hit the timeout ends with `decoder_init` /
+  `hw_timeout`. `degradedReason` is `hw_timeout` in both cases. `hello` comes once per connection, so
+  Core asks ctl `status` again at every `sources.find`.
 - **Tested** only in Docker against `test/fake_msdk.c` (FAKE library: decodes with libavcodec
   behind the MSDK API, can fail on init, VA init or after N frames, with or without an HEVC
   plugin, and can hold N frames back like a full DPB: `FAKE_MSDK_DPB`). Whether the unit's real library behaves the same is **unverified on car**.
@@ -370,7 +428,9 @@ first; on `player.sock` anything else replies `hello_required`, on `player-ctl.s
 error and a close on both. Session events (`state`, `time`, …) go to the UI socket only.
 
 `hello` event (both sockets): `{proto:1, version, caps:["sw","mp_audio","sessions"(,"msdk")(,"hevc")],
-codecs:{h264:"hw"|"sw", hevc:"hw"|"sw"|"none"}, hw:{ok, reason, api:"<major>.<minor>"}}` (§4.4).
+codecs:{h264:"hw"|"sw", hevc:"hw"|"sw"|"none"}, hw:{ok, reason, api:"<major>.<minor>", openTimeouts}}`
+(§4.4; the current caps, not the start-up ones; `openTimeouts` since 0.1.3: hardware probes/opens that
+hit the watchdog, > 0 = software only).
 Core passes `codecs` to the Source Selection Engine.
 
 Replies: `{"ev":"reply","id":<echo or null>,"ok":bool,"err"?,"detail"?,"data"?}`. `id` is optional,
@@ -383,7 +443,7 @@ the field), `unknown_cmd`, `not_implemented`, `bad_state`, `hello_required`.
 |---|---|---|
 | `session.open` | `session` 32 lowercase hex (required); `url` 1..2048 `http://` without userinfo (required; `bad_url` with detail `userinfo` / `https_unsupported` / `scheme` …; an absolute path only with `--allow-local-files`); `auth {user ≤128 without ':', password ≤256}`; `title` ≤ 512 (ignored); `ttlMs` 1000..600000 (60000) | `{expiresInMs}`; `bad_state` / `sessions_full` above 64 live sessions; the same token again replaces the entry |
 | `session.revoke` | `session` | `{revoked: bool}` |
-| `status` | – | `{state, sessions, caps, codecs, hw}` |
+| `status` | – | `{state, sessions, version, decoder:"none"\|"sw"\|"hw", degraded, degradedReason:string\|null, caps, codecs, hw}` (`version`, `decoder`, `degraded*` since 0.1.3) |
 
 **`player.sock` (UI)**
 
@@ -396,7 +456,7 @@ the field), `unknown_cmd`, `not_implemented`, `bad_state`, `hello_required`.
 | `clock` | `elapsedMs` int ≥ 0, `monoMs` int ≥ 0 (required), `fileId` int ≥ 0 | §5; `data {applied}` |
 | `audioPlayer` | `state` `playing` / `paused` / `stopped` / `error` | §5 |
 | `offset` | `ms` int −500..500 | §5 |
-| `status` | – | `data`: state, posMs, durationMs, bufferedMs, videoOn, flags, queue {pkts, bytes, ms, eof}, audio {files, bytes}, frames {decoded, shown, dropped, decodeErrors, lastShownMs}, mgvfSeq, offsetMs, decoder, decoderOpen, audioPlayer, clock {applied, ignored}, caps, codecs, hw |
+| `status` | – | `data`: state, posMs, durationMs, bufferedMs, videoOn, flags, queue {pkts, bytes, ms, eof}, audio {files, bytes}, frames {decoded, shown, dropped, decodeErrors, lastShownMs}, mgvfSeq, offsetMs, decoder, decoderOpen, degradedReason (string or null, 0.1.3), audioPlayer, clock {applied, ignored}, version (0.1.3), caps, codecs, hw |
 | `quit` | – | stops the session and exits 0 |
 | `selectAudio`, `stats` | – | `not_implemented` |
 
@@ -406,7 +466,22 @@ video {codec, profile, w, h, fps, decoder:"hw"|"sw", pixfmt}, audio [{index, cod
 default, selected, lang}], subs []}` (always before any codec refusal); `video {w, h, path,
 matrix:"bt709"|"bt601", range, fill:false}` (at the first frame and on any geometry/colour change);
 `audioFile`; `audioAppend`; `time {posMs, durationMs, bufferedMs}` (≤ 4/s while playing,
-coalescable); `error {code, retriable, detail?}`. When the container has no duration, `durationMs` is
+coalescable); `error {code, retriable, detail?}`; `progress` (0.1.3, below).
+
+**`progress` event (0.1.3, additive)**: `{ev:"progress", stage, attempt, waitedMs, bytes, percent?}`
+while the session waits, at most one per `--progress-ms` (500 ms, i.e. ≤ 2/s), coalescable (a newer
+one replaces a queued one; `time` events are coalesced separately):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `stage` | `"connecting"` \| `"reconnecting"` \| `"buffering"` | `connecting`: state Resolving or Connecting; `reconnecting`: `flags.reconnecting` is set (any state but Idle/Error/Ended); `buffering`: state Buffering without a lost link |
+| `attempt` | int ≥ 1 | HTTP request attempt of the current wait (1 = first try; grows with every retry of an outage) |
+| `waitedMs` | int ≥ 0 | connecting: since `open`; reconnecting: since the outage began; buffering: since Buffering began |
+| `bytes` | int ≥ 0 | body bytes received in this session |
+| `percent` | int 0..99 | buffering only: buffered media / start threshold (`--buffer-ms`) |
+
+A UI built before 0.1.3 ignores it (unknown event). The error that may end the wait is the usual
+`error` event (§4.1 for the `network` detail format). When the container has no duration, `durationMs` is
 left out of `info` and `time` and is `null` in the `status` reply (it was `-1` before; the client
 contract only allows a value ≥ 0).
 
@@ -439,6 +514,34 @@ clip, peak RSS 71.3-71.8 MiB with the default caps and 59.4-59.9 MiB with a 4 Mi
 queue stayed at 16.1 MiB / 4.1 MiB.
 
 ## 9. Test results (real output, laptop, Docker linux/amd64)
+
+**0.1.3 review fixes (2026-12-06, exit 0)**: dev build ctest 7/7, `integration: pass 47, fail 0
+(243.4s)`; `CD_PLAYER_SANITIZE=1`: 7/7, `integration: pass 47, fail 0 (244.7s)`. The release build was
+not re-run for these changes yet. New: `net_timeouts` (206 header then close: 3 to 5 connections in a
+3.5 s budget, one lost / back pair; the budget ends a 60 s header wait);
+`msdk_stuck_probe_starts_in_software`, `msdk_stuck_open_drops_hevc`, `msdk_stop_during_open`,
+`abandoned_sessions_restart_the_process` (exit 3); and, so that ASan sees the lifetime code,
+`msdk_late_open_is_closed` and `abandoned_session_is_freed_when_it_ends` (hung close and hung decode
+that return while the next session plays). FAKE libraries only, nothing on a car.
+
+**0.1.3 network/watchdog changes (2026-12-06, all exit 0)**: dev build ctest `100% tests passed, 0
+tests failed out of 7` (new `net_timeouts`: first-header wait vs. idle, header never sent, session
+deadline, mid-body stall, connection refused, retry budget kept across reads with fail-fast,
+open deadline), `integration: pass 41, fail 0 (216.3s)`; `CD_PLAYER_SANITIZE=1`: 7/7 and
+`integration: pass 41, fail 0 (222.6s)`; release build (gcc 7.5, unit tests incl. `net_timeouts: 33
+checks, 0 failed`, audit PASS) and `test_release.sh`: Debian 12 `pass 41, fail 0 (211.9s)`,
+Ubuntu 18.04 `pass 41, fail 0 (176.6s)` (FAKE-MSDK tests skipped there, as before). New tests,
+printed values: header after 29.8 s (30 s server delay), session played, 60 `progress`
+{connecting} events, min gap > 0.3 s; never-sent header with `--open-timeout-ms 8000
+--http-header-ms 3000`: error after 8.0 s, 2 attempts, detail `no_headers head 0`; mp4 tail that
+never answers with `--net-retry-ms 4000`: error after 4.1 s, detail `no_headers tail 3641267`
+(one budget, not one per FFmpeg re-read); slow link: buffering percent `[21, 40, 56, 72, 90]`;
+FAKE stuck hardware open with `--hw-open-timeout-ms 2000`: software after the watchdog,
+`degradedReason hw_timeout`, `hw.openTimeouts 1`, the next open skips hardware; FAKE stuck
+`MFXClose` with `--stop-timeout-ms 1500`: stop answered after 1.5 s, Idle reported, `session.open`
+answered at once, a fresh player played the next session. All Docker with FAKE servers/libraries;
+**nothing here is measured on the car** (TorrServer's header delay is the car-side diagnosis, not
+re-measured).
 
 Run on 2026-12-06 (all exit 0). The numbers below are from the re-run after the 0.1.0 QA fixes
 (incremental MSDK drain, `monoMs` bound, `degraded` semantics, decoder pointer detached under the

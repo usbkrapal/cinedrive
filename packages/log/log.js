@@ -14,6 +14,9 @@
 // The message and every field are redacted (no secrets, URLs host+path only). Field names that
 // collide with t/lvl/name/msg get a leading "_". The sink defaults to process.stderr; sink errors
 // are swallowed (logging never throws). createMemorySink() keeps lines for tests.
+// createLogRing(limit) keeps the last `limit` lines in memory for error reports (ADR-0028):
+//   const ring = createLogRing(300); createLogger({sink: ring.tee(defaultSink)}); ring.lines(200)
+// Lines in the ring are the already-redacted log lines; the report composer redacts them again.
 
 const { redactString, redactValue } = require('./redact');
 
@@ -85,7 +88,33 @@ function createMemorySink(limit) {
     return sink;
 }
 
+/**
+ * In-memory ring of the last `limit` log lines (default 300), each cut to `maxChars` (default 2000).
+ * ring.push(line); ring.lines(n?) -> newest n lines, oldest first; ring.tee(sink) -> a sink that
+ * keeps the line and passes it on (sink errors are swallowed by the logger); ring.clear().
+ */
+function createLogRing(limit, maxChars) {
+    const max = limit > 0 ? Math.floor(limit) : 300;
+    const cut = maxChars > 0 ? Math.floor(maxChars) : 2000;
+    const buf = [];
+    const ring = {
+        push: line => {
+            const s = String(line);
+            buf.push(s.length > cut ? s.slice(0, cut) + '…' : s);
+            if (buf.length > max) buf.splice(0, buf.length - max);
+        },
+        lines: n => {
+            const k = n === undefined ? buf.length : Math.max(0, Math.min(buf.length, Math.floor(n)));
+            return buf.slice(buf.length - k);
+        },
+        size: () => buf.length,
+        clear: () => { buf.length = 0; },
+        tee: next => line => { ring.push(line); if (typeof next === 'function') next(line); }
+    };
+    return ring;
+}
+
 /** A logger that drops everything (default for libraries when no logger is passed). */
 const silent = createLogger({ name: 'silent', level: 1000, sink: () => {} });
 
-module.exports = { createLogger: createLogger, createMemorySink: createMemorySink, LEVELS: LEVELS, silent: silent };
+module.exports = { createLogger: createLogger, createMemorySink: createMemorySink, createLogRing: createLogRing, defaultSink: defaultSink, LEVELS: LEVELS, silent: silent };

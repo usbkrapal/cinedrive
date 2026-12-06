@@ -115,7 +115,10 @@ function diagScreen(app) {
     const scr = { id: 'diag', initialFocus: 'diag:refresh', model: m };
     const load = () => U.load(app, scr, m.s, 'diag.status', {}, { keep: true });
     scr.onShow = () => { if (m.s.status === 'idle') load(); };
+    // part of Settings: left open when the car starts, its actions refuse like there (ADR-0020 rev 4)
+    const blocked = () => { if (!app.drive.restricted()) return false; app.toast(app.t('common.movingBlocked')); return true; };
     function netTest() {
+        if (blocked()) return;
         if (m.net && m.net.running) return;
         m.net = { running: true, text: app.t('diag.netTesting'), ok: null };
         app.host.refresh(scr);
@@ -142,6 +145,8 @@ function diagScreen(app) {
             out.push(['diag.core', s.version + ' · proto ' + s.proto + ' · api ' + s.api + ' · ' + s.platform + ' · up ' + s.uptimeS + ' s', 1]);
             out.push(['diag.core', 'settings ' + (s.settings.loaded ? 'ok' : 'error ' + (s.settings.error || '')) + ' · tmdb key ' + keySource(s.settings) + ' · parsers ' + s.settings.parsers + ' · torrservers ' + s.settings.torrservers, 1]);
             out.push(['diag.core', 'storage ' + (s.storage.readOnly ? 'read-only' : 'ok') + ' · bookmarks ' + s.storage.bookmarks + ' · history ' + s.storage.history + ' · progress ' + s.storage.progress + ' · cache ' + app.fmt.size(s.cache.imageBytes + s.cache.jsonBytes) + ' / ' + app.fmt.size(s.cache.maxBytes), 1]);
+            // 1.2: reports kept offline by Core (sent by themselves when the relay is reachable)
+            if (s.reportsPending > 0) out.push(['diag.core', app.t('report.pending', { n: s.reportsPending }), 1]);
             netLines(app, s, { errors: false }).forEach(l => out.push(['diag.net', l, 1]));
             // the last error per service goes to the left column: the right one is full on the car (638 px layer)
             errorLines(app, s).forEach(x => out.push(['diag.errors', x.text, 0]));
@@ -151,9 +156,14 @@ function diagScreen(app) {
     scr.lines = lines;
     scr.build = function (ctx) {
         const t = ctx.theme, pg = kit.page(ctx, 'diag:page', { gap: t.space(1.5), padding: [t.space(2), t.space(4)] });
-        pg.add(ui.Row({ key: 'diag:head', gap: t.space(3), align: 'center' }).add(kit.heading(ctx, 'diag:title', app.t('diag.title')),
-            ui.Button({ key: 'diag:refresh', label: app.t('diag.refresh'), variant: 'secondary', onPress: () => { load(); app.host.refresh(scr); } }, t),
-            ui.Button({ key: 'diag:nettest', label: app.t('diag.netTest'), variant: 'secondary', onPress: netTest }, t)));
+        // nested under Settings: «← Назад» first; «Отправить отчёт» (ADR-0028) only when Core has reports and parked
+        // (narrower button padding and gaps: five controls in one row inside the 1510 px main column)
+        const rb = kit.reportButton(ctx, 'diag:report', { kind: 'manual', origin: 'diagnostics' }, app.t('report.diagButton'));
+        if (rb) rb.props.padding = [0, t.space(2.5)];
+        pg.add(kit.header(ctx, 'diag:head', null, [kit.heading(ctx, 'diag:title', app.t('diag.title')),
+            ui.Button({ key: 'diag:refresh', label: app.t('diag.refresh'), variant: 'secondary', padding: [0, t.space(2.5)], onPress: () => { if (blocked()) return; load(); app.host.refresh(scr); } }, t),
+            ui.Button({ key: 'diag:nettest', label: app.t('diag.netTest'), variant: 'secondary', padding: [0, t.space(2.5)], onPress: netTest }, t),
+            rb], { gap: t.space(2) }));
         const W = kit.mainWidth(ctx) - t.space(8);
         if (m.net) pg.add(ui.Text({ key: 'diag:netres', text: m.net.text, style: t.type.secondary, color: m.net.ok === true ? t.colors.success : m.net.ok === false ? t.colors.warning : t.colors.textDim, maxLines: 2, width: W }));
         // two columns (this app | Core and network): readable at 1790x638 without scrolling

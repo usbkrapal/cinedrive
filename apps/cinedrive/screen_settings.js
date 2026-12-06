@@ -4,8 +4,11 @@
 //   Профиль и язык · TMDB · Парсеры · TorrServer · Видеоплеер (incl. «Воспроизведение в движении»,
 //   ADR-0020) · Сеть · Кэш · Диагностика · О программе.
 // Values come from Core (secrets only as "задан"/"не задано"); every change is a settings.set. Text values
-// open the on-screen keyboard. Not available while moving (ADR-0020); if the car starts moving while it is
-// open, changes are refused with a note and an open dialog closes. The off direction of «Воспроизведение в
+// open the on-screen keyboard. Not available while moving (ADR-0020), except for passengers when mode 3 is
+// armed with a valid agreement (ADR-0020 rev 4, drive.restricted()); otherwise, if the car starts moving while
+// it is open, changes, «Проверить» and Diagnostics are refused with a note (the categories still switch, so
+// «Пауза» stays reachable). An open dialog («Только звук» warning) closes in any mode:
+// switching a mode on (and the agreement) stays parked-only. The off direction of «Воспроизведение в
 // движении» («Пауза», revoking the agreement) always works, also while moving (ADR-0020).
 const ui = require('../../packages/ui');
 const kit = require('./screen_kit');
@@ -33,14 +36,14 @@ function settingsScreen(app, args) {
     app.on('drive', onDrive);
     scr.onPop = () => { app.removeListener('settings', onSettings); app.removeListener('drive', onDrive); };
     scr.onShow = () => {
-        if (!app.settings && app.core.up) app.call('settings.get', {}).then(r => { app.settings = r.values; refresh(); }, () => {});
+        if (!app.settings && app.core.up) app.call('settings.get', {}).then(r => { app.settings = app.drive.accept(r.values); refresh(); }, () => {});
         loadKey();
     };
     scr.onBack = () => { if (m.dialog) { m.dialog = null; refresh(); return true; } return false; };
 
     function guard(fn) {
         return function () {
-            if (app.drive.moving()) { app.toast(app.t('common.movingBlocked')); return; }
+            if (app.drive.restricted()) { app.toast(app.t('common.movingBlocked')); return; }
             return fn.apply(null, arguments);
         };
     }
@@ -52,7 +55,7 @@ function settingsScreen(app, args) {
         const k = kind + ':' + (entryId || '');
         m.tests[k] = { text: app.t('settings.test.running'), ok: null };
         refresh();
-        SM.runTestResult(app, kind, entryId).then(r => { m.tests[k] = r; refresh(); });
+        SM.runTestResult(app, kind, entryId).then(r => { r.at = Date.now(); m.tests[k] = r; refresh(); });
     }
     function onOff(b) { return app.t(b ? 'common.on' : 'common.off'); }
 
@@ -85,7 +88,7 @@ function settingsScreen(app, args) {
     function testRow(ctx, kind, entryId) {
         const t = ctx.theme, k = kind + ':' + (entryId || '');
         return ui.Row({ key: 'set:test:' + k, gap: t.space(2), align: 'center' })
-            .add(ui.Button({ key: 'set:testbtn:' + k, label: app.t('common.test'), variant: 'secondary', onPress: () => test(kind, entryId) }, t));
+            .add(ui.Button({ key: 'set:testbtn:' + k, label: app.t('common.test'), variant: 'secondary', onPress: guard(() => test(kind, entryId)) }, t));
     }
     /**
      * The result of «Проверить» on its own line under the row, the full width of the box, wrapped to two
@@ -94,7 +97,14 @@ function settingsScreen(app, args) {
     function testLine(ctx, kind, entryId, width) {
         const t = ctx.theme, k = kind + ':' + (entryId || ''), r = m.tests[k];
         if (!r) return null;
-        return ui.Text({ key: 'set:testres:' + k, text: r.text, style: t.type.secondary, color: r.ok === true ? t.colors.success : r.ok === false ? t.colors.warning : t.colors.textDim, maxLines: 2, width: width });
+        const line = ui.Text({ key: 'set:testres:' + k, text: r.text, style: t.type.secondary, color: r.ok === true ? t.colors.success : r.ok === false ? t.colors.warning : t.colors.textDim, maxLines: 2, width: width });
+        if (r.ok !== false) return line;
+        // a failed «Проверить»: «Сообщить разработчику» under its result (ADR-0028); not while moving
+        const rb = kit.reportButton(ctx, 'set:report:' + k, () => ({ kind: 'error', origin: 'settings', error: {
+            code: 'settings.test:' + (r.status || 'failed'), cause: r.cause || undefined, op: 'settings.test:' + kind, screen: 'settings', at: r.at, message: r.text } }));
+        if (!rb) return line;
+        rb.props.alignSelf = 'start';
+        return ui.Column({ key: 'set:testbox:' + k, gap: t.space(1), align: 'stretch' }).add(line, rb);
     }
     function moveParser(list, i, d) {
         const a = list.map(SM.writable), j = i + d;
@@ -142,11 +152,12 @@ function settingsScreen(app, args) {
         p.add(kit.choiceRow(ctx, 'set:ts:keyed', app.t('settings.ts.keyedConsent'), onOff(v('torrserver.keyedLinkConsent')), guard(() => set({ 'torrserver.keyedLinkConsent': !v('torrserver.keyedLinkConsent') }))));
     }
     function setMode(mode) {
+        // off first and always, even when this UI already shows «Пауза» (a mode-3 save may still be on its way)
+        if (mode === 'pause') { app.driveOff({ 'playback.drivingMode': 'pause' }).then(refresh); return; }
         if (mode === v('playback.drivingMode')) return;
-        if (mode === 'pause') { set({ 'playback.drivingMode': 'pause' }); return; }
         if (!app.drive.parked()) { app.toast(app.t('settings.drive.parkedOnly'), 3500); return; }
         if (mode === 'audioOnly') { m.dialog = 'audioWarn'; refresh(); return; }
-        app.open('consent', { onAccept: () => set({ 'playback.vimConsent': { version: SM.CONSENT_VERSION }, 'playback.drivingMode': 'videoForPassengers' }) });
+        app.open('consent', { onAccept: () => app.driveOn({ 'playback.vimConsent': { version: SM.CONSENT_VERSION }, 'playback.drivingMode': 'videoForPassengers' }).then(refresh) });
     }
     scr.setMode = setMode;
     function player(ctx, p) {
@@ -175,7 +186,7 @@ function settingsScreen(app, args) {
             p.add(ui.Text({ key: 'set:drive:armed', text: app.t(ls.armed ? 'settings.drive.armed' : 'settings.drive.notArmed'), style: t.type.secondary, color: ls.armed ? t.colors.success : t.colors.warning }));
         }
         const consent = v('playback.vimConsent');
-        if (consent && consent.version) p.add(kit.choiceRow(ctx, 'set:drive:revoke', app.t('settings.drive.revoke'), app.t('consent.version', { v: consent.version }), () => set({ 'playback.vimConsent': { version: 0 } })));
+        if (consent && consent.version) p.add(kit.choiceRow(ctx, 'set:drive:revoke', app.t('settings.drive.revoke'), app.t('consent.version', { v: consent.version }), () => app.driveOff({ 'playback.vimConsent': { version: 0 } }).then(refresh)));
         if (!app.drive.parked()) p.add(ui.Text({ key: 'set:drive:parked', text: app.t('settings.drive.parkedOnly'), style: t.type.secondary, color: t.colors.warning }));
     }
     function network(ctx, p) {
@@ -196,7 +207,7 @@ function settingsScreen(app, args) {
             p.add(kit.choiceRow(ctx, 'set:cache:' + x[0], app.t(x[1]), '', guard(() => app.call('cache.clear', { what: x[0] }).then(r => app.toast(app.t('settings.cache.cleared', { v: app.fmt.size(r.freedBytes) })), e => app.toast(kit.errorText(app, e))))));
         });
     }
-    function diag(ctx, p) { p.add(kit.choiceRow(ctx, 'set:diag:open', app.t('settings.diag.open'), '', () => app.open('diag'))); }
+    function diag(ctx, p) { p.add(kit.choiceRow(ctx, 'set:diag:open', app.t('settings.diag.open'), '', guard(() => app.open('diag')))); }
     function about(ctx, p) {
         const t = ctx.theme, hello = app.core.hello || {};
         const lines = [
@@ -234,7 +245,10 @@ function settingsScreen(app, args) {
         body.add(catCol, pane);
         const layers = [];
         if (m.dialog === 'audioWarn') layers.push(kit.dialog(ctx, 'set:dlg', app.t('settings.drive.audioOnly'), app.t('settings.drive.audioWarn'), [
-            { key: 'set:dlg:ok', label: app.t('settings.drive.audioConfirm'), variant: 'primary', onPress: guard(() => { m.dialog = null; set({ 'playback.drivingMode': 'audioOnly' }); }) },
+            { key: 'set:dlg:ok', label: app.t('settings.drive.audioConfirm'), variant: 'primary', onPress: guard(() => {
+                if (!app.drive.parked()) { m.dialog = null; app.toast(app.t('settings.drive.parkedOnly'), 3500); refresh(); return; }
+                m.dialog = null; app.driveOn({ 'playback.drivingMode': 'audioOnly' }).then(refresh);
+            }) },
             { key: 'set:dlg:cancel', label: app.t('common.cancel'), onPress: () => { m.dialog = null; refresh(); } }]));
         return kit.frame(ctx, 'settings', body, layers);
     };
@@ -253,13 +267,14 @@ function entryEditor(app, kind, args) {
     // focus starts on the first field, not on the rail («Главная») as before
     const scr = { id: 'edit:' + kind, initialFocus: isP ? 'ed:type' : 'ed:name' };
     const refresh = () => app.host.refresh(scr);
-    // ADR-0020: no settings changes while moving; an editor left open when the car starts shows a note
+    // ADR-0020: no settings changes while moving (rev 4: unless mode 3 is armed, drive.restricted()); an
+    // editor left open when the car starts shows a note
     const onDrive = () => refresh();
     app.on('drive', onDrive);
     scr.onPop = () => app.removeListener('drive', onDrive);
     function guard(fn) {
         return function () {
-            if (app.drive.moving()) { app.toast(app.t('common.movingBlocked')); return; }
+            if (app.drive.restricted()) { app.toast(app.t('common.movingBlocked')); return; }
             return fn.apply(null, arguments);
         };
     }
@@ -267,6 +282,7 @@ function entryEditor(app, kind, args) {
     const saveEntry = guard(function () {
         const prob = SM.urlProblem(e.url, false);
         if (prob) { app.toast(app.t('settings.urlInvalid'), 4000); return; }
+        if (!isP && !SM.tsUserOk(e.user)) { app.toast(app.t('settings.ts.userColon'), 4000); return; }
         const cur = (SM.value(app, listKey) || []).map(SM.writable);
         const item = Object.assign({}, e);
         if (!item.name) delete item.name;
@@ -296,10 +312,11 @@ function entryEditor(app, kind, args) {
         const btns = [{ key: 'ed:save', label: app.t('common.save'), variant: 'primary', onPress: saveEntry }];
         if (orig) btns.push({ key: 'ed:delete', label: app.t('common.delete'), onPress: remove });
         btns.push({ key: 'ed:cancel', label: app.t('common.cancel'), onPress: () => app.host.back('button') });
-        pg.add(ui.Row({ key: 'ed:head', gap: t.space(3), align: 'center', justify: 'spaceBetween' }).add(
+        pg.add(kit.header(ctx, 'ed:head', null, [
             kit.heading(ctx, 'ed:title', app.t(isP ? 'settings.edit.parser' : 'settings.edit.ts')),
-            kit.buttonRow(ctx, 'ed:buttons', btns)));
-        if (app.drive.moving()) pg.add(ui.Text({ key: 'ed:moving', text: app.t('settings.editMoving'), style: t.type.secondary, color: t.colors.warning }));
+            ui.Container({ key: 'ed:sp', grow: 1 }),
+            kit.buttonRow(ctx, 'ed:buttons', btns)]));
+        if (app.drive.restricted()) pg.add(ui.Text({ key: 'ed:moving', text: app.t('settings.editMoving'), style: t.type.secondary, color: t.colors.warning }));
         if (isP) pg.add(kit.choiceRow(ctx, 'ed:type', app.t('settings.parser.type'), e.type, guard(() => { const types = ['jackett', 'jacred', 'prowlarr']; e.type = types[(types.indexOf(e.type) + 1) % types.length]; refresh(); })));
         pg.add(kit.choiceRow(ctx, 'ed:name', app.t('settings.parser.name'), e.name || app.t('common.notSet'), () => kb(app.t('settings.parser.name'), e.name, 'text', v => { e.name = v.slice(0, 64); }, 64)));
         const warn = e.url && /^http:/i.test(e.url) ? ' · ' + app.t('settings.httpWarn') : '';
@@ -325,8 +342,10 @@ function entryEditor(app, kind, args) {
  */
 function consentScreen(app, args) {
     const scr = { id: 'consent', initialFocus: 'consent:cancelTop' };
-    const onDrive = () => { if (!app.drive.parked()) { app.toast(app.t('settings.drive.parkedOnly'), 3500); app.host.back('moving'); } };
+    // closed by a start of the car also when another screen covers it (host.close)
+    const onDrive = () => { if (!app.drive.parked()) { app.toast(app.t('settings.drive.parkedOnly'), 3500); app.host.close(scr); } };
     app.on('drive', onDrive);
+    scr.onShow = onDrive;
     scr.onPop = () => app.removeListener('drive', onDrive);
     function atEnd() {
         const pg = app.host.scene.find('consent:page');
@@ -346,7 +365,7 @@ function consentScreen(app, args) {
             kit.heading(ctx, 'consent:title', app.t('consent.title')),
             ui.Button({ key: 'consent:cancelTop', label: app.t('common.cancel'), variant: 'secondary', onPress: () => app.host.back('button') }, t)));
         pg.add(ui.Text({ key: 'consent:scrollHint', text: app.t('consent.scroll'), style: t.type.secondary, color: t.colors.warning }));
-        ['consent.p1', 'consent.p2', 'consent.p3', 'consent.p4', 'consent.en'].forEach((k, i) => pg.add(ui.Text({ key: 'consent:p' + i, text: app.t(k), style: k === 'consent.en' ? t.type.secondary : t.type.body, color: k === 'consent.en' ? t.colors.textDim : t.colors.text, maxLines: 8, width: W })));
+        ['consent.p1', 'consent.p2', 'consent.p3', 'consent.p4', 'consent.p5', 'consent.en'].forEach((k, i) => pg.add(ui.Text({ key: 'consent:p' + i, text: app.t(k), style: k === 'consent.en' ? t.type.secondary : t.type.body, color: k === 'consent.en' ? t.colors.textDim : t.colors.text, maxLines: 8, width: W })));
         pg.add(ui.Text({ key: 'consent:version', text: app.t('consent.version', { v: SM.CONSENT_VERSION }), style: t.type.secondary, color: t.colors.textDim }));
         pg.add(kit.buttonRow(ctx, 'consent:buttons', [
             { key: 'consent:accept', label: app.t('consent.accept'), variant: 'primary', onPress: accept },

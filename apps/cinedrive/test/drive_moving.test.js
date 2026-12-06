@@ -10,6 +10,9 @@ const { describe, it } = require('../../../test/run');
 const { startHarness } = require('./harness');
 const { createDriveState } = require('../drive_state');
 const kit = require('../screen_kit');
+const SM = require('../settings_model');
+const fs = require('fs'), path = require('path');
+const { Settings } = require('../../../packages/core/settings');
 
 const wait = ms => new Promise(r => setTimeout(r, ms));
 const videoOps = h => h.lines().filter(l => /^VIDEO /.test(l));
@@ -124,6 +127,7 @@ describe('«Пауза» while moving holds through transient player states', ()
         const h = await startHarness({ player: true });
         try {
             await playMovie(h, 900002);
+            h.app.drive.allowOn();
             h.app.drive.update({ 'playback.drivingMode': 'videoForPassengers', 'playback.vimConsent': { version: 0 } });
             h.gate.set(false); await wait(30); await h.settle();
             assert.strictEqual(h.app.drive.decision().reason, 'consent_required');
@@ -268,11 +272,179 @@ describe('a broken platform fails closed', () => {
             startParkGate() { return { isParked: () => true, onChange() { throw new Error('FAKE broken gate'); } }; },
             createDriveLock() { throw new Error('FAKE broken lock'); }
         };
-        const ds = createDriveState({ platform: platform, log: { info() {}, warn: m => warns.push(m) } });
+        const ds = createDriveState({ platform: platform, allowed: true, log: { info() {}, warn: m => warns.push(m) } });
         assert.strictEqual(ds.moving(), true);
         assert.strictEqual(ds.decision().video, false);
-        ds.update({ 'playback.drivingMode': 'videoForPassengers', 'playback.vimConsent': { version: 1 } });
+        ds.update({ 'playback.drivingMode': 'videoForPassengers', 'playback.vimConsent': { version: SM.CONSENT_VERSION } });
         assert.strictEqual(ds.decision().video, false);
         assert.ok(warns.some(w => /broken lock/.test(w)) && warns.some(w => /broken gate/.test(w)));
+    });
+});
+
+describe('ADR-0020 rev 4: Search, keyboard and Settings in motion only for passengers (mode 3 armed)', () => {
+    const toastText = h => (h.host._toast ? h.host._toast.text : null);
+
+    it('mode 3 armed, moving: Search, its keyboard, Settings, a settings change and an editor keyboard all work', async function () {
+        this.timeout && this.timeout(20000);
+        const h = await startHarness({});
+        try {
+            await armMode3(h);
+            h.app.openSection('home'); await h.settle();
+            h.gate.set(false); await h.settle();
+            assert.strictEqual(h.app.drive.decision().reason, 'passenger_video');
+            assert.strictEqual(h.app.drive.restricted(), false);
+            assert.notStrictEqual(h.find('rail:search:label').props.color, h.host.theme.colors.textDisabled, 'rail not shown locked');
+            h.press('rail:search'); await h.settle();
+            assert.strictEqual(h.top().id, 'search');
+            h.press('search:field'); await h.settle();
+            assert.strictEqual(h.top().id, 'keyboard', 'search keyboard opens for passengers');
+            const kb = h.top();
+            kb.osk.value = 'fixture';
+            kb.press({ id: 'done', kind: 'done' });
+            await h.settle();
+            assert.strictEqual(h.top().id, 'search');
+            assert.strictEqual(h.top().model.query, 'fixture', 'query taken from the keyboard');
+            h.press('rail:settings'); await h.settle();
+            assert.strictEqual(h.top().id, 'settings');
+            h.press('set:cat:player'); await h.settle();
+            const before = h.fake.settings['player.resume'];
+            h.press('set:pl:resume'); await h.settle();
+            assert.strictEqual(h.fake.settings['player.resume'], !before, 'a settings change in motion (passengers)');
+            h.press('set:cat:parsers'); await h.settle();
+            h.press('set:p0:edit'); await h.settle();
+            assert.strictEqual(h.top().id, 'edit:parser');
+            assert.ok(!h.find('ed:moving'), 'no «changes unavailable» note');
+            h.press('ed:url'); await h.settle();
+            assert.strictEqual(h.top().id, 'keyboard', 'editor keyboard opens');
+            // the car stops being "passenger mode" (switched off): the open keyboard closes at once
+            h.app.drive.disarm(); await h.settle();
+            assert.notStrictEqual(h.top().id, 'keyboard', 'keyboard closed when the lock went');
+            assert.strictEqual(h.app.drive.restricted(), true);
+        } finally { await h.stop(); }
+    });
+    it('moving in «Пауза», «Только звук» and mode 3 not armed: Search, keyboard and Settings blocked with a toast', async function () {
+        this.timeout && this.timeout(20000);
+        const h = await startHarness({});
+        try {
+            const blocked = label => {
+                h.app.openSection('home');
+                h.host._toast = null;
+                h.press('rail:search');
+                assert.notStrictEqual(h.top().id, 'search', label + ': search opened');
+                assert.strictEqual(toastText(h), h.app.t('toast.moving'), label + ': search toast');
+                h.host._toast = null;
+                h.press('rail:settings');
+                assert.notStrictEqual(h.top().id, 'settings', label + ': settings opened');
+                assert.strictEqual(toastText(h), h.app.t('toast.moving'), label + ': settings toast');
+                h.host._toast = null;
+                assert.strictEqual(h.app.open('keyboard', { title: 'x', onDone() {} }), null, label + ': keyboard opened');
+                assert.strictEqual(toastText(h), h.app.t('common.movingBlocked'), label + ': keyboard toast');
+                assert.strictEqual(h.app.drive.restricted(), true, label);
+            };
+            h.gate.set(false); await h.settle();
+            blocked('pause');
+            h.app.drive.update({ 'playback.drivingMode': 'audioOnly' }); await h.settle();
+            blocked('audioOnly');
+            // mode 3 with a valid agreement but chosen while moving: not armed until the next stop
+            h.app.drive.allowOn();
+            h.app.drive.update({ 'playback.drivingMode': 'videoForPassengers', 'playback.vimConsent': { version: SM.CONSENT_VERSION }, 'playback.vimArmed': false });
+            await h.settle();
+            assert.strictEqual(h.app.drive.decision().reason, 'not_armed');
+            blocked('mode 3 not armed');
+            // mode 3 with an old agreement version: also blocked
+            h.app.drive.update({ 'playback.vimConsent': { version: SM.CONSENT_VERSION - 1 } }); await h.settle();
+            assert.strictEqual(h.app.drive.decision().reason, 'consent_required');
+            blocked('mode 3 old agreement');
+        } finally { await h.stop(); }
+    });
+    it('Settings open in motion (mode 3 armed): arming another mode, the agreement and «Только звук» stay parked-only', async function () {
+        this.timeout && this.timeout(20000);
+        const h = await startHarness({});
+        try {
+            await armMode3(h);
+            h.gate.set(false); await h.settle();
+            assert.strictEqual(h.top().id, 'settings');
+            h.host._toast = null;
+            h.press('set:drive:audioOnly'); await h.settle();
+            assert.strictEqual(h.fake.settings['playback.drivingMode'], 'videoForPassengers');
+            assert.ok(!h.find('set:dlg'), 'no audio-only dialog in motion');
+            assert.strictEqual(toastText(h), h.app.t('settings.drive.parkedOnly'));
+            assert.ok(h.find('set:drive:parked'), '«только на стоянке» note');
+            // off still works at once; after it Settings are locked like in «Пауза»
+            h.press('set:drive:pause'); await h.settle();
+            assert.strictEqual(h.fake.settings['playback.drivingMode'], 'pause');
+            assert.strictEqual(h.app.drive.restricted(), true);
+            h.press('set:drive:videoForPassengers'); await h.settle();
+            assert.strictEqual(h.top().id, 'settings', 'no agreement page in motion');
+            assert.strictEqual(h.fake.settings['playback.drivingMode'], 'pause', 'mode 3 not switched on in motion');
+            const before = h.fake.settings['player.resume'];
+            h.press('set:pl:resume'); await h.settle();
+            assert.strictEqual(h.fake.settings['player.resume'], before, 'locked again after the off');
+        } finally { await h.stop(); }
+    });
+    it('the first-run wizard stays blocked in motion even with mode 3 armed', async function () {
+        this.timeout && this.timeout(20000);
+        const h = await startHarness({ profile: 'empty' });
+        try {
+            assert.strictEqual(h.top().id, 'wizard');
+            assert.ok(await h.app.driveOn({ 'playback.vimConsent': { version: SM.CONSENT_VERSION }, 'playback.drivingMode': 'videoForPassengers' }));
+            await h.settle();
+            assert.strictEqual(h.app.drive.lockState().armed, true, 'armed while parked');
+            h.gate.set(false); await h.settle();
+            assert.strictEqual(h.app.drive.decision().reason, 'passenger_video');
+            assert.strictEqual(h.top().id, 'wizard');
+            assert.ok(h.find('wz:moving'), '«остановитесь» note');
+            h.top().go('parser'); await h.settle();
+            h.host._toast = null;
+            h.press('wz:p:url'); await h.settle();
+            assert.strictEqual(h.top().id, 'wizard', 'the wizard keyboard is parked-only');
+            assert.strictEqual(toastText(h), h.app.t('common.movingBlocked'));
+            // a wizard keyboard already open when the car starts closes, also in mode 3
+            h.gate.set(true); await h.settle();
+            h.press('wz:p:url'); await h.settle();
+            assert.strictEqual(h.top().id, 'keyboard');
+            h.gate.set(false); await h.settle();
+            assert.strictEqual(h.top().id, 'wizard', 'closed in motion');
+        } finally { await h.stop(); }
+    });
+});
+
+describe('ADR-0020 rev 4: agreement version bump', () => {
+    it('Core: a stored agreement of the previous version is not valid; mode 3 falls back to «Пауза», arming off', () => {
+        const tmp = require('../../../test/lib/tmp');
+        const dir = tmp.mkdtemp('cd-consent-');
+        try {
+            assert.ok(SM.CONSENT_VERSION >= 2, 'rev 4 bumped the agreement version');
+            fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ schema: 2, values: {
+                'playback.drivingMode': 'videoForPassengers', 'playback.vimConsent': { version: SM.CONSENT_VERSION - 1, acceptedAt: 1 }, 'playback.vimArmed': true } }), { mode: 0o600 });
+            const s = new Settings({ dir: dir, clock: () => 42 });
+            s.load();
+            assert.strictEqual(s.value('playback.drivingMode'), 'pause');
+            assert.strictEqual(s.value('playback.vimArmed'), false);
+            // the UI's lock agrees: the old agreement does not arm, and mode 3 cannot be set without a new one
+            const ds = createDriveState({ allowed: true, gate: { isParked: () => true, onChange: () => () => {} }, log: { info() {}, warn() {} } });
+            ds.update({ 'playback.drivingMode': 'videoForPassengers', 'playback.vimConsent': { version: SM.CONSENT_VERSION - 1 }, 'playback.vimArmed': true });
+            assert.strictEqual(ds.lockState().consentOk, false);
+            assert.strictEqual(ds.lockState().armed, false);
+            assert.throws(() => s.set({ 'playback.drivingMode': 'videoForPassengers' }), /consent required/);
+        } finally { tmp.rmrf(dir); }
+    });
+    it('UI: with an old agreement «Видео в движении» asks for the new agreement again (parked only)', async function () {
+        this.timeout && this.timeout(20000);
+        const h = await startHarness({});
+        try {
+            h.app.drive.update({ 'playback.vimConsent': { version: SM.CONSENT_VERSION - 1 } });
+            h.app.open('settings', { cat: 'player' }); await h.settle();
+            h.gate.set(false); await h.settle();
+            h.top().setMode('videoForPassengers'); await h.settle();
+            assert.strictEqual(h.top().id, 'settings', 'not in motion');
+            h.gate.set(true); await h.settle();
+            h.top().setMode('videoForPassengers'); await h.settle();
+            assert.strictEqual(h.top().id, 'consent', 'the agreement is asked again');
+            assert.ok(h.find('consent:p4') && h.find('consent:p4').props.text === h.app.t('consent.p5'), 'passengers-only point shown');
+            const pg = h.find('consent:page'); pg.state.scroll = pg.state.max; h.clk.advance(1);
+            h.top().accept(); await h.settle();
+            assert.strictEqual(h.fake.settings['playback.vimConsent'].version, SM.CONSENT_VERSION);
+        } finally { await h.stop(); }
     });
 });

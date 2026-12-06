@@ -22,12 +22,18 @@
 //   diagNetMs (tests only): {dns, https, total} overrides diag.net's time budget.
 // - playerCtlPath: the player's player-ctl.sock (CINEDRIVE_PLAYER_CTL_SOCK); without it
 //   playback.prepare answers player_down.
+// - streamProxy (tests; default packages/core/stream_proxy.js): relays an https TorrServer to the
+//   http-only player on 127.0.0.1 (ADR-0029). It listens only once an https stream is opened.
 // - The socket is chmod'ed to opts.socketMode (default 0600) after every listen(); `checkPeer`
 //   (SO_PEERCRED) admits only the app uid. Without checkPeer every connection is refused (fail
 //   closed) unless allowAnyPeer is set.
 // - builtinTmdbKey: the build's own TMDB key (ADR-0026, packages/core/builtin_tmdb_key.js); it wins
 //   over a stored `tmdb.key` and is registered with the log redactor. builtinTmdbKeyError: the
 //   loader's error ('invalid' | 'unreadable') when the key file is there but unusable (diag.status).
+// - Error reports (ADR-0028): reportRelayUrl (packages/core/report_relay.js; '' = none), logRing
+//   (packages/log/log.js createLogRing: the last log lines for report.preview), reportStartDelayMs
+//   (tests). Reports wait in <stateDir>/reports/ when offline and are re-sent when net.state turns ok.
+//   The relay call uses the shared transport but is not recorded as a service in diag.status.
 // - Park-gate independent: nothing here reads vehicle signals.
 
 const path = require('path');
@@ -37,6 +43,8 @@ const { buildCommands } = require('./core_api');
 const { createNetState } = require('./net_state');
 const { createSources } = require('./core_sources');
 const { createPlayback } = require('./core_playback');
+const { createReports } = require('./core_reports');
+const { createStreamProxy } = require('./stream_proxy');
 const { createCatalog } = require('../catalog/catalog_service');
 const { createJsonCache } = require('../catalog/tmdb_cache');
 const { createImageStore } = require('../images/image_store');
@@ -94,14 +102,18 @@ function createCore(opts) {
     const settings = new Settings({ dir: opts.stateDir, log: log.child('settings'), clock: clock, appUid: opts.appUid, builtinTmdbKey: builtinTmdbKey, builtinTmdbKeyError: opts.builtinTmdbKeyError });
     const library = createLibrary({ dir: opts.stateDir, clock: clock, log: log, onChange: (what, key) => broadcast('library.changed', key ? { what: what, key: key } : { what: what }) });
     const history = createSelectionHistory({ dir: opts.stateDir, clock: clock, log: log });
-    const net = createNetState({ clock: clock, onChange: v => broadcast('net.state', v) });
+    const reports = createReports({ dir: opts.stateDir, http: http, relayUrl: opts.reportRelayUrl || '', clock: clock, log: log.child('report'), version: version,
+        startDelayMs: opts.reportStartDelayMs, onChange: v => broadcast('report.changed', v) });
+    const net = createNetState({ clock: clock, onChange: v => { broadcast('net.state', v); if (v && v.state === 'ok') reports.onNetOk(); } });
     const jsonCache = createJsonCache({ dir: opts.cacheDir || path.join(opts.stateDir, 'cache'), clock: clock, log: log.child('cache') });
     const imageStore = createImageStore({ dir: opts.imgDir || path.join(opts.stateDir, 'img'), log: log.child('img') });
     const catalog = createCatalog({ settings: settings, http: serviceHttp(http, net, 'tmdb'), cache: jsonCache, net: net, log: log.child('tmdb') });
     const images = createImageService({ store: imageStore, http: serviceHttp(http, net, 'images'), imageBase: () => settings.value('tmdb.imageBase'), log: log.child('img') });
     let playback = null;
     const sources = createSources({ settings: settings, catalog: catalog, http: serviceHttp(http, net, 'parser'), history: history, caps: () => playback.caps(), clock: clock, log: log.child('sources') });
-    playback = createPlayback({ settings: settings, sources: sources, library: library, history: history, http: serviceHttp(http, net, 'torrserver'), stateDir: opts.stateDir,
+    // same trust rules as the TorrServer control calls: Core's http defaults carry no extra `ca`
+    const streamProxy = opts.streamProxy || createStreamProxy({ log: log.child('relay') });
+    playback = createPlayback({ streamProxy: streamProxy, settings: settings, sources: sources, library: library, history: history, http: serviceHttp(http, net, 'torrserver'), stateDir: opts.stateDir,
         playerCtlPath: opts.playerCtlPath, connectCtl: opts.connectCtl, version: version, clock: clock, log: log.child('playback'),
         pollMs: opts.pollMs, preloadStallMs: opts.preloadStallMs, preloadIntervalMs: opts.preloadIntervalMs, workBudgetMs: opts.workBudgetMs });
 
@@ -119,6 +131,7 @@ function createCore(opts) {
         playback.open();
         jsonCache.open();
         imageStore.open();
+        reports.open();
         applyCacheBudget();
         const startedAt = clock();
         const built = buildCommands({
@@ -126,7 +139,8 @@ function createCore(opts) {
             imageStore: imageStore, jsonCache: jsonCache, net: net, version: version, platform: opts.platform || 'emu',
             clock: clock, startedAt: startedAt, broadcast: broadcast, applyCacheBudget: applyCacheBudget, log: log,
             http: http, dnsStatus: typeof opts.dnsStatus === 'function' ? opts.dnsStatus : defaultDnsStatus,
-            lookup: typeof opts.lookup === 'function' ? opts.lookup : undefined, diagNetMs: opts.diagNetMs
+            lookup: typeof opts.lookup === 'function' ? opts.lookup : undefined, diagNetMs: opts.diagNetMs,
+            reports: reports, logRing: opts.logRing || null, reportSecrets: builtinTmdbKey ? [builtinTmdbKey] : []
         });
         server = createIpcServer({
             path: opts.socketPath,
@@ -159,11 +173,13 @@ function createCore(opts) {
         library.close();
         history.close();
         playback.close();
+        reports.close();
+        await streamProxy.close();
         if (started) log.info('core stopped');
         started = false;
     }
 
-    return { start: start, stop: stop, settings: settings, library: library, net: net, imageStore: imageStore, jsonCache: jsonCache, sources: sources, playback: playback, PROTO: PROTO };
+    return { start: start, stop: stop, settings: settings, library: library, net: net, imageStore: imageStore, jsonCache: jsonCache, sources: sources, playback: playback, reports: reports, PROTO: PROTO };
 }
 
 module.exports = { createCore: createCore, PROTO: PROTO, imageBudget: imageBudget, IMG_RAM_CAP_MGU: IMG_RAM_CAP_MGU };

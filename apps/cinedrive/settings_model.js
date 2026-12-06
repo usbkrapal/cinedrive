@@ -31,6 +31,8 @@ function urlProblem(u, httpsOnly) {
     if (httpsOnly && m[1].toLowerCase() !== 'https') return 'https';
     return '';
 }
+/** A TorrServer login HTTP Basic can carry (no ':'; Core's settings.set refuses it too). */
+function tsUserOk(u) { return S.TS_USER.test(String(u || '')); }
 /** The host of a URL for display (never the path or anything after it). */
 function hostOf(u) { const m = /^https?:\/\/([^/?#@]+)/i.exec(String(u || '')); return m ? m[1] : ''; }
 
@@ -63,7 +65,7 @@ function withCleared(values, keys) {
 function save(app, patch, opts) {
     const o = opts || {};
     return app.call('settings.set', { values: patch }).then(r => {
-        const values = withCleared(r.values, r.changed);
+        const cleared = withCleared(r.values, r.changed), values = app.drive && app.drive.accept ? app.drive.accept(cleared) : cleared;
         if (app.settings) Object.keys(values).forEach(k => { app.settings[k] = values[k]; });
         if (app.drive) app.drive.update(values);
         if (!o.quiet) app.toast(app.t('settings.saved'));
@@ -105,7 +107,7 @@ function testResult(app, r) {
     if (cause) extra.push(app.t('settings.test.code', { c: cause }));
     if (r.clockSuspect === true) extra.push(app.t('settings.test.clock'));
     if (extra.length) msg += ' · ' + extra.join(' · ');
-    return { ok: false, text: app.t('settings.test.fail', { msg: msg }), cause: cause || null };
+    return { ok: false, text: app.t('settings.test.fail', { msg: msg }), cause: cause || null, status: r.status };
 }
 /** settings.test of a saved entry -> a short localized result line. */
 function testText(app, r) { return testResult(app, r).text; }
@@ -113,8 +115,8 @@ function testText(app, r) { return testResult(app, r).text; }
 function runTestResult(app, kind, entryId) {
     const a = { kind: kind };
     if (entryId) a.entryId = entryId;
-    return app.call('settings.test', a).then(r => testResult(app, r), e => ({ ok: false, text: app.t('settings.test.fail', { msg: kit.errorText(app, e) }) }));
+    return app.call('settings.test', a).then(r => testResult(app, r), e => ({ ok: false, text: app.t('settings.test.fail', { msg: kit.errorText(app, e) }), status: (e && e.code) || 'internal' }));
 }
 function runTest(app, kind, entryId) { return runTestResult(app, kind, entryId).then(r => r.text); }
 
-module.exports = { withCleared: withCleared, cycle: cycle, value: value, urlProblem: urlProblem, hostOf: hostOf, newEntryId: newEntryId, writable: writable, save: save, testText: testText, testResult: testResult, runTest: runTest, runTestResult: runTestResult, SETTINGS: S.SETTINGS, CONSENT_VERSION: S.CONSENT_VERSION };
+module.exports = { withCleared: withCleared, cycle: cycle, value: value, urlProblem: urlProblem, tsUserOk: tsUserOk, hostOf: hostOf, newEntryId: newEntryId, writable: writable, save: save, testText: testText, testResult: testResult, runTest: runTest, runTestResult: runTestResult, SETTINGS: S.SETTINGS, CONSENT_VERSION: S.CONSENT_VERSION };

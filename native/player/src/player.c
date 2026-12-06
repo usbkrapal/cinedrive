@@ -57,6 +57,12 @@ void cd_config_defaults(cd_config *c)
     cd_vdec_cfg_defaults(&c->vdec);
     c->caps = NULL;
     c->idle_close_ms = 60000;
+    c->open_timeout_ms = 120000;
+    c->http_connect_ms = 0;
+    c->http_header_ms = 0;
+    c->http_idle_ms = 0;
+    c->stop_timeout_ms = 3000;
+    c->progress_ms = 500;
 }
 
 typedef struct qpkt {
@@ -117,11 +123,15 @@ struct cd_player {
     int degraded;                   /* flags.degraded: hardware expected for this codec, software in use */
     char audio_player[16];          /* last MediaPlayer state reported by the UI */
     uint64_t clock_ticks, clock_ignored;
+    const char *degraded_reason;    /* hw_timeout | hw_open | hw_failed while degraded */
+    int64_t opened_at, buffering_since, last_progress;
+    int muted;                      /* wedged: no more events from this player */
+    int wedged, released, reap_done;
+    cd_net_stats net;               /* __atomic: written by demux (source), read by tick */
 
     /* --- thread-owned --- */
     pthread_t demux_th, vout_th;
     int demux_started, vout_started;
-    int session_counter;
     cd_source src;
     AVIOContext *avio;
     AVFormatContext *fmt;
@@ -145,8 +155,10 @@ struct cd_player {
 /* ------------------------------------------------------------------------------------------ */
 /* events                                                                                       */
 
+/* mu held (every caller). */
 static void emit_jw(cd_player *p, cd_jw *w, int coalescable)
 {
+    if (p->muted) return; /* abandoned after a stuck stop: a fresh player talks to the UI now */
     if (cd_jw_end(w) < 0) { cd_log("event too large, dropped"); return; }
     p->emit(p->ud, w->buf, coalescable);
 }
@@ -179,6 +191,7 @@ static void set_state(cd_player *p, cd_state to, const char *reason)
     if (from == CD_ST_PLAYING && to != CD_ST_PLAYING) { p->clk_media = clock_pos(p); p->clk_run = 0; }
     if (to == CD_ST_PLAYING && from != CD_ST_PLAYING) { p->clk_mono = cd_now_ms(); p->clk_run = 1; }
     if (to == CD_ST_SUSPENDED) p->suspended_at = cd_now_ms();
+    if (to == CD_ST_BUFFERING && from != CD_ST_BUFFERING) p->buffering_since = cd_now_ms();
     p->state = to;
     cd_jw_begin(&w, buf, sizeof buf);
     cd_jw_str(&w, "ev", "state");
@@ -350,6 +363,7 @@ static int audio_open(cd_player *p, int64_t start_ms)
     cd_jw w;
     afile *f;
     pthread_mutex_lock(&p->mu);
+    if (p->wedged) { pthread_mutex_unlock(&p->mu); return -1; } /* abandoned: its files are gone for good */
     if (p->nafiles >= MAX_AFILES) afiles_cleanup_locked(p, 0);
     if (p->nafiles >= MAX_AFILES) { pthread_mutex_unlock(&p->mu); return -1; }
     f = &p->afiles[p->nafiles];
@@ -513,14 +527,21 @@ static void show(cd_player *p, AVFrame *fr, int64_t f_ms)
 /* mu held: records the decoder now in use; flags.degraded = the probe found a hardware path for
  * this codec but software is decoding (hardware open failed, or a mid-stream fallback). Emits flags
  * when anything changed. */
-static void set_decoder_locked(cd_player *p, cd_dec_kind kind)
+static void set_decoder_locked(cd_player *p, cd_dec_kind kind, const char *reason)
 {
     enum AVCodecID id = p->fmt->streams[p->vidx]->codecpar->codec_id;
     cd_dec_kind want = id == AV_CODEC_ID_H264 ? p->cfg.caps->h264 : id == AV_CODEC_ID_HEVC ? p->cfg.caps->hevc : CD_DEC_NONE;
     int degraded = want == CD_DEC_HW && kind != CD_DEC_HW;
+    if (degraded) {
+        if (reason) p->degraded_reason = reason;
+        else if (!p->degraded_reason) p->degraded_reason = "hw_open";
+    } else {
+        p->degraded_reason = NULL;
+    }
     if (p->dec_kind == kind && p->degraded == degraded) return;
     p->dec_kind = kind;
     p->degraded = degraded;
+    if (degraded) cd_log("vdec: degraded (%s): software decode", p->degraded_reason);
     emit_flags_locked(p);
 }
 
@@ -538,7 +559,7 @@ static int hw_fallback_locked(cd_player *p)
     cd_log("vdec: hardware decoder failed, %s", d ? "software fallback" : "no software path");
     if (!d) { fail_locked(p, "decoder_init", "hw_failed", 0); return -1; }
     p->dec = d;
-    set_decoder_locked(p, cd_vdec_kind(d));
+    set_decoder_locked(p, cd_vdec_kind(d), "hw_failed");
     if (p->state != CD_ST_SEEKING) {
         p->seek_target = clock_pos(p);
         p->seek_resync = 1;
@@ -557,9 +578,9 @@ static int ensure_decoder_locked(cd_player *p)
     pthread_mutex_unlock(&p->mu);
     d = cd_vdec_open(&p->cfg.vdec, p->cfg.caps, p->fmt->streams[p->vidx]->codecpar, p->vtb, 1, &why);
     pthread_mutex_lock(&p->mu);
-    if (!d) { fail_locked(p, "decoder_init", why, 0); return -1; }
+    if (!d) { if (!p->abort) fail_locked(p, "decoder_init", why, 0); return -1; }
     p->dec = d;
-    set_decoder_locked(p, cd_vdec_kind(d));
+    set_decoder_locked(p, cd_vdec_kind(d), cd_vdec_hw_fail(d));
     return 0;
 }
 
@@ -781,14 +802,16 @@ static const char *codec_name(enum AVCodecID id)
 
 static void emit_info(cd_player *p)
 {
-    static char buf[EV_BUF];
+    char buf[EV_BUF]; /* not static: an abandoned player's demux thread may run at the same time */
     char tmp[512];
+    cd_caps caps;
     cd_jw w;
     unsigned i;
     const AVCodecParameters *vp = p->fmt->streams[p->vidx]->codecpar;
     AVRational fr = p->fmt->streams[p->vidx]->avg_frame_rate;
     const char *prof = avcodec_profile_name(vp->codec_id, vp->profile);
     int first = 1;
+    cd_vdec_caps_now(p->cfg.caps, &caps);
     cd_jw_begin(&w, buf, sizeof buf);
     cd_jw_str(&w, "ev", "info");
     /* unknown duration (-1: no container duration): leave the key out (PLAYER_CLIENT.md: optional, ≥ 0) */
@@ -806,8 +829,8 @@ static void emit_info(cd_player *p)
     cd_jw_append_quoted(&w, prof ? prof : "");
     {
         /* the decoder the session will try first (flags.degraded tells if it fell back to sw) */
-        cd_dec_kind k = vp->codec_id == AV_CODEC_ID_H264 ? p->cfg.caps->h264
-                      : vp->codec_id == AV_CODEC_ID_HEVC ? p->cfg.caps->hevc : CD_DEC_NONE;
+        cd_dec_kind k = vp->codec_id == AV_CODEC_ID_H264 ? caps.h264
+                      : vp->codec_id == AV_CODEC_ID_HEVC ? caps.hevc : CD_DEC_NONE;
         snprintf(tmp, sizeof tmp, ",\"w\":%d,\"h\":%d,\"fps\":%.3f,\"decoder\":\"%s\",\"pixfmt\":", vp->width, vp->height,
                  fr.den ? (double)fr.num / fr.den : 0.0, cd_dec_kind_name(k));
     }
@@ -836,6 +859,27 @@ static void emit_info(cd_player *p)
     pthread_mutex_unlock(&p->mu);
 }
 
+/* demux thread, mu held: the source gave up. A `network` error carries "<reason> <head|tail>
+ * <offset>" (cd_source_net_detail) when an HTTP attempt failed, else `fallback`. */
+static void fail_source_locked(cd_player *p, const char *code, const char *fallback)
+{
+    char d[160];
+    const char *detail = fallback;
+    int net = strcmp(code, "network") == 0;
+    if (net && p->src.is_http && p->src.last_why) {
+        cd_source_net_detail(&p->src, d, sizeof d);
+        detail = d;
+    }
+    fail_locked(p, code, detail, net);
+}
+
+static void fail_source(cd_player *p, const char *code, const char *fallback)
+{
+    pthread_mutex_lock(&p->mu);
+    fail_source_locked(p, code, fallback);
+    pthread_mutex_unlock(&p->mu);
+}
+
 /* Resolving: open, probe, pick tracks, check codecs. 0 or -1 (session already failed/aborted). */
 static int resolve(cd_player *p)
 {
@@ -844,15 +888,25 @@ static int resolve(cd_player *p)
     int r, nth = 0, first_audio = -1, req_audio = -1;
     uint8_t *buf;
     AVCodecParameters *vp;
-    r = cd_source_open(&p->src, p->url, p->has_auth ? p->user : NULL, p->pass, &p->abort, p->cfg.net_retry_ms,
-                       on_net, p, &code, &why);
+    cd_source_opts so;
+    cd_caps caps;
+    memset(&so, 0, sizeof so);
+    so.retry_budget_ms = p->cfg.net_retry_ms;
+    so.deadline_ms = p->opened_at + p->cfg.open_timeout_ms;
+    so.connect_timeout_ms = p->cfg.http_connect_ms;
+    so.header_timeout_ms = p->cfg.http_header_ms;
+    so.idle_timeout_ms = p->cfg.http_idle_ms;
+    so.on_net = on_net;
+    so.ud = p;
+    so.stats = &p->net;
+    r = cd_source_open(&p->src, p->url, p->has_auth ? p->user : NULL, p->pass, &p->abort, &so, &code, &why);
     pthread_mutex_lock(&p->mu);
     cd_wipe(p->url, sizeof p->url); /* the source keeps what it needs; no URL copy stays around */
     cd_wipe(p->user, sizeof p->user);
     cd_wipe(p->pass, sizeof p->pass);
     pthread_mutex_unlock(&p->mu);
     if (r < 0) {
-        if (!p->abort) fail(p, code, why, strcmp(code, "network") == 0);
+        if (!p->abort) fail_source(p, code, why);
         return -1;
     }
     cd_log("source: %s", p->src.host); /* host only */
@@ -872,17 +926,18 @@ static int resolve(cd_player *p)
     if (r < 0) {
         p->fmt = NULL; /* freed by avformat_open_input */
         if (p->abort) return -1;
-        if (p->src.fatal) fail(p, p->src.fatal, "read", strcmp(p->src.fatal, "network") == 0);
+        if (p->src.fatal) fail_source(p, p->src.fatal, "read");
         else fail(p, "bad_media", "container", 0);
         return -1;
     }
     r = avformat_find_stream_info(p->fmt, NULL);
     if (r < 0) {
         if (p->abort) return -1;
-        if (p->src.fatal) fail(p, p->src.fatal, "read", strcmp(p->src.fatal, "network") == 0);
+        if (p->src.fatal) fail_source(p, p->src.fatal, "read");
         else fail(p, "bad_media", "probe", 0);
         return -1;
     }
+    if (p->abort) return -1;
     p->vidx = av_find_best_stream(p->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     if (p->vidx < 0) { fail(p, "bad_media", "no_video", 0); return -1; }
     p->base_ms = p->fmt->start_time != AV_NOPTS_VALUE ? p->fmt->start_time / 1000 : 0;
@@ -908,9 +963,10 @@ static int resolve(cd_player *p)
     if (p->audio_track_req >= 0) p->aidx = req_audio;
     emit_info(p); /* before any codec refusal, so the UI can list the tracks */
     /* H.264 always (hw or sw); HEVC only when the probe found a hardware path or --sw-hevc is set
-     * (ADR-0003 HEVC gate). The caps are the same ones hello/status report to Core. */
-    if (!(vp->codec_id == AV_CODEC_ID_H264 && p->cfg.caps->h264 != CD_DEC_NONE)
-        && !(vp->codec_id == AV_CODEC_ID_HEVC && p->cfg.caps->hevc != CD_DEC_NONE)) {
+     * (ADR-0003 HEVC gate) and is still usable. The caps are the same ones hello/status report to Core. */
+    cd_vdec_caps_now(p->cfg.caps, &caps);
+    if (!(vp->codec_id == AV_CODEC_ID_H264 && caps.h264 != CD_DEC_NONE)
+        && !(vp->codec_id == AV_CODEC_ID_HEVC && caps.hevc != CD_DEC_NONE)) {
         fail(p, "unsupported_video_codec", codec_name(vp->codec_id), 0);
         return -1;
     }
@@ -946,10 +1002,10 @@ static int connect_session(cd_player *p)
     cd_vdec *d;
     int r;
     d = cd_vdec_open(&p->cfg.vdec, p->cfg.caps, p->fmt->streams[p->vidx]->codecpar, p->vtb, 1, &why);
-    if (!d) { fail(p, "decoder_init", why, 0); return -1; }
+    if (!d) { if (!p->abort) fail(p, "decoder_init", why, 0); return -1; }
     pthread_mutex_lock(&p->mu);
     p->dec = d;
-    set_decoder_locked(p, cd_vdec_kind(d));
+    set_decoder_locked(p, cd_vdec_kind(d), cd_vdec_hw_fail(d));
     pthread_mutex_unlock(&p->mu);
     if ((r = cd_mgvf_open(&p->mgvf, p->cfg.mgvf_path, p->cfg.mgvf_create, p->cfg.mgvf_owner)) < 0) {
         cd_log("mgvf: cannot open frame file (%s)", strerror(-r));
@@ -957,7 +1013,10 @@ static int connect_session(cd_player *p)
         return -1;
     }
     if (p->aidx >= 0) {
-        snprintf(p->sdir, sizeof p->sdir, "%s/s%d-%d", p->cfg.media_dir, (int)getpid(), ++p->session_counter);
+        /* process-wide counter: an abandoned player's session dir may still exist (stop_ev) */
+        static int session_counter;
+        snprintf(p->sdir, sizeof p->sdir, "%s/s%d-%d", p->cfg.media_dir, (int)getpid(),
+                 __atomic_add_fetch(&session_counter, 1, __ATOMIC_RELAXED));
         if (mkdir(p->sdir, 0711) < 0 || chmod(p->sdir, 0711) < 0) {
             cd_log("audio: cannot create session dir (%s)", strerror(errno));
             p->sdir[0] = '\0';
@@ -986,6 +1045,8 @@ static void *demux_main(void *arg)
     if (connect_session(p) < 0) goto out;
     pthread_mutex_lock(&p->mu);
     if (p->abort || p->state != CD_ST_CONNECTING) { pthread_mutex_unlock(&p->mu); goto out; }
+    if (p->src.fatal) { fail_source_locked(p, p->src.fatal, "read"); pthread_mutex_unlock(&p->mu); goto out; }
+    cd_source_set_deadline(&p->src, 0); /* the open cap ends here; outages have their own budget */
     sess_event(p, CD_EV_CONNECTED, NULL);
     my_gen = p->seek_gen;
     pthread_mutex_unlock(&p->mu);
@@ -1041,7 +1102,7 @@ static void *demux_main(void *arg)
             if (p->abort) break;
             pthread_mutex_lock(&p->mu);
             if (p->src.fatal) {
-                fail_locked(p, p->src.fatal, "read", strcmp(p->src.fatal, "network") == 0);
+                fail_source_locked(p, p->src.fatal, "read");
                 pthread_mutex_unlock(&p->mu);
                 break;
             }
@@ -1087,6 +1148,7 @@ static void *demux_main(void *arg)
         }
     }
 out:
+    if (p->afd >= 0) { close(p->afd); p->afd = -1; } /* a stuck vout must not keep the file's blocks */
     av_packet_free(&pkt);
     return NULL;
 }
@@ -1100,6 +1162,7 @@ cd_player *cd_player_new(const cd_config *cfg, cd_emit_fn emit, void *ud)
     pthread_condattr_t ca;
     if (!p) return NULL;
     p->cfg = *cfg;
+    p->cfg.vdec.abort = &p->abort; /* stop ends a hardware-open watchdog wait early */
     p->emit = emit;
     p->ud = ud;
     pthread_mutex_init(&p->mu, NULL);
@@ -1144,18 +1207,93 @@ static void teardown(cd_player *p)
     pthread_mutex_unlock(&p->mu);
 }
 
+static int g_abandoned; /* __atomic */
+
+int cd_player_abandoned(void) { return __atomic_load_n(&g_abandoned, __ATOMIC_RELAXED); }
+
+static void player_destroy(cd_player *p)
+{
+    if (p->wedged) __atomic_sub_fetch(&g_abandoned, 1, __ATOMIC_RELAXED); /* no other user is left */
+    pthread_mutex_destroy(&p->mu);
+    pthread_cond_destroy(&p->cv);
+    free(p);
+}
+
+/* Joins the session threads and tears the session down off the control thread, so a thread stuck
+ * in a driver or decoder call (or a stuck MFXClose in teardown) cannot block the control loop. */
+static void *reaper_main(void *arg)
+{
+    cd_player *p = arg;
+    int free_it;
+    pthread_join(p->demux_th, NULL);
+    if (p->vout_started) pthread_join(p->vout_th, NULL); /* set by demux: read after its join */
+    teardown(p);
+    pthread_mutex_lock(&p->mu);
+    p->reap_done = 1;
+    free_it = p->released;
+    pthread_cond_broadcast(&p->cv);
+    pthread_mutex_unlock(&p->mu);
+    if (free_it) {
+        player_destroy(p);
+        cd_log("player: an abandoned session finally ended; freed");
+    }
+    return NULL;
+}
+
 static const char *stop_ev(cd_player *p, cd_event ev, const char *reason)
 {
+    pthread_t rt;
+    pthread_attr_t at;
+    int reaped = 0;
     pthread_mutex_lock(&p->mu);
+    if (p->wedged) { pthread_mutex_unlock(&p->mu); return NULL; }
     if (cd_sm_next(p->state, ev) == CD_TR_INVALID) { pthread_mutex_unlock(&p->mu); return "bad_state"; }
     if (p->state == CD_ST_IDLE) { pthread_mutex_unlock(&p->mu); return NULL; }
     p->abort = 1;
     pthread_cond_broadcast(&p->cv);
     pthread_mutex_unlock(&p->mu);
-    if (p->demux_started) pthread_join(p->demux_th, NULL);
-    if (p->vout_started) pthread_join(p->vout_th, NULL);
+    if (p->demux_started) {
+        p->reap_done = 0;
+        pthread_attr_init(&at);
+        pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+        reaped = pthread_create(&rt, &at, reaper_main, p) == 0;
+        pthread_attr_destroy(&at);
+        if (reaped) {
+            int64_t deadline = cd_now_ms() + p->cfg.stop_timeout_ms;
+            pthread_mutex_lock(&p->mu);
+            while (!p->reap_done) {
+                int64_t left = deadline - cd_now_ms();
+                if (left <= 0) break;
+                timedwait_ms(p, left > 100 ? 100 : (int)left);
+            }
+            if (!p->reap_done) {
+                /* A session thread is stuck (a driver or decoder call that never returns). Report the
+                 * stop now and leave this player to the reaper; main.c swaps in a fresh one. */
+                cd_log("player: session threads did not stop within %d ms: abandoned to the reaper", p->cfg.stop_timeout_ms);
+                p->wedged = 1;
+                __atomic_add_fetch(&g_abandoned, 1, __ATOMIC_RELAXED);
+                if (p->dec_kind == CD_DEC_HW) {
+                    /* most likely a driver call: the next session must not go back to that driver */
+                    cd_vdec_hw_disable();
+                    cd_log("vdec: the abandoned session had a hardware decoder: software decode from now on");
+                }
+                p->clk_run = 0;
+                sess_event(p, ev, reason);
+                p->muted = 1;
+                /* the stuck thread may never end: give back now what is safe to free under the lock */
+                q_flush(p);
+                if (p->nafiles > 0) { afiles_cleanup_locked(p, 1); rmdir(p->sdir); }
+                pthread_mutex_unlock(&p->mu);
+                return NULL;
+            }
+            pthread_mutex_unlock(&p->mu);
+        } else {
+            pthread_join(p->demux_th, NULL);
+            if (p->vout_started) pthread_join(p->vout_th, NULL);
+        }
+    }
     p->demux_started = p->vout_started = 0;
-    teardown(p);
+    if (!reaped) teardown(p);
     pthread_mutex_lock(&p->mu);
     p->abort = 0;
     p->clk_run = 0;
@@ -1170,6 +1308,7 @@ const char *cd_player_open(cd_player *p, const cd_open_args *a)
 {
     if (cd_player_state(p) != CD_ST_IDLE) cd_player_stop(p, "open");
     pthread_mutex_lock(&p->mu);
+    if (p->wedged) { pthread_mutex_unlock(&p->mu); return "wedged"; }
     if (cd_sm_next(p->state, CD_EV_OPEN) < 0) { pthread_mutex_unlock(&p->mu); return "bad_state"; }
     snprintf(p->url, sizeof p->url, "%s", a->url);
     p->has_auth = a->user != NULL;
@@ -1204,6 +1343,13 @@ const char *cd_player_open(cd_player *p, const cd_open_args *a)
     p->degraded = 0;
     p->audio_player[0] = '\0';
     p->clock_ticks = p->clock_ignored = 0;
+    p->degraded_reason = NULL;
+    p->opened_at = cd_now_ms();
+    p->buffering_since = 0;
+    p->last_progress = 0;
+    __atomic_store_n(&p->net.attempt, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->net.wait_since, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->net.bytes, 0, __ATOMIC_RELAXED);
     sess_event(p, CD_EV_OPEN, "open");
     pthread_mutex_unlock(&p->mu);
     if (pthread_create(&p->demux_th, NULL, demux_main, p) != 0) {
@@ -1349,6 +1495,8 @@ void cd_player_status(cd_player *p, char *out, size_t cap)
     cd_jw_int(&w, "mgvfSeq", p->mgvf_seq);
     cd_jw_str(&w, "decoder", cd_dec_kind_name(p->dec_kind));
     cd_jw_bool(&w, "decoderOpen", p->dec != NULL);
+    if (p->degraded && p->degraded_reason) cd_jw_str(&w, "degradedReason", p->degraded_reason);
+    else cd_jw_null(&w, "degradedReason");
     if (p->audio_player[0]) cd_jw_str(&w, "audioPlayer", p->audio_player); else cd_jw_null(&w, "audioPlayer");
     snprintf(tmp, sizeof tmp, "{\"applied\":%llu,\"ignored\":%llu}", (unsigned long long)p->clock_ticks,
              (unsigned long long)p->clock_ignored);
@@ -1359,10 +1507,67 @@ void cd_player_status(cd_player *p, char *out, size_t cap)
     pthread_mutex_unlock(&p->mu);
 }
 
+/* mu held: the `progress` event (docs/PLAYER.md §7), at most one per cfg.progress_ms:
+ *   connecting    Resolving / Connecting (waitedMs since open)
+ *   reconnecting  flags.reconnecting (waitedMs since the outage began)
+ *   buffering     Buffering (waitedMs since it began, percent of the start threshold) */
+static void progress_locked(cd_player *p)
+{
+    char buf[256];
+    cd_jw w;
+    const char *stage = NULL;
+    int64_t now = cd_now_ms(), waited = 0, since;
+    int64_t attempt = __atomic_load_n(&p->net.attempt, __ATOMIC_RELAXED);
+    int64_t bytes = __atomic_load_n(&p->net.bytes, __ATOMIC_RELAXED);
+    int pct = -1;
+    switch (p->state) {
+    case CD_ST_RESOLVING: case CD_ST_CONNECTING:
+        stage = "connecting";
+        waited = now - p->opened_at;
+        break;
+    case CD_ST_IDLE: case CD_ST_ERROR: case CD_ST_ENDED:
+        break;
+    default:
+        if (p->reconnecting) {
+            stage = "reconnecting";
+            since = __atomic_load_n(&p->net.wait_since, __ATOMIC_RELAXED);
+            waited = since ? now - since : 0;
+        } else if (p->state == CD_ST_BUFFERING) {
+            int64_t need = p->cfg.start_ms;
+            if (need > p->cfg.vq_max_ms * 3 / 4) need = p->cfg.vq_max_ms * 3 / 4;
+            stage = "buffering";
+            waited = p->buffering_since ? now - p->buffering_since : 0;
+            pct = need > 0 ? (int)(buffered_ms(p) * 100 / need) : 99;
+            if (pct > 99) pct = 99;
+            if (pct < 0) pct = 0;
+        }
+    }
+    if (!stage || now - p->last_progress < p->cfg.progress_ms) return;
+    p->last_progress = now;
+    cd_jw_begin(&w, buf, sizeof buf);
+    cd_jw_str(&w, "ev", "progress");
+    cd_jw_str(&w, "stage", stage);
+    cd_jw_int(&w, "attempt", attempt > 0 ? attempt : 1);
+    cd_jw_int(&w, "waitedMs", waited > 0 ? waited : 0);
+    cd_jw_int(&w, "bytes", bytes);
+    if (pct >= 0) cd_jw_int(&w, "percent", pct);
+    emit_jw(p, &w, CD_COAL_PROGRESS);
+}
+
 void cd_player_tick(cd_player *p, int suspend_timeout_ms)
 {
     int timeout = 0;
     pthread_mutex_lock(&p->mu);
+    progress_locked(p);
+    if ((p->state == CD_ST_RESOLVING || p->state == CD_ST_CONNECTING) && !p->abort
+        && cd_now_ms() - p->opened_at >= (int64_t)p->cfg.open_timeout_ms + 15000) {
+        /* Safety net: every wait of the source is capped at open_timeout_ms; getting here means
+         * something else held the session (e.g. a decoder open past its watchdog). */
+        cd_log("session: still %s %d ms after open: giving up", cd_state_name(p->state), p->cfg.open_timeout_ms + 15000);
+        p->abort = 1;
+        pthread_cond_broadcast(&p->cv);
+        fail_locked(p, "network", "open_timeout", 1);
+    }
     if (p->state == CD_ST_PLAYING && cd_now_ms() - p->last_time_emit >= 250) {
         char buf[256];
         cd_jw w;
@@ -1372,18 +1577,45 @@ void cd_player_tick(cd_player *p, int suspend_timeout_ms)
         cd_jw_int(&w, "posMs", clock_pos(p));
         if (p->duration_ms >= 0) cd_jw_int(&w, "durationMs", p->duration_ms);
         cd_jw_int(&w, "bufferedMs", buffered_ms(p));
-        emit_jw(p, &w, 1);
+        emit_jw(p, &w, CD_COAL_TIME);
     }
     if (p->state == CD_ST_SUSPENDED && cd_now_ms() - p->suspended_at >= suspend_timeout_ms) timeout = 1;
     pthread_mutex_unlock(&p->mu);
     if (timeout) stop_ev(p, CD_EV_TIMEOUT, "suspend_timeout");
 }
 
+int cd_player_wedged(cd_player *p)
+{
+    int w;
+    pthread_mutex_lock(&p->mu);
+    w = p->wedged;
+    pthread_mutex_unlock(&p->mu);
+    return w;
+}
+
+void cd_player_release(cd_player *p)
+{
+    int done;
+    pthread_mutex_lock(&p->mu);
+    done = p->reap_done;
+    p->released = 1;
+    pthread_mutex_unlock(&p->mu);
+    if (done) player_destroy(p);
+}
+
+void cd_player_decoder(cd_player *p, cd_dec_kind *kind, int *degraded, const char **reason)
+{
+    pthread_mutex_lock(&p->mu);
+    *kind = p->dec_kind;
+    *degraded = p->degraded;
+    *reason = p->degraded ? p->degraded_reason : NULL;
+    pthread_mutex_unlock(&p->mu);
+}
+
 void cd_player_free(cd_player *p)
 {
     if (!p) return;
     cd_player_stop(p, "quit");
-    pthread_mutex_destroy(&p->mu);
-    pthread_cond_destroy(&p->cv);
-    free(p);
+    if (cd_player_wedged(p)) { cd_player_release(p); return; } /* the reaper frees it, if ever */
+    player_destroy(p);
 }

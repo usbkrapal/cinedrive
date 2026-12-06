@@ -35,7 +35,13 @@ typedef struct {
     int64_t size;        /* total resource size, -1 unknown */
     uint8_t buf[65536];
     size_t blen, boff;
-    int connect_timeout_ms, idle_timeout_ms, dns_timeout_ms;
+    /* connect 5 s; first response header of a fresh request 60 s (TorrServer sends nothing until
+     * the piece is downloaded: a cold mp4 tail); mid-body / mid-header idle 15 s; DNS 10 s. */
+    int connect_timeout_ms, header_timeout_ms, idle_timeout_ms, dns_timeout_ms;
+    int64_t deadline;    /* absolute CLOCK_MONOTONIC ms no wait goes past (session open cap), 0 none */
+    const char *why;     /* reason of the last failure (static): dns, connect, send, no_headers,
+                          * closed, http_status, proto, stalled, recv, aborted */
+    int status;          /* HTTP status of the last response (0 none) */
     volatile int *abort;
 } cd_http;
 
@@ -53,6 +59,8 @@ int cd_http_resolve(const char *host, const char *port, int timeout_ms, volatile
 /* 0 for IP literals and localhost (the system resolver, no DNS server needed), else 1: the name is
  * looked up through the mgu-uplink lease's DNS servers first (dns.h), then the system resolver. */
 int cd_http_needs_dns(const char *host);
+/* CLOCK_MONOTONIC milliseconds. */
+int64_t cd_http_now_ms(void);
 /* Reads body bytes: >0 count, 0 end of body, <0 error code above. */
 long cd_http_read(cd_http *h, uint8_t *dst, size_t n);
 void cd_http_close(cd_http *h);

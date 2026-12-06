@@ -21,6 +21,10 @@
 //             unreachable but answers come from the cache) | tls (UNABLE_TO_VERIFY_LEAF_SIGNATURE) |
 //             clock (CERT_NOT_YET_VALID, clock behind the build) | refused (ECONNREFUSED).
 //             TMDB and parsers fail that way; TorrServer keeps working (an IP address in practice).
+//   report-relay  error reports (API 1.2, ADR-0028; also $CINEDRIVE_FAKE_REPORT): configured (default:
+//             report.send answers sent with a FAKE relay id) | none (a build without the relay) |
+//             offline (queued, kept in memory; deliverReports() test hook) | reject (rejected).
+//             Nothing leaves the process: there is no relay behind it.
 //
 // Behaviour knobs for UI work: search query "fake:error" -> err unreachable; "fake:slow" -> 5 s
 // (try cancel); tmdbId divisible by 7 -> no sources; a parser without an API key reports auth;
@@ -36,7 +40,7 @@ const { sourcesFor } = require('./fake_core/fixture_sources');
 const images = require('./fake_core/fake_images');
 const { connectPlayerCtl, newSessionToken } = require('../packages/player_client/player_ctl_client');
 
-const VERSION = '0.1.2-fake';
+const VERSION = '0.1.3-fake';
 const NET_FAULTS = {
     none: null,
     dns: { kind: 'dns', cause: 'ENOTFOUND' },
@@ -84,6 +88,8 @@ const isWatched = (pos, dur) => dur > 0 && pos >= 0.9 * dur;
  *          builtinTmdbKey?: boolean, builtinTmdbKeyError?: string}} opts  builtinTmdbKey (default true): ADR-0026
  *          built-in key present; builtinTmdbKeyError ('invalid'|'unreadable'): a damaged key file (no built-in key)
  */
+const REPORT_MODES = ['configured', 'none', 'offline', 'reject'];
+
 function createFakeCore(opts) {
     opts = opts || {};
     const log = opts.log || (() => {});
@@ -109,6 +115,9 @@ function createFakeCore(opts) {
     const sources = new Map();          // sourceId -> record
     let ctl = null, server = null, netSince = clock();
     const fault = NET_FAULTS[opts.netFault || 'none'] || null;
+    // error reports (1.2): previews by reportId (15 min, last 4), results of report.send, the offline queue
+    const reportMode = REPORT_MODES.indexOf(opts.reportRelay) >= 0 ? opts.reportRelay : 'configured';
+    const reports = { previews: new Map(), results: new Map(), queue: [], seq: 0 };
     /** net.state body (contract 1.1 fields included). */
     function netView() {
         if (!fault || !tmdbOn()) return { state: tmdbOn() ? 'ok' : 'unknown', tmdb: tmdbOn() ? 'ok' : 'unknown', since: netSince, cached: false };
@@ -532,7 +541,8 @@ function createFakeCore(opts) {
                 settings: Object.assign({ loaded: true, tmdbKey: tmdbOn(), tmdbKeySource: keySource(), parsers: (stored.parsers || []).length, torrservers: (stored.torrservers || []).length }, builtinKeyError ? { tmdbKeyError: builtinKeyError } : {}),
                 storage: { readOnly: false, bookmarks: bookmarks.size, history: history.size, progress: progress.size },
                 cache: { imageBytes: imageBytes, jsonBytes: 0, maxBytes: stored['cache.maxMB'] * 1048576 },
-                player: { ctl: ctl && !ctl.closed ? 'connected' : (opts.playerCtlPath ? 'unknown' : 'down') }
+                player: { ctl: ctl && !ctl.closed ? 'connected' : (opts.playerCtlPath ? 'unknown' : 'down') },
+                reportRelay: reportMode === 'none' ? 'none' : 'configured', reportsPending: reports.queue.length
             };
         },
         'diag.net': async (a, ctx) => {
@@ -546,6 +556,43 @@ function createFakeCore(opts) {
             }
             return out;
         },
+        'report.preview': (a) => {
+            const id = (Math.floor(clock()).toString(16) + (++reports.seq % 65536).toString(16).padStart(4, '0')).slice(-16).padStart(16, '0');
+            const body = {
+                schema: 1, kind: 'cinedrive-report', reportId: id, createdAt: new Date(clock()).toISOString(), origin: a.origin,
+                versions: { core: VERSION, app: a.app && a.app.version || null, player: null, platform: 'fake', node: 'FAKE', openssl: 'FAKE' },     // fixed: snapshots are the same on every Node
+                error: a.error ? { code: a.error.code, cause: a.error.cause || null, message: a.error.message || null, screen: a.error.screen || null, operation: a.error.op || null,
+                    at: a.error.at ? new Date(a.error.at).toISOString() : null, title: a.error.title ? a.error.title.slice(0, 200) : null } : null,
+                status: { reportKind: a.kind, api: api.API_VERSION, proto: api.PROTO, ok: true, settings: { parsers: (stored.parsers || []).length, torrservers: (stored.torrservers || []).length } },
+                net: { state: netView().state, tmdb: netView().tmdb },
+                lastErrors: {},
+                drive: { park: a.app && a.app.park || 'unknown', drivingMode: a.app && a.app.drivingMode || null, screen: a.app && a.app.screen || null },
+                logs: { core: ['FAKE core log line 1', 'FAKE core log line 2'], ui: (a.uiLog || []).slice(-80) },
+                truncated: false
+            };
+            const text = JSON.stringify(body);
+            reports.previews.set(id, { text: text, until: clock() + 15 * 60000 });
+            while (reports.previews.size > 4) reports.previews.delete(reports.previews.keys().next().value);
+            return { reportId: id, relay: reportMode === 'none' ? 'none' : 'configured', text: text, bytes: Buffer.byteLength(text), truncated: false,
+                logLines: body.logs.core.length, uiLines: body.logs.ui.length, expiresInMs: 15 * 60000 };
+        },
+        'report.send': (a) => {
+            if (reportMode === 'none') throw fakeError('not_configured', 'report');
+            if (reports.results.has(a.reportId)) return reports.results.get(a.reportId);
+            const pv = reports.previews.get(a.reportId);
+            if (!pv || pv.until < clock()) throw fakeError('expired');
+            let r;
+            if (reportMode === 'offline') {
+                if (reports.queue.length >= 5) reports.queue.shift();
+                reports.queue.push(a.reportId);
+                r = { reportId: a.reportId, status: 'queued', pending: reports.queue.length };
+                if (server) server.broadcast('report.changed', { pending: reports.queue.length, delivered: 0 });
+            } else if (reportMode === 'reject') r = { reportId: a.reportId, status: 'rejected', pending: reports.queue.length };
+            else r = { reportId: a.reportId, status: 'sent', relayId: 'FAKE-' + a.reportId.slice(-6), pending: reports.queue.length };
+            reports.results.set(a.reportId, r);
+            return r;
+        },
+        'report.pending': () => ({ relay: reportMode === 'none' ? 'none' : 'configured', pending: reports.queue.length }),
         'cache.clear': (a) => {
             let freed = 0;
             if (a.what !== 'tmdb') {
@@ -612,14 +659,22 @@ function createFakeCore(opts) {
         if (server) server.broadcast('net.state', Object.assign({ state: state, tmdb: tmdb || state, since: netSince }, extra || {}));
     }
 
-    return { start: start, stop: stop, setNet: setNet, catalog: cat, imgDir: imgDir, get settings() { return stored; } };
+    /** Test hook: the queued reports reach the (FAKE) relay; report.changed {pending: 0, delivered: n}. */
+    function deliverReports() {
+        const n = reports.queue.length;
+        reports.queue = [];
+        if (n && server) server.broadcast('report.changed', { pending: 0, delivered: Math.min(5, n) });
+        return n;
+    }
+
+    return { start: start, stop: stop, setNet: setNet, deliverReports: deliverReports, catalog: cat, imgDir: imgDir, get settings() { return stored; } };
 }
 
 function parseArgs(argv, env) {
     env = env || process.env;
     const base = path.join(os.tmpdir(), 'cinedrive-fake');
     const o = { socketPath: env.CINEDRIVE_CORE_SOCK || path.join(base, 'core.sock'), imgDir: path.join(base, 'img'), playerCtlPath: env.CINEDRIVE_PLAYER_CTL_SOCK || null, profile: 'demo', latencyMs: 0, quiet: false, builtinTmdbKey: true,
-        netFault: env.CINEDRIVE_FAKE_NET || 'none' };
+        netFault: env.CINEDRIVE_FAKE_NET || 'none', reportRelay: env.CINEDRIVE_FAKE_REPORT || 'configured' };
     for (let i = 0; i < argv.length; i++) {
         const a = argv[i], v = () => { if (i + 1 >= argv.length) throw new Error(a + ' needs a value'); return argv[++i]; };
         if (a === '--sock') o.socketPath = path.resolve(v());
@@ -630,14 +685,16 @@ function parseArgs(argv, env) {
         else if (a === '--quiet') o.quiet = true;
         else if (a === '--no-builtin-key') o.builtinTmdbKey = false;
         else if (a === '--net-fault') o.netFault = v();
-        else throw new Error('unknown option ' + a + '\nusage: node dev/fake_core.js [--sock PATH] [--img-dir DIR] [--player-ctl PATH] [--profile demo|empty] [--latency-ms N] [--quiet] [--no-builtin-key] [--net-fault none|dns|cached|tls|clock|refused]');
+        else if (a === '--report-relay') o.reportRelay = v();
+        else throw new Error('unknown option ' + a + '\nusage: node dev/fake_core.js [--sock PATH] [--img-dir DIR] [--player-ctl PATH] [--profile demo|empty] [--latency-ms N] [--quiet] [--no-builtin-key] [--net-fault none|dns|cached|tls|clock|refused] [--report-relay configured|none|offline|reject]');
     }
     if (!Object.prototype.hasOwnProperty.call(NET_FAULTS, o.netFault)) throw new Error('--net-fault none|dns|cached|tls|clock|refused');
+    if (REPORT_MODES.indexOf(o.reportRelay) < 0) throw new Error('--report-relay ' + REPORT_MODES.join('|'));
     if (Buffer.byteLength(o.socketPath) > 100) throw new Error('socket path too long for a Unix socket (> 100 bytes): ' + o.socketPath);
     return o;
 }
 
-module.exports = { createFakeCore: createFakeCore, parseArgs: parseArgs, VERSION: VERSION, NET_FAULTS: NET_FAULTS };
+module.exports = { createFakeCore: createFakeCore, parseArgs: parseArgs, VERSION: VERSION, NET_FAULTS: NET_FAULTS, REPORT_MODES: REPORT_MODES };
 
 if (require.main === module) {
     let o;

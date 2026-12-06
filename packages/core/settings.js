@@ -313,7 +313,7 @@ class Settings {
             next[k] = merged[k];
         });
         const consentUid = next['playback.vimConsent'] ? (keys.indexOf('playback.vimConsent') >= 0 ? this.appUid : this.consentUid) : null;
-        this._write(next, consentUid);
+        try { this._write(next, consentUid); } catch (e) { this._offInMemory(next); throw e; }
         this.values = next;
         this.consentUid = consentUid;
         this.status.error = null;          // the file on disk is good again
@@ -326,6 +326,20 @@ class Settings {
             (keys.indexOf(k) >= 0 && (S.SETTINGS[k].secret || LIST_KEYS.indexOf(k) >= 0) && !same(before[k], merged[k])));
         this.log.info('settings changed', { keys: changed });          // names only, never values
         return { values: after, changed: changed };
+    }
+
+    /**
+     * A change that cannot be written is refused as a whole, except the off direction (ADR-0020): a driving
+     * key that goes back to its safe default (pause, no consent, not armed) is off in memory at once.
+     */
+    _offInMemory(next) {
+        const gone = DRIVING_KEYS.filter(k => own(this.values, k) && !own(next, k));
+        if (!gone.length) return;
+        this.values = Object.assign({}, this.values);
+        gone.forEach(k => { delete this.values[k]; });
+        this._repair();
+        if (!own(this.values, 'playback.vimConsent')) this.consentUid = null;
+        this.log.warn('driving mode off not written; kept in memory', { keys: gone });
     }
 
     _write(values, consentUid) {

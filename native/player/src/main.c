@@ -37,6 +37,8 @@
 #define OUT_MAX (1024 * 1024)
 #define MAX_SESSIONS 64
 #define SESSION_TTL_DEFAULT 60000
+#define MAX_ABANDONED 2      /* abandoned players still stuck: then the process restarts */
+#define EXIT_ABANDONED 3     /* exit code of that restart (supervisor log) */
 
 typedef struct {
     pthread_mutex_t mu;
@@ -64,9 +66,10 @@ static void ring_drop_at(ring_t *r, int k) /* k: logical index */
     r->dropped++;
 }
 
-/* Player event sink (any thread). Bounded: 256 events. Coalescable events (`time`) are coalesced,
- * newest wins (ARCHITECTURE §4.1): a new one replaces any queued one. When full, a non-coalescable
- * event pushes out a queued coalescable one first, else the oldest event. */
+/* Player event sink (any thread). Bounded: 256 events. Coalescable events (`time`, `progress`: the
+ * value is the kind) are coalesced, newest wins (ARCHITECTURE §4.1): a new one replaces any queued
+ * one of the same kind. When full, a non-coalescable event pushes out a queued coalescable one
+ * first, else the oldest event. */
 static void emit_cb(void *ud, const char *line, int coalescable)
 {
     ring_t *r = ud;
@@ -75,7 +78,7 @@ static void emit_cb(void *ud, const char *line, int coalescable)
     pthread_mutex_lock(&r->mu);
     if (coalescable) {
         for (k = 0; k < r->n; k++)
-            if (r->coal[(r->head + k) % RING]) { ring_drop_at(r, k); k--; }
+            if (r->coal[(r->head + k) % RING] == coalescable) { ring_drop_at(r, k); k--; }
     }
     if (r->n == RING) {
         if (coalescable) { r->dropped++; pthread_mutex_unlock(&r->mu); return; } /* only important events queued */
@@ -126,11 +129,31 @@ typedef struct {
     long orphan_ms;
     int allow_local;
     cd_player *p;
+    cd_config cfg;            /* for a fresh player after a wedged stop */
     cd_caps caps;
     sess_t sess[MAX_SESSIONS];
 } app_t;
 
 static app_t g_app; /* large (sessions, line buffers): static */
+
+/* A stop whose session threads did not end in time leaves a wedged player (player.h): it already
+ * told the UI "Idle"; swap in a fresh one so commands and sessions keep working. Every abandoned
+ * player that never ends keeps threads, fds and decoder memory, so at MAX_ABANDONED the process exits
+ * and the supervisor starts a clean one. _exit: exit handlers could wait for the stuck threads. */
+static void replace_if_wedged(app_t *a)
+{
+    cd_player *np;
+    if (!cd_player_wedged(a->p)) return;
+    if (cd_player_abandoned() >= MAX_ABANDONED) {
+        cd_log("player: %d abandoned sessions still stuck: exiting for a clean restart", cd_player_abandoned());
+        _exit(EXIT_ABANDONED);
+    }
+    np = cd_player_new(&a->cfg, emit_cb, &g_ring);
+    if (!np) { cd_log("player: cannot create a fresh player (out of memory)"); return; }
+    cd_player_release(a->p);
+    a->p = np;
+    cd_log("player: fresh player in place of the abandoned one");
+}
 
 static void out_append(conn_t *c, const char *line)
 {
@@ -283,15 +306,19 @@ static sess_t *sess_find(app_t *a, const char *tok)
 
 static void caps_json(const app_t *a, char *buf, size_t cap)
 {
-    const cd_caps *k = &a->caps;
-    int hw = k->hw_ok && (k->h264 == CD_DEC_HW || k->hevc == CD_DEC_HW);
+    cd_caps now;
+    const cd_caps *k = &now;
+    int hw;
+    cd_vdec_caps_now(&a->caps, &now); /* software only once hardware was disabled */
+    hw = k->hw_ok && (k->h264 == CD_DEC_HW || k->hevc == CD_DEC_HW);
+    /* hw.openTimeouts: hardware probes/opens that hit the 10 s watchdog in this process (> 0: software only) */
     snprintf(buf, cap,
              "\"caps\":[\"sw\",\"mp_audio\",\"sessions\"%s%s],"
              "\"codecs\":{\"h264\":\"%s\",\"hevc\":\"%s\"},"
-             "\"hw\":{\"ok\":%s,\"reason\":\"%s\",\"api\":\"%d.%d\"}",
+             "\"hw\":{\"ok\":%s,\"reason\":\"%s\",\"api\":\"%d.%d\",\"openTimeouts\":%d}",
              hw ? ",\"msdk\"" : "", k->hevc != CD_DEC_NONE ? ",\"hevc\"" : "",
              cd_dec_kind_name(k->h264), cd_dec_kind_name(k->hevc), k->hw_ok ? "true" : "false",
-             k->hw_reason, k->api_major, k->api_minor);
+             k->hw_reason, k->api_major, k->api_minor, cd_vdec_hw_timeouts());
 }
 
 static int handle_hello(app_t *a, conn_t *c, const cd_jobj *o, const cd_jmember *id)
@@ -387,10 +414,17 @@ static void handle_ctl(app_t *a, conn_t *c, const cd_jobj *o, const cd_jmember *
         return;
     }
     if (strcmp(cmd, "status") == 0) {
-        char data[768], caps[480];
+        char data[1024], caps[480];
+        cd_dec_kind kind;
+        int degraded;
+        const char *dreason;
         caps_json(a, caps, sizeof caps);
-        snprintf(data, sizeof data, "{\"state\":\"%s\",\"sessions\":%d,%s}", cd_state_name(cd_player_state(a->p)),
-                 sess_count(a), caps);
+        cd_player_decoder(a->p, &kind, &degraded, &dreason);
+        snprintf(data, sizeof data,
+                 "{\"state\":\"%s\",\"sessions\":%d,\"version\":\"%s\",\"decoder\":\"%s\",\"degraded\":%s,"
+                 "\"degradedReason\":%s%s%s,%s}",
+                 cd_state_name(cd_player_state(a->p)), sess_count(a), CD_VERSION, cd_dec_kind_name(kind),
+                 degraded ? "true" : "false", dreason ? "\"" : "", dreason ? dreason : "null", dreason ? "\"" : "", caps);
         reply(c, id, NULL, NULL, data);
         return;
     }
@@ -432,7 +466,14 @@ static void ui_open(app_t *a, conn_t *c, const cd_jobj *o, const cd_jmember *id)
     oa.start_ms = start;
     oa.autoplay = autoplay;
     oa.audio_track = (int)track;
-    reply(c, id, cd_player_open(a->p, &oa), NULL, NULL);
+    {
+        const char *err = cd_player_open(a->p, &oa);
+        if (cd_player_wedged(a->p)) { /* the previous session would not stop: a fresh player opens it */
+            replace_if_wedged(a);
+            err = cd_player_open(a->p, &oa);
+        }
+        reply(c, id, err, NULL, NULL);
+    }
     sess_clear(e); /* the session copied what it needs */
 }
 
@@ -491,10 +532,10 @@ static void handle_ui(app_t *a, conn_t *c, const cd_jobj *o, const cd_jmember *i
     }
     if (strcmp(cmd, "status") == 0) {
         char buf[4096], caps[480], *end;
-        cd_player_status(p, buf, sizeof buf - sizeof caps - 4);
+        cd_player_status(p, buf, sizeof buf - sizeof caps - 40);
         caps_json(a, caps, sizeof caps);
         end = strrchr(buf, '}');
-        if (end) snprintf(end, sizeof buf - (size_t)(end - buf), ",%s}", caps);
+        if (end) snprintf(end, sizeof buf - (size_t)(end - buf), ",\"version\":\"%s\",%s}", CD_VERSION, caps);
         reply(c, id, NULL, NULL, buf);
         return;
     }
@@ -533,6 +574,7 @@ static void handle_line(app_t *a, conn_t *c, char *line, size_t len)
     }
     if (c->kind == K_CTL) handle_ctl(a, c, o, id, cmd);
     else handle_ui(a, c, o, id, cmd);
+    replace_if_wedged(a);
 }
 
 static int listen_on(const char *path, unsigned mode)
@@ -655,7 +697,12 @@ static void usage(void)
             "  --dns-lease PATH       mgu-uplink lease whose dns[] servers resolve host names\n"
             "                         (default " CD_DNS_DEFAULT_LEASE "; \"\" = system resolver only)\n"
             "  --vq-max-ms N --vq-max-bytes N --buffer-ms N --audio-chunk-ms N --audio-max-bytes N\n"
-            "  --net-retry-ms N --suspend-timeout-ms N --orphan-ms N --threads N --idle-close-ms N\n");
+            "  --net-retry-ms N --suspend-timeout-ms N --orphan-ms N --threads N --idle-close-ms N\n"
+            "  --open-timeout-ms N    Resolving + Connecting cap (default 120000)\n"
+            "  --http-connect-ms N --http-header-ms N --http-idle-ms N   HTTP timeouts (5000, 60000, 15000)\n"
+            "  --hw-open-timeout-ms N watchdog around the hardware probe / open (default 10000)\n"
+            "  --stop-timeout-ms N    bounded join of the session threads on stop (default 3000)\n"
+            "  --progress-ms N        minimum interval between progress events (default 500)\n");
 }
 
 int main(int argc, char **argv)
@@ -719,6 +766,13 @@ int main(int argc, char **argv)
         NUMARG("--orphan-ms", a->orphan_ms, 0, 86400000L)
         NUMARG("--threads", cfg.dec_threads, 1, 8)
         NUMARG("--idle-close-ms", cfg.idle_close_ms, 1000, 86400000L)
+        NUMARG("--open-timeout-ms", cfg.open_timeout_ms, 1000, 3600000L)
+        NUMARG("--http-connect-ms", cfg.http_connect_ms, 100, 600000L)
+        NUMARG("--http-header-ms", cfg.http_header_ms, 100, 600000L)
+        NUMARG("--http-idle-ms", cfg.http_idle_ms, 100, 600000L)
+        NUMARG("--hw-open-timeout-ms", cfg.vdec.hw_open_timeout_ms, 100, 600000L)
+        NUMARG("--stop-timeout-ms", cfg.stop_timeout_ms, 100, 600000L)
+        NUMARG("--progress-ms", cfg.progress_ms, 100, 60000L)
         else { usage(); return 2; }
 #undef NUMARG
 #undef STRARG
@@ -758,6 +812,7 @@ int main(int argc, char **argv)
     if (a->ui.lfd < 0) return 1;
     a->ctl.lfd = listen_on(ctl_path, ctl_mode);
     if (a->ctl.lfd < 0) { close(a->ui.lfd); unlink(sock_path); return 1; }
+    a->cfg = cfg;
     a->p = cd_player_new(&cfg, emit_cb, &g_ring);
     if (!a->p) return 1;
     cd_log("ready " CD_VERSION);
@@ -792,9 +847,11 @@ int main(int argc, char **argv)
         conn_io(a, &a->ctl, ic >= 0 ? pf[ic].revents : 0);
 
         cd_player_tick(a->p, (int)suspend_timeout);
+        replace_if_wedged(a);
         if (a->orphan_since && a->ui.cfd < 0 && cd_now_ms() - a->orphan_since >= a->orphan_ms) {
             a->orphan_since = 0;
             if (cd_player_state(a->p) != CD_ST_IDLE) { cd_log("ui: no client, stopping session"); cd_player_stop(a->p, "orphaned"); }
+            replace_if_wedged(a);
         }
     }
     cd_log("quit");
@@ -808,5 +865,7 @@ int main(int argc, char **argv)
     free(a->ui.out);
     free(a->ctl.out);
     for (i = 0; i < MAX_SESSIONS; i++) sess_clear(&a->sess[i]);
+    /* A thread stuck in the driver (maybe inside dlopen) can block exit handlers for ever. */
+    if (cd_player_abandoned() || cd_vdec_hw_busy()) _exit(0);
     return 0;
 }

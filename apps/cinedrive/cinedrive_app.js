@@ -27,11 +27,12 @@ const { createPlatform } = require('../../packages/platform/platform_adapter');
 const strings = require('./cd_strings');
 const kit = require('./screen_kit');
 const { createScreens } = require('./screens');
-const { withCleared } = require('./settings_model');
+const { withCleared, save: saveSettings } = require('./settings_model');
+const { createUiLog } = require('./ui_log');
 
 // Fallback only: the running version is the manifest's (ctx.spec.version, app.json). Kept equal to app.json
 // by apps/cinedrive/test/app.test.js, so a release bump changes package.json, app.json and this together.
-const APP_VERSION = '0.1.2';
+const APP_VERSION = '0.1.3';
 const MAIN = 'MAIN';
 const FRONT_CCU = 'de.bmw.infotainment.controlelements.FrontCCU';
 const SETTINGS = 'SETTINGS';            // the kit's settings screen (tracked by the kit when the app has settings)
@@ -69,7 +70,9 @@ function unconfigured(values) {
  */
 function start(ctx, kitObjs, opts) {
     opts = opts || {};
-    const log = ctx.log || { info() {}, warn() {}, error() {} };
+    // the kit's log, also kept as a short redacted tail in memory for «Сообщить разработчику» (ADR-0028)
+    const uiLog = createUiLog(ctx.log || { info() {}, warn() {}, error() {} }, opts.now || Date.now);
+    const log = uiLog.log;
     const env = opts.env || process.env;
     // 1. the kit's Display stays off the renderer (it would open a second connection and run its own focus).
     try {
@@ -87,6 +90,8 @@ function start(ctx, kitObjs, opts) {
     const version = (ctx.spec && typeof ctx.spec.version === 'string' && ctx.spec.version) || APP_VERSION;
     app.version = version;
     app.log = log;
+    app.uiLog = uiLog;
+    app.reports = { pending: 0 };        // reports waiting in Core's offline queue (report.changed)
     app.timers = timers;
     app.now = now;
     app.settings = null;           // public settings view from Core (secrets as {set})
@@ -144,17 +149,98 @@ function start(ctx, kitObjs, opts) {
     // park gate + drive lock (ADR-0020): persisted arming goes through Core settings
     // Platform Adapter (mgu | emu by CINEDRIVE_PLATFORM): park gate signals, car audio, monotonic clock
     try { app.platform = opts.platform || createPlatform({ signals: ctx.signals, log: log, env: env }); } catch (e) { log.warn('platform: ' + (e && e.message || e)); app.platform = null; }
+    // «Mode 3 is allowed» and an off Core has not saved yet, durable in the app's own data (the kit's settings
+    // file): {allowed, mode, consent}. Missing, damaged or wiped (an unexpected exit) = not allowed, so an off
+    // survives a UI restart whatever Core still has stored (ADR-0020 rev 4).
+    const DRIVE_KEY = 'driveVideo';
+    let kept = null;
+    try { kept = ctx.settings && ctx.settings.get(DRIVE_KEY); } catch (e) { log.warn('drive setting: ' + (e && e.message || e)); }
+    if (!kept || typeof kept !== 'object') kept = {};
     app.drive = createDriveState({
-        platform: app.platform, gate: opts.gate, log: log,
+        platform: app.platform, gate: opts.gate, log: log, allowed: kept.allowed === true,
         persist: patch => app.call('settings.set', { values: patch })
     });
+
+    // The off direction of «Воспроизведение в движении» (ADR-0020): locked here at once, also without Core;
+    // the save is kept and sent again (Core back up, else a backoff) until Core took it, also after a UI restart (keepDrive).
+    const MODE = 'playback.drivingMode', CONSENT = 'playback.vimConsent';
+    let pendingOff = kept.mode === true || kept.consent === true ? {} : null;
+    if (kept.mode === true) pendingOff[MODE] = 'pause';
+    if (kept.consent === true) pendingOff[CONSENT] = { version: 0 };
+    function keepDrive() {
+        const v = { allowed: app.drive.allowed(), mode: !!(pendingOff && pendingOff[MODE]), consent: !!(pendingOff && pendingOff[CONSENT]) };
+        if (v.allowed === kept.allowed && v.mode === kept.mode && v.consent === kept.consent) return;
+        kept = v;
+        try { if (ctx.settings) ctx.settings.set(DRIVE_KEY, v); } catch (e) { log.warn('drive setting: ' + (e && e.message || e)); }
+    }
+    let offBusy = false, offTimer = null, offTries = 0;
+    function flushOff() {
+        if (!pendingOff || offBusy || !app.core.up) return Promise.resolve(false);
+        if (offTimer) { timers.clearTimeout(offTimer); offTimer = null; }
+        const sent = pendingOff;
+        offBusy = true;
+        return app.call('settings.set', { values: sent }).then(r => {
+            offBusy = false; offTries = 0;
+            if (pendingOff !== sent) return flushOff();        // changed meanwhile
+            pendingOff = null;
+            keepDrive();
+            const values = app.drive.accept(withCleared(r.values, r.changed));
+            if (app.settings) Object.assign(app.settings, values);
+            app.drive.update(values);
+            app.refreshTop();
+            return true;
+        }, e => {
+            offBusy = false;
+            log.warn('driving mode off not saved yet: ' + (e && (e.code || e.message)));
+            if (pendingOff && app.core.up && !offTimer) {
+                offTimer = timers.setTimeout(() => { offTimer = null; flushOff(); }, Math.min(60000, 5000 * Math.pow(2, offTries++)));
+                if (offTimer && offTimer.unref) offTimer.unref();
+            }
+            return false;
+        });
+    }
+    /** patch: {drivingMode: 'pause'} and / or {vimConsent: {version: 0}} */
+    app.driveOff = patch => {
+        const local = {};
+        if (patch[MODE]) local[MODE] = 'pause';
+        if (patch[CONSENT]) local[CONSENT] = null;
+        if (app.settings) {
+            Object.assign(app.settings, local);
+            if (app.settings[MODE] === 'videoForPassengers') app.settings[MODE] = 'pause';
+        }
+        pendingOff = Object.assign({}, pendingOff, patch);
+        app.drive.switchOff(local);
+        keepDrive();                                       // before Core is asked
+        app.refreshTop();
+        return flushOff().then(ok => { app.toast(app.t(ok ? 'settings.saved' : 'settings.drive.offPending'), ok ? undefined : 4000); return ok; });
+    };
+    /** The user's parked choice of «Только звук» or mode 3 replaces a mode-off not saved yet; a failed save keeps it. */
+    app.driveOn = patch => {
+        const held = pendingOff, mode3 = patch[MODE] === 'videoForPassengers';
+        pendingOff = null;
+        if (held && !mode3 && held[CONSENT]) pendingOff = { [CONSENT]: held[CONSENT] };
+        if (mode3) app.drive.allowOn();
+        return saveSettings(app, patch).then(ok => {
+            if (!ok && held) { pendingOff = Object.assign({}, held, pendingOff); app.drive.switchOff({}); if (app.settings) app.settings = app.drive.accept(app.settings); }
+            keepDrive();
+            flushOff();
+            return ok;
+        });
+    };
+    /** Core values for this UI; mode 3 coming back after the user's off is corrected in Core too. */
+    function fromCore(values) {
+        const v = app.drive.accept(values);
+        if (v !== values && !pendingOff) pendingOff = { [MODE]: 'pause' };
+        return v;
+    }
 
     // 4. screens and navigation
     const screens = createScreens(app);
     app.screens = screens;
-    // ADR-0020: no on-screen keyboard while moving, whoever asks for it (settings, editors, wizard, search)
+    // ADR-0020 rev 4: no on-screen keyboard while moving, except for passengers when mode 3 is armed
+    // (drive.restricted()); a keyboard asked with parkedOnly (the wizard) never opens while moving
     app.open = (name, args) => {
-        if (name === 'keyboard' && app.drive.moving()) { app.toast(app.t('common.movingBlocked')); return null; }
+        if (name === 'keyboard' && (args && args.parkedOnly ? app.drive.moving() : app.drive.restricted())) { app.toast(app.t('common.movingBlocked')); return null; }
         const s = screens[name](args || {});
         // the rail section it belongs to, kept on the screen itself: still right when the section screen
         // was evicted from a full stack (deep Details -> Person -> Details chains, nav_stack maxDepth)
@@ -175,12 +261,21 @@ function start(ctx, kitObjs, opts) {
         if (id !== 'home') host.push(screens.section(id));
         host.invalidate();
     };
+    // «Сообщить разработчику» (ADR-0028): the preview screen; never while moving
+    app.openReport = a => {
+        if (app.drive.moving()) { app.toast(app.t('common.movingBlocked')); return null; }
+        const top = host.topScreen();
+        return app.open('report', Object.assign({ screen: top ? top.id : '' }, a || {}));
+    };
     app.refreshTop = () => { const s = host.topScreen(); if (s) host.refresh(s); };
+    const hostStrings = () => { host.errorStrings = { title: app.t('ui.screenError'), back: app.t('common.back') }; };
+    hostStrings();
     app.setLanguage = lang => {
         lang = lang === 'en' ? 'en' : 'ru';
         if (lang === app.lang) return;
         app.lang = lang;
         app.t = strings.translator(lang);
+        hostStrings();
         host.nav.entries.forEach(e => { if (e !== host.nav.top()) e.root = null; });
         app.refreshTop();
     };
@@ -188,9 +283,10 @@ function start(ctx, kitObjs, opts) {
     // 5. Core state -> settings, language, wizard, drive lock
     let wizardShown = false;
     const loadSettings = () => app.call('settings.get', {}).then(r => {
-        app.settings = withCleared(r.values, 'all');          // a full snapshot: an absent key is null
+        app.settings = fromCore(withCleared(r.values, 'all'));          // a full snapshot: an absent key is null
         app.setLanguage(r.values['ui.language']);
         app.drive.update(app.settings);
+        flushOff();
         app.emit('settings', r.values, null);
         if (!wizardShown && unconfigured(r.values)) { wizardShown = true; app.open('wizard'); }
         else app.refreshTop();
@@ -214,21 +310,32 @@ function start(ctx, kitObjs, opts) {
             setNet(ev);
         }, e => log.warn('diag.status: ' + (e && (e.code || e.message))));
     };
-    app.core.on('up', () => { app.pics.resetBackoff(); loadSettings(); loadNet(); app.emit('core', 'up'); });
+    app.core.on('up', () => { app.pics.resetBackoff(); flushOff(); loadSettings(); loadNet(); app.emit('core', 'up'); });
     app.core.on('down', () => { app.emit('core', 'down'); app.refreshTop(); });
     app.core.on('settings.changed', ev => {
         if (!app.settings) return;
-        const values = withCleared(ev.values, ev.keys);       // a changed key missing from values is null now
+        const values = fromCore(withCleared(ev.values, ev.keys));       // a changed key missing from values is null now
         Object.keys(values).forEach(k => { app.settings[k] = values[k]; });
         if (values['ui.language']) app.setLanguage(values['ui.language']);
         app.drive.update(values);
+        flushOff();
         app.emit('settings', app.settings, ev.keys || []);
     });
     // a new banner text (state, cached, reason, clock hint): redraw the screen on top
     app.core.on('net.state', ev => { netEvents++; setNet(ev); });
     app.core.on('library.changed', ev => app.emit('library', ev));
+    // the offline report queue (1.2): reports sent later say so in a short toast
+    app.core.on('report.changed', ev => {
+        app.reports.pending = ev.pending;
+        if (ev.delivered > 0) app.toast(app.t('report.delivered', { n: ev.delivered }), 3500);
+        app.emit('reports', ev);
+    });
     // the rail shows the sections locked while moving (ADR-0020) as such: rebuild the screen on top
-    app.drive.onChange((d, parked) => { app.emit('drive', d, parked); app.refreshTop(); });
+    // each listener on its own: one that throws must not keep the event from the next (the player)
+    app.drive.onChange((d, parked) => {
+        app.listeners('drive').forEach(fn => { try { fn(d, parked); } catch (e) { log.error('drive listener: ' + (e && e.stack || e)); } });
+        app.refreshTop();
+    });
 
     host.attach();
     host.push(screens.home());

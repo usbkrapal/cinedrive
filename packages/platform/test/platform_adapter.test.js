@@ -42,7 +42,7 @@ describe('platform adapter: selection', () => {
         assert.strictEqual(createPlatform({ env: { CINEDRIVE_EMU_VIM: 'false' } }).vehicleAllowsVideoInMotion(), 'unknown');
         const emu = createPlatform({ env: { CINEDRIVE_PLATFORM: 'emu', CINEDRIVE_EMU_VIM: 'false' } });
         assert.strictEqual(emu.vehicleAllowsVideoInMotion(), false);
-        assert.strictEqual(emu.createDriveLock({ values: { 'playback.drivingMode': 'videoForPassengers', 'playback.vimConsent': { version: 1 }, 'playback.vimArmed': true } }).decide(true).reason, 'vehicle_disallows');
+        assert.strictEqual(emu.createDriveLock({ values: { 'playback.drivingMode': 'videoForPassengers', 'playback.vimConsent': { version: require('../drive_lock').CONSENT_VERSION }, 'playback.vimArmed': true } }).decide(true).reason, 'vehicle_disallows');
         emu.stop();
     });
     it('monoMs is monotonic milliseconds', () => {

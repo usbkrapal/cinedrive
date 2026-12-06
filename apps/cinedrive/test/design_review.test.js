@@ -193,7 +193,7 @@ describe('design review: focus on Sources and the file picker', () => {
             h.app.open('files', { files: files, title: 'FIXTURE', onPick() {} }); await h.settle();
             assert.strictEqual(h.host.focus.currentKey, 'files:f2');
             const depth = h.host.nav.depth;
-            h.press('files:back');
+            h.press('hdr:back');
             assert.strictEqual(h.host.nav.depth, depth - 1);
         } finally { await h.stop(); }
     });

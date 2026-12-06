@@ -66,6 +66,33 @@ hello_required bad_url auth source_refused source_gone network unsupported_video
 unsupported_audio_codec decoder_init out_of_memory internal bad_media`) plus **`bad_session`**.
 `source_refused` = HTTP 403 (TorrServer: file larger than its `MaxSize`); the UI names that limit.
 
+**Event order and `Resolving` (0.1.3).** The real player writes the `open` reply straight to the
+socket, while events wait in a ring and go out on the next loop, so events of an old session can arrive
+after the reply of the new `open`. The only sure mark of the new session is its first `state`
+`Resolving` (only an open leads there). The UI therefore ignores `error` / `Error` / `Ended` until the
+reply, and clears an error, an ended phase or a wait left by the old session when `Resolving` comes.
+An old error landing between the reply and `Resolving` can show briefly. `flags.reconnecting` clears at
+the first body byte (or 416), not at response headers.
+
+**Capabilities and hardware (0.1.3).** `hello`, `status` and `info` show the current state: after
+hardware is disabled h264 is `sw`, HEVC `none` (`sw` with `--sw-hevc`), and `hw.ok` is false. New
+`hw.reason` values: `probe_timeout`, `hw_timeout`; `hw.openTimeouts` can be 0 while hardware is off,
+so use `hw.ok` / `codecs`. HEVC then fails with `unsupported_video_codec`; only the session that hit
+the timeout gets `decoder_init` / `hw_timeout`. `cinedrive-playerd` exits with code 3 when two
+abandoned sessions are still stuck (the supervisor restarts it; both clients are disconnected and open
+session tokens are lost, so the UI must ask Core for a new session). Core's `warmup()` (every
+`sources.find`) sends ctl `status` (1.5 s) on an open connection to refresh the capabilities. Details:
+PLAYER.md.
+
+**`expired` after a Core restart.** `playback.prepare` and the session behind it die with Core, and so
+does an https relay token. The UI's «Повторить» then answers `expired`; `screen_player.js` closes the
+player (saving the position) and opens Sources for the same item with autoplay and an explicit `startMs`.
+
+**Relay token life (ADR-0029).** For an https TorrServer the `url` of `session.open` is a loopback
+URL. The token of the previous session ends 90 s after the next session opens (or at the next prepare);
+a failed `session.open` revokes only its own token. Timeouts: `session.open` 5 s with one reconnect;
+the UI opening watchdog 16 s (above Core's 14 s hand-off).
+
 ### 2.1 Client API (`player_client.js`)
 
 ```js
@@ -94,7 +121,7 @@ Same framing; `hello {proto:1, app:"cinedrive-core"}` first (else `error proto` 
 
 | Command | Args | Reply |
 |---|---|---|
-| `session.open` | `session`, `url` (http/https, ≤ 2048, **no userinfo**), `auth? {user, password}` (HTTP Basic, in memory only), `title?` ≤ 512, `ttlMs?` 1000..600000 | `{expiresInMs}` |
+| `session.open` | `session`, `url` (the client checks http/https, the player accepts only http: Core passes its relay URL for an https TorrServer, ADR-0029; ≤ 2048, **no userinfo**), `auth? {user, password}` (HTTP Basic, in memory only), `title?` ≤ 512 UTF-8 bytes, `ttlMs?` 1000..600000 | `{expiresInMs}` |
 | `session.revoke` | `session` | `{revoked}` |
 | `status` | – | `{state, sessions}` |
 
@@ -104,7 +131,7 @@ only the field name into `bad_args` details. `newSessionToken()` makes the token
 
 ## 4. FAKE player (`dev/fake_player.js`)
 
-- Implements §2 and §3; states Idle → Resolving → Connecting → Buffering → Playing/Ready (each step
+- Implements §2 and §3 (it sends events after the `open` reply, unlike the real player's order in §2; to be aligned); states Idle → Resolving → Connecting → Buffering → Playing/Ready (each step
   `--step-ms`, default 60 ms), Paused, Seeking, Ended at `--duration-ms`, Suspended, `bad_state`
   where PLAYER.md §6 refuses.
 - Writes the synthetic MGVF test pattern (`dev/mgvf` Pattern + Writer, the `fake_writer.js` logic)

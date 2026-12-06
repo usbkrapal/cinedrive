@@ -1,4 +1,4 @@
-# CINEDRIVE tasks (phases 1-5 and releases 0.1.0, 0.1.1, 0.1.2)
+# CINEDRIVE tasks (phases 1-5 and releases 0.1.0, 0.1.1, 0.1.2, 0.1.3)
 
 Source of scope: [docs/ROADMAP.md](docs/ROADMAP.md). Areas (owners): **ui**, **emulator**, **player**,
 **providers**, **core**; **scaffold** for repo-wide infrastructure. Every task also meets the
@@ -8,14 +8,51 @@ SPDX, notices). `[desk]` = laptop/Docker only; `[car]` = needs the car and a hum
 Status markers: `[ ]` open, `[~]` in progress, `[x]` done (desk acceptance met; evidence noted). `[x]`
 never means anything was checked on the car.
 
+## Release 0.1.3: https relay, error reports, passenger Search and Settings [desk], then [car]
+
+Context: the car test of 0.1.2 (human report) showed catalogue, parser and TorrServer preload working,
+an `https` TorrServer address that the http-only player cannot open, and no lease file found by Core.
+The 0.1.2 DNS explanation was not confirmed; why 0.1.1 failed is unknown.
+
+- [~] **REL-16 https TorrServer through a loopback relay in Core** (core + player client): ADR-0029,
+  `packages/core/stream_proxy.js`, wiring in `core_playback.js` / `core_service.js`. Integration is in
+  progress. *Evidence so far:* desk run with a real TorrServer and the real player
+  (`tests/e2e/real_chain/`); counts in the release run. Desk only.
+- [~] **REL-17 Error reports with preview and consent** (core + ui + relay): ADR-0028, API 1.2.0.
+  Needs the repository variable `CINEDRIVE_REPORT_URL` and a deployed Worker (owner).
+- [~] **REL-18 Search and Settings in motion for passengers only** (ui + core): ADR-0020 rev 4,
+  agreement version 2 (a consent of version 1 must be accepted again).
+- [~] **REL-19 UI and player fixes** (ui + player client): one «Смотреть» button with «Выбрать вручную»,
+  visible launch errors, player waits / watchdogs / `progress` event, `session.open` timeout 5 s with one
+  reconnect, smoother lists, «‹ Назад», title length, login with a colon, small-file preload.
+- [ ] **REL-25 Open items from the review rounds** (ui + core, desk): (a) the prepare dialog should clear its
+  state right after `cancel()` in `screen_sources.js` (hung Core); (b) Settings parser / TorrServer row
+  handlers capture their list; (c) fuzz for the drive lock does not cover UI restarts; (d) the persisted off has
+  a residual gap (both writes fail, then restart; ADR-0020 rev 4); (e) a Core restart during an https film ends
+  it (ADR-0029); (f) align `dev/fake_player.js` with the real order (reply, then events); (g) re-shoot the
+  mode-3 player screenshot (off button in the top bar); (h) a thread in uninterruptible kernel sleep can delay
+  the `playerd` exit code 3 (docs/PLAYER.md).
+- [ ] **REL-20 Version bump to 0.1.3** (release): `package.json`, `apps/cinedrive/app.json`,
+  `mgu-repo.json`, app fallback version, Core default; move `BUILD_FLOOR` (REL-13); after the
+  integrator finishes.
+- [ ] **REL-21 Car test of 0.1.3** (human) [car]: CAR_TEST_PLAN C3 «https TorrServer», «Сообщить
+  разработчику» the passenger-mode steps D22–D23, the new D24 (off, restart, keyboard) and the read-only loopback check N6. Also record whether the lease file exists and
+  what «Имена» shows.
+- [ ] **REL-22 Owner: deploy the report relay and set `CINEDRIVE_REPORT_URL`** (owner).
+- [ ] **REL-23 Find out why 0.1.1 failed on the car** (human + developer) [car]: unknown; compare the
+  Diagnostics and a report from 0.1.3 with the 0.1.1 symptom (TMDB and parser by host name,
+  TorrServer by IP).
+- [ ] **REL-24 Tag and publish 0.1.3** (owner/lead): needs the `TMDB_API_KEY` secret (REL-7, REL-8).
+
 ## Release 0.1.2: lease DNS and error causes (ADR-0027) [desk], then [car]
 
 - [x] **REL-11 Lease DNS in Core and player, contract API 1.1.0, UI and fixes** (core + player + ui):
   names resolved through `/run/mgu-uplink/lease.json`; causes kept; Diagnostics and `diag.net`;
   editor, radio, title, contrast and disabled-button fixes; versions 0.1.2. *Evidence:* STATUS
   "0.1.2" (npm test 1977, node8 1949, player integration 34/34, e2e 19/19). Desk only.
-- [ ] **REL-12 Car re-test of DNS and TLS** (human) [car]: CAR_TEST_PLAN C3 «Проверка DNS и TLS».
-  Confirms or refutes the lease-DNS diagnosis; photos of Diagnostics «Имена», the TMDB connection
+- [x] **REL-12 Car re-test of DNS and TLS** (human) [car]: CAR_TEST_PLAN C3 «Проверка DNS и TLS».
+  Done by the owner on 0.1.2 (human report): the lease-DNS diagnosis was **not confirmed** (no lease
+  file found, system DNS resolved names); follow-ups are REL-21 and REL-23. Originally: photos of Diagnostics «Имена», the TMDB connection
   button, and all «Проверить» lines.
 - [ ] **REL-13 Add `BUILD_FLOOR` to the release checklist** (release): `packages/core/clock_floor.js`
   moves to the release date at each release (now 2026-12-06).

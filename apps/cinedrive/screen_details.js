@@ -128,7 +128,6 @@ function detailsScreen(app, args) {
             const label = d.tmdbType === 'movie' ? app.t('details.continue', { time: app.fmt.time(prog.posMs) }) : app.t('details.continueEp', { s: prog.season, e: prog.episode });
             btns.add(ui.Button({ key: 'det:continue', label: label, variant: 'secondary', onPress: () => watch(true) }, t));
         }
-        btns.add(ui.Button({ key: 'det:sources', label: app.t('details.sources'), variant: 'secondary', onPress: () => openSources(playItem(d), false, true) }, t));
         btns.add(ui.Button({ key: 'det:bookmark', label: app.t(m.bookmarked ? 'details.bookmarked' : 'details.bookmark'), variant: 'secondary', onPress: toggleBookmark }, t));
         col.add(btns);
         row.add(col);
@@ -174,7 +173,8 @@ function detailsScreen(app, args) {
             return kit.frame(ctx, kit.sectionOf(ctx, scr), kit.messageBox(ctx, 'det:msg', args.card ? args.card.title : app.t('common.loading'), app.t('common.loading'), [{ key: 'det:back', label: app.t('common.back'), onPress: () => app.host.back('button') }]));
         }
         const d = st.data;
-        const pg = kit.page(ctx, 'det:page', { gap: t.space(3) });
+        const pg = kit.page(ctx, 'det:page', { gap: t.space(2) });
+        pg.add(kit.header(ctx, 'det:hdr', null));
         pg.add(top(ctx, d));
         if (d.tmdbType === 'tv' && d.seasons && d.seasons.length) seasons(ctx, d).forEach(n => pg.add(n));
         const small = kit.posterSize(ctx, 210);
@@ -204,7 +204,8 @@ function personScreen(app, args) {
             return kit.frame(ctx, kit.sectionOf(ctx, scr), kit.messageBox(ctx, 'person:msg', args.name || '', err ? kit.errorText(app, st.error) : app.t('common.loading'),
                 [err ? { key: 'person:retry', label: app.t('common.retry'), onPress: load } : null, { key: 'person:back', label: app.t('common.back'), onPress: () => app.host.back('button') }].filter(Boolean)));
         }
-        const p = st.data, pg = kit.page(ctx, 'person:page', { gap: t.space(3) });
+        const p = st.data, pg = kit.page(ctx, 'person:page', { gap: t.space(2) });
+        pg.add(kit.header(ctx, 'person:hdr', null));
         const head = ui.Row({ key: 'person:head', gap: t.space(4), align: 'start' });
         head.add(ui.Image({ key: 'person:photo', width: 200, height: 300, radius: t.radius.md, picture: app.pics.key(p.profilePath, 'w342', 200, 300, 'cover') || null }));
         const col = ui.Column({ key: 'person:text', gap: t.space(1) });
@@ -213,7 +214,6 @@ function personScreen(app, args) {
         const info = [p.birthday, p.placeOfBirth, p.knownFor ? app.t('details.knownFor', { v: p.knownFor }) : null].filter(Boolean).join(' · ');
         if (info) col.add(ui.Text({ key: 'person:info', text: info, style: t.type.secondary, color: t.colors.textDim, width: w }));
         if (p.biography) col.add(ui.Text({ key: 'person:bio', text: p.biography, style: t.type.secondary, color: t.colors.text, maxLines: 6, width: w }));
-        col.add(ui.Button({ key: 'person:back', label: app.t('common.back'), variant: 'secondary', onPress: () => app.host.back('button') }, t));
         head.add(col);
         pg.add(head);
         const small = kit.posterSize(ctx, 210);

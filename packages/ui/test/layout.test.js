@@ -52,6 +52,22 @@ describe('layout: row and column', () => {
         lay(ui.Screen().add(row), 1000, 500);
         assert.deepStrictEqual([g1.frame.x, g1.frame.w, g3.frame.x, g3.frame.w], [100, 100, 200, 300]);
     });
+    it('shrink: an overflowing row takes the overflow from shrinkable children; a text ellipsizes to it', () => {
+        const back = box('b', 100, 40), extra = box('x', 150, 40);
+        const title = ui.Text({ key: 't', text: 'T'.repeat(100), style: { size: 20 }, shrink: 1 });   // FakeText: 1000 px
+        const row = ui.Row({ key: 'r', width: 600, gap: 10, align: 'center' }).add(back, title, extra);
+        lay(ui.Screen().add(row), 1000, 500);
+        assert.strictEqual(title.frame.w, 600 - 100 - 150 - 20);
+        assert.strictEqual(extra.frame.x + extra.frame.w, 600, 'the extra stays inside the row');
+        assert.ok(title._lines.length === 1 && /…$/.test(title._lines[0]) && title._lines[0].length * 10 <= title.frame.w, title._lines[0]);
+        // fits: no change; without shrink: the old overflow
+        const t2 = ui.Text({ key: 't2', text: 'short', style: { size: 20 }, shrink: 1 });
+        lay(ui.Screen().add(ui.Row({ key: 'r2', width: 600 }).add(box('b2', 100, 40), t2)), 1000, 500);
+        assert.strictEqual(t2.frame.w, 50);
+        const t3 = ui.Text({ key: 't3', text: 'T'.repeat(100), style: { size: 20 } });
+        lay(ui.Screen().add(ui.Row({ key: 'r3', width: 600 }).add(box('b3', 100, 40), t3)), 1000, 500);
+        assert.strictEqual(t3.frame.w, 1000);
+    });
     it('min sizes and hidden children', () => {
         const hidden = box('h', 300, 300, { visible: false }), a = box('a', 10, 10, { minWidth: 88, minHeight: 88 });
         const col = ui.Column({ key: 'c', gap: 10 }).add(hidden, a);

@@ -13,6 +13,7 @@ const { settingsScreen, entryEditor, consentScreen } = require('./screen_setting
 const { wizardScreen } = require('./screen_wizard');
 const { diagScreen } = require('./screen_diag');
 const { keyboardScreen } = require('./screen_keyboard');
+const { reportScreen } = require('./screen_report');
 
 function createScreens(app) {
     return {
@@ -38,7 +39,8 @@ function createScreens(app) {
         consent: a => consentScreen(app, a),
         wizard: () => wizardScreen(app),
         diag: () => diagScreen(app),
-        keyboard: a => keyboardScreen(app, a)
+        keyboard: a => keyboardScreen(app, a),
+        report: a => reportScreen(app, a)
     };
 }
 

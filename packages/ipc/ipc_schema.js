@@ -8,7 +8,7 @@
 //   checkValue(spec, v) -> {ok:true, value} | {ok:false, field, reason}   (one value)
 //
 // spec: {type, optional?, default?, ...}
-//   'string'  max (256), min (0), pattern (RegExp), allowControl (false: C0/DEL except \t refused)
+//   'string'  max (256), min (0), pattern (RegExp; patternReason: the refusal text), allowControl (false: C0/DEL except \t refused)
 //   'int'     min, max (default the u32/s53 range); 'uint32' 0..4294967295
 //   'number'  finite, min, max
 //   'bool'
@@ -36,7 +36,7 @@ function checkValue(spec, v, field) {
             if (v.length > max) return fail(field, 'longer than ' + max);
             if (spec.min > 0 && v.length < spec.min) return fail(field, 'shorter than ' + spec.min);
             if (!spec.allowControl && CONTROL.test(v)) return fail(field, 'control characters');
-            if (spec.pattern && !spec.pattern.test(v)) return fail(field, 'bad format');
+            if (spec.pattern && !spec.pattern.test(v)) return fail(field, spec.patternReason || 'bad format');
             return { ok: true, value: v };
         }
         case 'int': case 'uint32': {

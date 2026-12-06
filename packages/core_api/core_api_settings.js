@@ -13,7 +13,7 @@ const T = require('./core_api_types');
 
 const KEY_CHARS = /^[A-Za-z0-9._~+\/=-]*$/;                 // API keys, v4 JWT read tokens
 const BASE_URL = { type: 'url', allowEmpty: true, noQuery: true, noFragment: true };
-const CONSENT_VERSION = 1;                                     // ADR-0020 agreement version
+const CONSENT_VERSION = 2;                                     // ADR-0020 agreement version (2: rev 4, passengers-only Search/Settings in motion)
 
 const PARSER_ITEM_FIELDS = {
     entryId: T.ENTRY_ID,
@@ -94,6 +94,12 @@ Object.keys(SETTINGS).forEach(k => {
     if (k === 'playback.vimConsent') s.fields = { version: { type: 'int', min: 0, max: 1000 } };
     SET_SPEC.fields[k] = s;
 });
+// A login with ':' cannot be sent as HTTP Basic and the player refuses it. Checked on settings.set only:
+// a rule in SETTINGS would drop the whole stored TorrServer list when an older config is loaded.
+const TS_USER = /^[^:]*$/;
+SET_SPEC.fields.torrservers.of = { type: 'object', fields: Object.assign({}, TORRSERVER_ITEM_FIELDS, {
+    user: Object.assign({}, TORRSERVER_ITEM_FIELDS.user, { pattern: TS_USER, patternReason: 'login must not contain a colon' })
+}) };
 
 /** JSON-safe description for settings.schema (RegExp -> source string). */
 function describe() {
@@ -168,7 +174,7 @@ function crossCheck(merged) {
 }
 
 module.exports = {
-    SETTINGS: SETTINGS, CONSENT_VERSION: CONSENT_VERSION, KEY_CHARS: KEY_CHARS,
+    SETTINGS: SETTINGS, TS_USER: TS_USER, CONSENT_VERSION: CONSENT_VERSION, KEY_CHARS: KEY_CHARS,
     PARSER_ITEM_FIELDS: PARSER_ITEM_FIELDS, TORRSERVER_ITEM_FIELDS: TORRSERVER_ITEM_FIELDS,
     VALUES_SPEC: VALUES_SPEC, SET_SPEC: SET_SPEC, publicSpec: publicSpec, describe: describe,
     defaults: defaults, normalize: normalize, crossCheck: crossCheck

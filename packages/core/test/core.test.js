@@ -7,7 +7,7 @@ const { describe, it, beforeEach, afterEach } = require('../../../test/run');
 const tmp = require('../../../test/lib/tmp');
 const { createCore } = require('../core_service');
 const { Settings, migrateV1 } = require('../settings');
-const { SETTINGS } = require('../settings_schema');
+const { SETTINGS, CONSENT_VERSION } = require('../settings_schema');
 const { itemKey } = require('../core_api');
 const { connectIpc } = require('../../ipc/ipc_client');
 const { createLogger, createMemorySink } = require('../../log/log');
@@ -39,7 +39,7 @@ describe('core: settings (unit)', () => {
     it('ADR-0020 reinstall: consent + arming given under another app uid are dropped on load (mode 3 -> pause)', () => {
         const s = new Settings({ dir: dir, clock: () => 42, appUid: 3001 });
         s.load();
-        s.set({ 'playback.vimConsent': { version: 1 }, 'playback.drivingMode': 'videoForPassengers' });
+        s.set({ 'playback.vimConsent': { version: CONSENT_VERSION }, 'playback.drivingMode': 'videoForPassengers' });
         s.set({ 'playback.vimArmed': true });
         assert.strictEqual(JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8')).consentUid, 3001);
         s.set({ 'ui.language': 'en' });                     // another key keeps the recorded uid
@@ -49,7 +49,7 @@ describe('core: settings (unit)', () => {
         const v1 = same.load();
         assert.strictEqual(v1['playback.drivingMode'], 'videoForPassengers');
         assert.strictEqual(v1['playback.vimArmed'], true);
-        assert.strictEqual(v1['playback.vimConsent'].version, 1);
+        assert.strictEqual(v1['playback.vimConsent'].version, CONSENT_VERSION);
         // reinstall: the app got a new uid
         const re = new Settings({ dir: dir, appUid: 3002 });
         const v2 = re.load();
@@ -62,7 +62,7 @@ describe('core: settings (unit)', () => {
         // a consent with no recorded uid (desk build, or written before this rule) counts as foreign
         const desk = new Settings({ dir: dir });
         desk.load();
-        desk.set({ 'playback.vimConsent': { version: 1 } });
+        desk.set({ 'playback.vimConsent': { version: CONSENT_VERSION } });
         assert.ok(!('consentUid' in JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'))));
         assert.ok(!('playback.vimConsent' in new Settings({ dir: dir, appUid: 3002 }).load()));
     });
@@ -70,7 +70,7 @@ describe('core: settings (unit)', () => {
     it('ADR-0020 import: the consent and the arming are revoked; an imported mode 3 becomes pause', () => {
         const s = new Settings({ dir: dir, clock: () => 42 });
         s.load();
-        s.set({ 'playback.vimConsent': { version: 1 }, 'playback.drivingMode': 'audioOnly' });
+        s.set({ 'playback.vimConsent': { version: CONSENT_VERSION }, 'playback.drivingMode': 'audioOnly' });
         const doc = s.exportDoc();
         const raw = JSON.parse(JSON.stringify(doc));
         raw.settings['playback.drivingMode'] = 'videoForPassengers';
@@ -81,7 +81,7 @@ describe('core: settings (unit)', () => {
         assert.ok(r.skipped.some(x => x.key === 'playback.drivingMode' && x.reason === 'consent'));
         assert.ok(r.applied.indexOf('playback.drivingMode') < 0);
         // a plain import (no mode 3) also asks for the acceptance again
-        s.set({ 'playback.vimConsent': { version: 1 } });
+        s.set({ 'playback.vimConsent': { version: CONSENT_VERSION } });
         s.importDoc(doc);
         assert.strictEqual(s.value('playback.vimConsent'), null);
         assert.strictEqual(s.value('playback.drivingMode'), 'audioOnly');
@@ -208,6 +208,10 @@ describe('core: settings (unit)', () => {
         const t = (extra) => Object.assign({ entryId: 'a', url: 'http://192.0.2.10:8090', primary: true }, extra || {});
         assert.throws(() => s.set({ torrservers: [t(), t({ entryId: 'b' })] }), e => e.ipcCode === 'bad_args' && /primary/.test(e.ipcDetail));
         assert.throws(() => s.set({ torrservers: [t(), t({ primary: false })] }), e => e.ipcCode === 'bad_args' && /duplicate/.test(e.ipcDetail));
+        // a login with ':' cannot be sent as HTTP Basic (the player refuses it); https addresses are fine
+        assert.throws(() => s.set({ torrservers: [t({ user: 'fixture:user' })] }), e => e.ipcCode === 'bad_args' && e.ipcDetail === 'torrservers[0].user: login must not contain a colon');
+        s.set({ torrservers: [t({ url: 'https://192.0.2.7:8091', user: 'fixture-user' })] });
+        s.set({ torrservers: [] });
         let r = s.set({ torrservers: [t({ password: FAKE_PASSWORD })] });
         assert.deepStrictEqual(r.changed, ['torrservers']);
         r = s.set({ torrservers: [t({ name: 'renamed', passwordSet: true })] });
@@ -248,8 +252,8 @@ describe('core: settings (unit)', () => {
         s.load();
         assert.throws(() => s.set({ 'playback.drivingMode': 'videoForPassengers' }), e => e.ipcCode === 'bad_state');
         assert.throws(() => s.set({ 'playback.vimArmed': true }), e => e.ipcCode === 'bad_state');
-        const on = s.set({ 'playback.vimConsent': { version: 1 }, 'playback.drivingMode': 'videoForPassengers', 'playback.vimArmed': true });
-        assert.deepStrictEqual(on.values['playback.vimConsent'], { version: 1, acceptedAt: 1700000000000 });
+        const on = s.set({ 'playback.vimConsent': { version: CONSENT_VERSION }, 'playback.drivingMode': 'videoForPassengers', 'playback.vimArmed': true });
+        assert.deepStrictEqual(on.values['playback.vimConsent'], { version: CONSENT_VERSION, acceptedAt: 1700000000000 });
         const rev = s.set({ 'playback.vimConsent': { version: 0 } });
         assert.strictEqual(rev.values['playback.drivingMode'], 'pause');
         assert.strictEqual(rev.values['playback.vimArmed'], false);
@@ -261,10 +265,37 @@ describe('core: settings (unit)', () => {
         assert.strictEqual(v['playback.vimArmed'], false);
     });
 
+    it('a driving-mode off that cannot be written is refused but off in memory at once; other changes are not applied', () => {
+        const on = { 'playback.vimConsent': { version: CONSENT_VERSION }, 'playback.drivingMode': 'videoForPassengers', 'playback.vimArmed': true };
+        const s = new Settings({ dir: dir, appUid: 12203 });
+        s.load();
+        const write = s._write, failing = patch => {
+            s._write = () => { throw Object.assign(new Error('FIXTURE disk'), { code: 'ENOSPC' }); };
+            assert.throws(() => s.set(patch), e => e.code === 'ENOSPC');
+            s._write = write;
+            return [s.value('playback.drivingMode'), !!s.value('playback.vimConsent'), s.value('playback.vimArmed')];
+        };
+        assert.deepStrictEqual(failing(on), ['pause', false, false], 'on is never applied unwritten');
+        s.set(on);
+        assert.deepStrictEqual(failing({ 'ui.language': 'en' }), ['videoForPassengers', true, true]);
+        assert.deepStrictEqual(failing({ 'playback.drivingMode': 'pause', 'ui.language': 'en' }), ['pause', true, false]);
+        assert.strictEqual(s.value('ui.language'), 'ru');
+        s.set(on);
+        assert.deepStrictEqual(failing({ 'playback.vimArmed': false }), ['videoForPassengers', true, false]);
+        s.set(on);
+        assert.deepStrictEqual(failing({ 'playback.vimConsent': { version: 0 } }), ['pause', false, false]);
+        // the next change that can be written stores the off too
+        s.set({ 'ui.language': 'en' });
+        const s2 = new Settings({ dir: dir, appUid: 12203 });
+        s2.load();
+        assert.strictEqual(s2.value('playback.drivingMode'), 'pause');
+        assert.strictEqual(s2.value('playback.vimConsent'), null);
+    });
+
     it('export/import never carries secrets, consent or arming', () => {
         const s = new Settings({ dir: dir });
         s.load();
-        s.set({ 'tmdb.key': FAKE_TMDB_KEY, 'ui.language': 'en', 'playback.vimConsent': { version: 1 },
+        s.set({ 'tmdb.key': FAKE_TMDB_KEY, 'ui.language': 'en', 'playback.vimConsent': { version: CONSENT_VERSION },
             parsers: [{ entryId: 'p1', type: 'jacred', url: 'http://192.0.2.5/', apiKey: FAKE_PARSER_KEY, enabled: true, priority: 3 }] });
         const doc = s.exportDoc();
         const text = JSON.stringify(doc);
@@ -408,7 +439,7 @@ describe('core: service over core.sock', () => {
         assert.strictEqual(h.ok, true);
         assert.strictEqual(h.version, '0.1.0-test');
         assert.strictEqual(h.proto, 1);
-        assert.strictEqual(h.api, '1.1.0');
+        assert.strictEqual(h.api, '1.2.0');
         assert.strictEqual(h.platform, 'emu');
         assert.strictEqual(h.net.tmdb, 'unknown');
         assert.strictEqual(h.net.cached, false);
@@ -419,6 +450,9 @@ describe('core: service over core.sock', () => {
         assert.deepStrictEqual(h.net.errors, {});
         assert.strictEqual(h.runtime.node, process.version);
         assert.ok(client.hello.caps.indexOf('api/1.1') >= 0);
+        assert.ok(client.hello.caps.indexOf('api/1.2') >= 0 && client.hello.caps.indexOf('report') >= 0);
+        assert.strictEqual(h.reportRelay, 'none');
+        assert.strictEqual(h.reportsPending, 0);
         assert.strictEqual(h.player.ctl, 'down');
         assert.ok(client.hello.caps.indexOf('catalog') >= 0);
         assert.deepStrictEqual(await client.request('cache.clear', { what: 'all' }), { freedBytes: 0 });

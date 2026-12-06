@@ -58,13 +58,16 @@ env $(cat ENV) node dev/emu.js --no-open --port 8092
 14. That card → Details «Продолжить m:ss» → plays from the saved position and advances. REAL player: frame checked.
 15. Series: TV Details with seasons and episodes.
 16. Episode 1 plays; the stream request names the S01E01 file.
-17. Settings: «Только звук» saved; «Видео в движении» opens the consent page; cancelling keeps «Только звук».
-18. No TMDB key, Jackett key or TorrServer password in the Core or player logs.
-19. The app logged no error.
+17. Waiting status (added in 0.1.3): the MOCK TorrServer answers the player 3 s late; the screen counts the seconds. With
+    the REAL player its `progress` events must arrive and `status` must carry the 0.1.3 fields.
+18. Settings: «Только звук» saved; «Видео в движении» opens the consent page; cancelling keeps «Только звук».
+19. No TMDB key, Jackett key or TorrServer password in the Core or player logs.
+20. The app logged no error.
 
 ## Results (2026-12-06)
 
-- `node tests/e2e/run.js` (FAKE player, node v23.7.0, macOS): **pass 19, fail 0**.
+- 0.1.3 integration (2026-12-06): `sh tests/e2e/run_docker.sh` (REAL player, Node 8.16.2) **pass 20, fail 0**.
+- Before that step was added: `node tests/e2e/run.js` (FAKE player, node v23.7.0, macOS): **pass 19, fail 0**.
 - `sh tests/e2e/run_docker.sh` (REAL release player, Node 8.16.2, ubuntu:18.04, linux/amd64 under
   emulation): **pass 19, fail 0**; the frame decoded by the player after the resume shows the clip's own
   timestamp 00:00:33.867 (saved at 32.7 s): `docs/screenshots/07b_real_player_frame_mgvf.png`.

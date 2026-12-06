@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: MIT -->
-# CINEDRIVE Core API (UI ↔ Core on `core.sock`), proto 1, API 1.1.0
+# CINEDRIVE Core API (UI ↔ Core on `core.sock`), proto 1, API 1.2.0
 
 The contract between the UI app and `cinedrive-core`. The **code is the normative table**:
 [`packages/core_api/schemas.js`](../packages/core_api/schemas.js) (methods, events, errors, limits),
@@ -27,7 +27,8 @@ Status (0.1.0): **implemented by the real Core** (`services/cinedrive-core` + `p
   connection with `{"ev":"error","code":"too_long"}`).
 - First message `{"cmd":"hello","proto":1,"app":"cinedrive","version":"0.1.0"}`; reply event
   `{"ev":"hello","proto":1,"version":"…","caps":[…]}`. `caps` contains the families
-  `settings catalog image sources playback library diag cancel`, `api/1.0` and (since 1.1) `api/1.1`. A command before
+  `settings catalog image sources playback library diag cancel`, `api/1.0`, (since 1.1) `api/1.1` and
+  (since 1.2) `report`, `api/1.2`. A command before
   hello or a different `proto` → `{"ev":"error","code":"proto"}` and close (UI: "update required").
 - Request `{"id":<u32>,"cmd":"<method>", …args}`; reply `{"ev":"reply","id","ok":true,"data"}` or
   `{"ev":"reply","id","ok":false,"err","detail"?}`; events `{"ev":"<name>","seq":n, …}` (`seq`
@@ -53,6 +54,11 @@ resolution, see §9.1):
 - `net.state` fields `cached`, `reason`, `cause`, `clockSuspect` (§9);
 - `diag.status.net` details and `diag.status.runtime` (§9); new method `diag.net` (§9).
 
+**1.2.0** (0.1.3, additive; error reports «Сообщить разработчику», ADR-0028): methods
+`report.preview`, `report.send`, `report.pending`, event `report.changed`, `diag.status` fields
+`reportRelay` and `reportsPending`, error detail `report` for `not_configured` (§9.2). A 1.1 UI
+ignores all of it (unknown events are dropped, unknown reply fields are not validated).
+
 A 1.0 UI is **not** fully compatible with a 1.1 Core: its `core_client` validates every reply
 against its own schema, whose `settings.test` status enum has no `dns`, so such a reply is rejected
 as `bad_reply` (checked against the 0.1.1 schema: `data.status: not one of the allowed values`).
@@ -63,7 +69,8 @@ client: an unknown reply error code such as `dns` reaches the 1.0 UI as a generi
 ### 2.2 Timeouts and cancellation
 
 - Core times out each request at the method's `timeoutMs` (default 10 s; catalog 15 s;
-  `settings.test` 20 s; `image.get` 20 s; `playback.files/prepare` 100 s) and replies `timeout`.
+  `settings.test` 20 s; `image.get` 20 s; `playback.files/prepare` 100 s; 1.2 `report.preview` 10 s,
+  `report.send` 20 s) and replies `timeout`.
   The client waits `timeoutMs + 2 s` (`clientTimeoutMs()`).
 - `cancel {target}`: `target` is the **request id** of an in-flight request (→ that request is
   answered `canceled`) or of a running `sources.find` (→ `sources.done {canceled:true}`). Reply
@@ -76,7 +83,7 @@ client: an unknown reply error code such as `dns` reaches the 1.0 UI as a generi
 
 `err` codes (`schemas.ERRORS`): envelope `unknown_cmd`, `bad_args` (detail `field: reason`),
 `bad_state`, `busy`, `timeout`, `too_large`, `internal`, `read_only`; domain `canceled`,
-`not_configured` (detail `tmdb` | `parsers` | `torrserver`), `auth`, `unreachable`, `tls`, `dns` (1.1),
+`not_configured` (detail `tmdb` | `parsers` | `torrserver` | `report` (1.2)), `auth`, `unreachable`, `tls`, `dns` (1.1),
 `rate_limited`, `upstream`, `not_found`, `expired`, `no_video`, `player_down`, `consent_required`.
 `detail` names a service or field, never a URL, key, header or body (ARCHITECTURE §9.2).
 Network failures: `dns` = the host name could not be resolved (on the car: no uplink lease, or the
@@ -152,6 +159,9 @@ Rules:
   `passwordSet`. In `settings.set`, a list item that omits its secret keeps the stored one of the
   same `entryId`; `""` clears it. List items are not strict, so the UI may send back what it read.
 - Base URLs: http/https, ≤ 2048, no userinfo, no query, no fragment (keys go in the secret fields).
+  An https TorrServer works for playback too (Core relays it to the player, ADR-0029).
+- A TorrServer `user` with a colon is refused by `settings.set` (`bad_args`, `torrservers[i].user: login
+  must not contain a colon`): HTTP Basic cannot carry it.
 - **Driving mode** (ADR-0020), `core_api_settings.normalize()` then `crossCheck()`:
   `videoForPassengers` needs a consent of the current `CONSENT_VERSION` (else `bad_state`);
   `vimArmed:true` needs mode 3 and consent (else `bad_state`); switching away from mode 3 or
@@ -275,7 +285,8 @@ Changes emit `library.changed {what: bookmarks|history|progress, key?}`.
 
 - `diag.status` → `{ok, version, proto, api, uptimeS, platform: mgu|emu|fake, net:{state, tmdb, …1.1 fields below},
   settings:{loaded, error?, tmdbKey, tmdbKeySource?: builtin|user|none, tmdbKeyError?: invalid|unreadable, parsers, torrservers}, storage:{readOnly, bookmarks, history,
-  progress}, cache:{imageBytes, jsonBytes, maxBytes}, player:{ctl: connected|down|unknown}}`. No
+  progress}, cache:{imageBytes, jsonBytes, maxBytes}, player:{ctl: connected|down|unknown},
+  reportRelay?: configured|none (1.2), reportsPending?: 0..5 (1.2)}`. No
   URLs or secrets. `tmdbKeySource` (ADR-0026): `builtin` = the build's key, `user` = a stored key (no
   built-in one), `none` = this build has no TMDB key. `tmdbKeyError` (only when the build's key is
   not in use): the package's key file is there but damaged (`invalid`) or cannot be read
@@ -303,6 +314,50 @@ Changes emit `library.changed {what: bookmarks|history|progress, key?}`.
   «Нет связи: показаны сохранённые данные» only then, else «Нет связи с TMDB»); `reason`
   (`dns|tls|unreachable|timeout|rate_limited|upstream`), `cause` (code) and `clockSuspect` only
   while `offline`/`degraded`. A `sources.partial/done` provider `error` may now be `dns` or `tls`.
+
+### 9.2 Error reports (1.2, ADR-0028)
+
+«Сообщить разработчику»: the UI asks Core to compose a report, shows the exact text, and only the
+user's «Отправить» sends it. Core POSTs it to the owner's relay (`relay/report-worker/`), which posts
+it to Telegram. Nothing is sent without `report.send`. The UI offers the button only on persistent
+UI (sources failure note, player error state, a failed `settings.test`, Diagnostics) and never while
+driving (UI park gate; Core does not read vehicle signals).
+
+- `report.preview {kind: error|manual (default manual), origin: sources|player|settings|diagnostics
+  (default diagnostics), error?: {code, cause?, screen?, op?, at?, title?, message?, detail?},
+  app?: {version?, screen?, park?: parked|driving|unknown, drivingMode?}, uiLog?: [string ≤ 400] ≤ 80}`
+  → `{reportId, relay: configured|none, text, bytes, truncated, logLines, uiLines, expiresInMs}`.
+  - `error.code`: UI string id or contract error code (`^[A-Za-z0-9_.:-]{1,64}$`, e.g.
+    `sources.playFailed`, `player_down`); `cause` a plain code (`ECONNREFUSED`); `screen`
+    `^[A-Za-z0-9_.-]{1,40}$`; `op` the operation (`playback.prepare`, `settings.test:parser`);
+    `at` epoch ms of the failure; `title` the failing item's title (kept, shown in the preview);
+    `message` the text the user saw (≤ 300); `detail` the reply's detail (≤ 200).
+  - `uiLog` strings must not contain control characters (the argument check refuses them; Core
+    redacts the text again). Keep the whole request under the 64 KiB line (80 × 400 chars fits).
+  - `text` is the **exact request body** (compact JSON, UTF-8, ≤ 48 KiB = `bytes`); show it
+    (pretty-printed with `JSON.parse` is fine: the bytes sent are `text`). `relay: none` → show
+    «Отправка отчётов не настроена» (no «Отправить»; `text` can still feed an offline fallback).
+    `truncated` → older log lines were dropped. Core holds the text for `expiresInMs` (15 min, the
+    last 4 previews); nothing is written to disk by a preview.
+- `report.send {reportId}` → `{reportId, status: sent|queued|rejected, relayId?, pending}`.
+  `sent`: the relay accepted it (`relayId` = its id). `queued`: offline, timeout, 408, 429, 5xx, or
+  404/405 (the relay address is wrong or the Worker is gone: a configuration problem, logged);
+  kept in Core's state dir (≤ 5) and re-sent later without asking again → «Сохранено, отправится при
+  появлении связи». `rejected`: the relay refused this report (other 4xx), not kept. Errors:
+  `expired` (unknown or expired `reportId`: preview again), `not_configured` detail `report` (no
+  relay in this build). Sending the same `reportId` again answers the first result without a
+  second POST.
+- `report.pending {}` → `{relay: configured|none, pending: 0..5}`.
+- Event `report.changed {pending, delivered}`: the queue changed (`delivered` = reports sent from
+  the queue just now).
+- Body (relay schema 1, `relay/report-worker/src/validate.js` and `schema.md`): `{schema: 1, kind:
+  "cinedrive-report", reportId, createdAt (ISO), origin, versions {app, core, player, platform, node,
+  openssl}, error {code, cause, message, screen, operation, at, title} | null, status {reportKind,
+  api, proto, ok, uptimeS, arch, settings, options, services {parsers [{type, enabled, scheme, host:
+  lan|ip|name, port, apiKeySet}], torrservers [{primary, scheme, host, port, authSet}]}, storage,
+  cache, player {ctl, hevc}, reportRelay}, net (diag.status.net without errors), lastErrors
+  (diag.status.net.errors), drive {park, drivingMode, screen}, logs {core [≤ 200], ui [≤ 80]},
+  truncated}`. Redaction and limits: ADR-0028 §4-§6, `packages/core/report_compose.js`.
 
 ### 9.1 Name resolution on the car (1.1, ADR-0027)
 
@@ -335,6 +390,11 @@ npm run emu -- --fake-core [--fake-profile demo|empty]     # both, plus the app 
   contacted; `empty` is the first-run state (UI onboarding).
 - 1.1 `--net-fault none|dns|cached|tls|clock|refused` (or `CINEDRIVE_FAKE_NET`): TMDB and parsers
   fail that way (`cached`: TMDB answers still come, `net.state.cached` true); TorrServer keeps working.
+- 1.2 `--report-relay configured|none|offline|reject` (or `CINEDRIVE_FAKE_REPORT`): `report.preview`
+  returns a FAKE body of relay schema 1 (two FAKE Core log lines plus the UI's `uiLog`); `report.send`
+  answers `sent` (relay id `FAKE-…`), `not_configured` (none), `queued` (offline; the test hook
+  `deliverReports()` empties the queue with `report.changed {pending: 0, delivered: n}`) or `rejected`.
+  There is no relay behind it: nothing leaves the process.
 - Knobs: query `fake:error` → `unreachable`; `fake:slow` → 5 s (cancel); tmdbId divisible by 7 →
   no sources; a non-JacRed parser without key → provider `error auth`; one source per provider
   needs keyed-link consent; the BDRip source is a two-part movie (`choose_file`).
@@ -352,3 +412,38 @@ npm run emu -- --fake-core [--fake-profile demo|empty]     # both, plus the app 
   100 s request timeout (a slow preload ends as "preload incomplete" and the session opens anyway).
 - `image.get`: Core runs at most 16 distinct image jobs (more: `busy`) and 4 fetches at a time; a job
   is aborted when its last waiter cancels or times out.
+
+## 12. Playback hand-off and diagnostics (1.2, 0.1.3)
+
+Car finding (0.1.2): «Открытие…» showed for about 1 s, then the dialog closed. Cause on the desk:
+`session.open` inherited the 1.5 s timeout of the player-ctl connection that `sources.find`'s
+warm-up had opened, so a player that answered later than 1.5 s got `player_down ETIMEDOUT`.
+The protocol of `playback.prepare` and `playback.progress` is unchanged; only Core's behaviour and
+`diag.status.player` changed (all new fields optional, additive in API 1.2).
+
+- Every player-ctl request during `playback.prepare` has its own timeout (5 s); the connect timeout
+  (warm-up 1.5 s, prepare 3 s) bounds only connect + hello. A failed shared connect is tried once
+  more with prepare's own timeout. A `session.open` that times out or finds the connection closed:
+  the connection is dropped, Core reconnects once and retries once with a **new** session token
+  (the old token is revoked best-effort and expires by its TTL anyway); a second failure is
+  `player_down` with detail `ETIMEDOUT`/`ECLOSED`. All player-ctl work ends within 14 s after the
+  work budget, inside Core's 100 s request timeout.
+- `.mp4` / `.m4v` / `.mov` files (index often at the end; TorrServer sends no headers until the
+  needed piece is downloaded): while preloading, Core sends one background `GET` of the stream URL
+  with `Range: bytes=<size−2 MiB>-<size−1>` and the TorrServer credentials, bounded 20 s, failures
+  ignored, cancelled with the request or when Core stops. `playback.prepare` never waits for it.
+- `diag.status.player` gains (when known): `version` (player hello), `hw {ok, reason?, api?, h264?,
+  hevc?, openTimeouts?}` (player hello `hw`/`codecs`), `lastPrepare {stage, code, cause?, ms, at, preload?, tail?,
+  retried?, relay?, stages: [{name, ms}]}` and `lastPlayerError {code, op, at}` (the last error *reply* of a
+  player-ctl call, e.g. `bad_url`). `stage` is where the prepare ended (`torrent`, `file`,
+  `preload`, `ctl`, `open`, `done`); `code` is `ok`, `choose_file` or the error code; `cause` the
+  error detail when it is a short code (`ETIMEDOUT`); `preload` is `done|stall|deadline|error|
+  canceled`; `tail` is `pending|ok|failed|deadline|canceled` (only for mp4/m4v/mov); `stages` are the
+  durations of `torrent` (add + metadata), `preload`, `ctl` (connect) and `open` (`session.open`,
+  including a retry); `relay: true` means an https TorrServer played through Core's loopback relay
+  (ADR-0029). No URLs, hashes, tokens or credentials.
+- The title goes to the player as at most 512 UTF-8 **bytes** (cut on a character boundary).
+- Preload also ends when TorrServer has finished below 95 % (file smaller than its preload size): the
+  `&preload` request returned and `stat` is Working with no new bytes.
+- Core logs one info line `playback prepare` per prepare with the same codes and `<stage>Ms`
+  timings, never the URL, the token or credentials.

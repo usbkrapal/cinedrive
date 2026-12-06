@@ -12,14 +12,19 @@
 //   - An older renderer (upstream dialect, link.native false) gets no pictures: image nodes draw their
 //     placeholder (its op 18 has another layout and it takes no native IMAGE).
 //   - Input: X_CCU -> rotary decoder -> focus engine / navigation; TOUCH -> tap (focus + press) or drag
-//     (scroll views). Errors in handlers are logged; nothing here throws into the kit.
+//     (scroll views; the drag's first direction picks the view: a vertical drag on a poster row scrolls
+//     the page). With a dialog open (focusTrap) only what is inside it reacts. Errors in handlers are logged; nothing here throws into the kit.
 //   - refresh(screen): a screen's data changed: its tree is built again (focus and scroll positions kept);
-//     a covered screen is rebuilt when it comes back on top.
+//     a covered screen is rebuilt when it comes back on top. A touch in progress goes on in the new tree
+//     (_keepFinger); a list the finger scrolled does not jump back to the focused row.
 //   - Back: screen.onBack(source) may take it first (a dialog closes); else the stack pops.
+//   - A screen whose build throws draws its buildError(ctx, e) frame, else the host's error frame
+//     («Ошибка экрана: …» + Назад; texts in host.errorStrings); a push that still fails is undone by the
+//     NavStack (the previous screen comes back) and push() rethrows to the caller.
 //   - Shown = the app wants it (setVisible: MAIN up, not covered by an HMI popup) and the renderer has not
 //     hidden us. CLOSED (the HMI was touched outside our claims; the renderer hid us) releases the grab;
 //     after CLOSED_RESYNC_MS the surface comes back if the app still wants it (as the kit Display does).
-const { Scene, scrollBy } = require('./scene');
+const { Scene, scrollBy, Screen, Column, Text, Button } = require('./scene');
 const { FocusEngine } = require('./focus');
 const { NavStack } = require('./nav_stack');
 const Rotary = require('./rotary');
@@ -29,6 +34,8 @@ const KEEPALIVE_MS = 1000;
 const TICK_WAIT_MS = 250;
 const CLOSED_RESYNC_MS = 700;    // kit display.js: gpu.on('closed') re-syncs after 700 ms
 const DRAG_PX = 12;
+/** The host's error frame texts (Russian first, as the app); the app may set host.errorStrings. */
+const ERROR_STRINGS = { title: 'Ошибка экрана: {msg}', back: 'Назад' };
 
 /**
  * Viewport and safe area for a screen size and an optional X_READY.
@@ -77,6 +84,7 @@ class UiHost {
         this.closedTimer = null;
         this.drops = [];                 // evicted picture ids, sent after the next FRAME
         this.listeners = [];
+        this.errorStrings = Object.assign({}, ERROR_STRINGS, opts.errorStrings || {});
         if (this.images) this.images.onDrop = id => { if (this.drops.indexOf(id) < 0) this.drops.push(id); };
     }
     /** The surface is up on the renderer (wanted and not hidden by the renderer). */
@@ -144,9 +152,22 @@ class UiHost {
     _build(screen) {
         try { return screen.build(this.screenCtx()); } catch (e) {
             this.log.error('build ' + screen.id + ': ' + (e && e.stack || e));
-            if (screen.buildError) return screen.buildError(this.screenCtx(), e);
+            if (screen.buildError) {
+                try { return screen.buildError(this.screenCtx(), e); } catch (e2) { this.log.error('buildError ' + screen.id + ': ' + (e2 && e2.stack || e2)); }
+            }
+            try { return this._errorFrame(screen, e); } catch (e2) { this.log.error('error frame ' + screen.id + ': ' + (e2 && e2.stack || e2)); }
             throw e;
         }
+    }
+    /** The default frame of a screen whose build threw: the message and «Назад» inside the safe area. */
+    _errorFrame(screen, e) {
+        const t = this.theme, v = this.view, s = v.safe, S = this.errorStrings;
+        const msg = String(e && (e.message || e.code) || e || '?').replace(/\s+/g, ' ').slice(0, 200);
+        const key = 'ui:err:' + (screen.id || 'screen');
+        return Screen({ padding: [s.y, v.w - s.x - s.w, v.h - s.y - s.h, s.x] }).add(
+            Column({ key: key, fill: true, background: t.colors.bg, padding: [t.space(4), t.space(4)], gap: t.space(3) }).add(
+                Text({ key: key + ':text', text: String(S.title).replace('{msg}', msg), style: t.type.body, color: t.colors.danger, width: s.w - 2 * t.space(4), maxLines: 4 }),
+                Button({ key: key + ':back', label: S.back, variant: 'secondary', autofocus: true, onPress: () => this.back('button') }, t)));
     }
     /**
      * A screen's data changed: build its tree again. On top: now, keeping focus and scroll positions;
@@ -162,6 +183,7 @@ class UiHost {
         entry.root = this._build(screen);
         if (old) keepScroll(old, entry.root);
         this.scene.setRoot(entry.root);
+        this._keepFinger(old);
         // focus picked automatically (the wanted node was not built yet): the screen's initial focus once it exists
         const want = (auto || !snap || !snap.key) && screen.initialFocus && this.scene.find(screen.initialFocus) ? screen.initialFocus : snap && snap.key;
         this.focus.restore({ key: want || screen.initialFocus || null, memory: snap ? snap.memory : {} });
@@ -214,11 +236,21 @@ class UiHost {
     }
 
     /** Opens a screen over the current one (or the first screen). */
-    push(screen) { const e = this.nav.push(screen); this.invalidate(); return e; }
+    push(screen) {
+        try { return this.nav.push(screen); } finally { this.invalidate(); }   // a failed push rethrows (NavStack undid it)
+    }
     back(source) {
         const top = this.nav.top();
         let r;
         try { r = top && top.screen.onBack && top.screen.onBack(source) === true ? 'handled' : this.nav.back(source); } catch (e) { this.log.error('back: ' + (e && e.stack || e)); r = 'error'; }
+        this.invalidate();
+        return r;
+    }
+
+    /** Closes this screen, on top or covered (onBack is not asked). @returns {boolean} it was on the stack */
+    close(screen) {
+        let r = false;
+        try { r = this.nav.remove(screen); } catch (e) { this.log.error('close ' + screen.id + ': ' + (e && e.stack || e)); }
         this.invalidate();
         return r;
     }
@@ -314,29 +346,64 @@ class UiHost {
         this.invalidate();
     }
 
+    /**
+     * The screen under a finger was rebuilt (refresh). A drag goes on in the scroll view of the same key. A
+     * tap stays alive only while its button is still there with the same content (pressSignature), and it
+     * runs the handler of the button the finger went down on: list keys are positions ('src:0'), so after a
+     * re-sort the same key may be another source. Anything else cancels the tap.
+     */
+    _keepFinger(oldRoot) {
+        const f = this.finger, s = this.scene;
+        if (!f || f.root !== oldRoot) return;       // (a finger from another screen: touch() drops it)
+        f.root = s.root;
+        if (f.scroll) { const sv = s.find(f.scroll.key); f.scroll = sv && sv.kind === 'scroll' ? sv : null; }
+        const was = f.node;
+        if (!was) return;
+        const now = f.drag ? null : s.find(was.key);
+        f.node = now && pressSignature(now) === pressSignature(was) ? now : null;
+        if (!f.node) return;
+        f.onPress = f.onPress || was.props.onPress;
+        now.pressed = was.pressed;
+    }
+
     /** TOUCH: phase 1 down, 2 move, 3 up; logical px. */
     touch(phase, x, y) {
         if (!this.shown) return;
         const s = this.scene;
+        s.layout();
+        if (this.finger && this.finger.root !== s.root) {     // another screen came up under the finger
+            const n = this.finger.node;
+            if (n) { n.pressed = false; n.markPaintDirty(); }
+            this.finger = null;
+        }
         if (phase === 1) {
-            s.layout();
             const node = s.hitTest(x, y);
-            this.finger = { x: x, y: y, lx: x, ly: y, node: node, scroll: s.scrollAt(x, y), drag: false };
+            // scroll: chosen when a drag starts; onPress: set by _keepFinger
+            this.finger = { x: x, y: y, lx: x, ly: y, root: s.root, node: node, scroll: null, drag: false, onPress: null };
             if (node) { node.pressed = true; node.markPaintDirty(); }
         } else if (this.finger) {
             const f = this.finger;
             if (!f.drag && (Math.abs(x - f.x) > DRAG_PX || Math.abs(y - f.y) > DRAG_PX)) {
                 f.drag = true;
+                f.scroll = dragTarget(s.scrollAt(f.x, f.y), Math.abs(x - f.x), Math.abs(y - f.y));
                 if (f.node) { f.node.pressed = false; f.node.markPaintDirty(); }
             }
-            if (f.drag && f.scroll) scrollBy(f.scroll, f.scroll.props.direction === 'y' ? f.ly - y : f.lx - x);
+            if (f.scroll) {                         // a dialog came up during the drag: the list behind it stops
+                const trap = s.activeTrap();
+                if (trap && !f.scroll.closest(n => n === trap)) f.scroll = null;
+            }
+            if (f.drag && f.scroll) {
+                f.scroll.state.touched = true;      // the user's position: a rebuild keeps it (focus.restore)
+                scrollBy(f.scroll, f.scroll.props.direction === 'y' ? f.ly - y : f.lx - x);
+            }
             f.lx = x; f.ly = y;
             if (phase === 3) {
                 this.finger = null;
                 if (f.node) { f.node.pressed = false; f.node.markPaintDirty(); }
-                if (!f.drag && f.node && s.hitTest(x, y) === f.node) {
+                // after a rebuild the button must also be reachable: not under a dialog that came up meanwhile
+                if (!f.drag && f.node && s.hitTest(x, y) === f.node && (!f.onPress || this.focus.focusables().indexOf(f.node) >= 0)) {
                     if (f.node.props.focusable) this.focus.focus(f.node, 'touch');
-                    this.focus.activate(f.node);
+                    this.focus.activate(f.node, f.onPress);
                 }
             }
         }
@@ -344,12 +411,44 @@ class UiHost {
     }
 }
 
-/** Copies scroll offsets of scroll views from an old tree to a new one, matched by key. */
+/**
+ * The scroll view a drag moves: from the innermost one under the finger (sv) outwards, the first that
+ * scrolls along the drag's main direction and has something to scroll; with none, sv itself.
+ */
+function dragTarget(sv, dx, dy) {
+    for (let n = sv; n; n = n.parent) {
+        if (n.kind === 'scroll' && n.state.max > 0 && (n.props.direction === 'y' ? dy >= dx : dx >= dy)) return n;
+    }
+    return sv;
+}
+
+/** What a button shows (its named nodes, texts and pictures): equal before and after a rebuild = the same button. */
+function pressSignature(node) {
+    const out = [];
+    node.walk(n => {
+        const p = n.props;
+        if (p.visible !== false) out.push([n.type, p.key, p.text, p.picture]);
+    });
+    return JSON.stringify(out);
+}
+
+/**
+ * Copies scroll offsets (and whether the finger set them) of scroll views from an old tree to a new one, matched by key. Text nodes also
+ * take over the old node's text layout memo (layout.js; it checks itself against the new text and style),
+ * so rebuilding a list with the same rows does not measure and wrap every text again.
+ */
 function keepScroll(oldRoot, newRoot) {
-    const offsets = new Map();
-    oldRoot.walk(n => { if (n.kind === 'scroll' && n.state.scroll) offsets.set(n.key, n.state.scroll); });
-    if (!offsets.size) return;
-    newRoot.walk(n => { if (n.kind === 'scroll' && offsets.has(n.key)) n.state.scroll = offsets.get(n.key); });
+    const views = new Map(), memos = new Map();
+    oldRoot.walk(n => {
+        if (n.kind === 'scroll' && (n.state.scroll || n.state.touched)) views.set(n.key, n.state);
+        else if (n.kind === 'text' && n._tm) memos.set(n.key, n._tm);
+    });
+    if (!views.size && !memos.size) return;
+    newRoot.walk(n => {
+        const v = n.kind === 'scroll' && views.get(n.key);
+        if (v) { n.state.scroll = v.scroll; n.state.touched = v.touched; }
+        else if (n.kind === 'text' && !n._tm && memos.has(n.key)) n._tm = memos.get(n.key);
+    });
 }
 
 function sameWords(a, b) {

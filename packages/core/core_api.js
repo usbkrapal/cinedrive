@@ -22,6 +22,7 @@ const { OFFICIAL_API_BASE } = require('../providers/tmdb/tmdb_client');
 const { timeoutSource, anySignal } = require('../networking/cancel_token');
 const M = require('../catalog/catalog_map');
 const L = require('./library');
+const { composeReport } = require('./report_compose');
 
 const LIB_ROWS = ['continue', 'bookmarks', 'history'];
 // diag.net time budget (its contract timeout is 20 s): lookup <= 10 s (lease DNS <= 8 s + the 1.5 s
@@ -163,13 +164,44 @@ function buildCommands(d) {
             settings: { loaded: st.loaded, tmdbKey: !!d.settings.tmdbKey(), tmdbKeySource: d.settings.tmdbKeySource(), parsers: d.settings.parsers().length, torrservers: d.settings.torrservers().length },
             storage: { readOnly: d.library.readOnly(), bookmarks: counts.bookmarks, history: counts.history, progress: counts.progress },
             cache: { imageBytes: d.imageStore.bytes(), jsonBytes: d.jsonCache.bytes(), maxBytes: (d.settings.value('cache.maxMB') || 128) * 1048576 },
-            player: { ctl: d.playback.ctlState() }
+            // 1.2 (CORE_API §12): + version, hw, lastPrepare, lastPlayerError when the playback module has them
+            player: typeof d.playback.diag === 'function' ? d.playback.diag() : { ctl: d.playback.ctlState() }
         };
         out.runtime = { node: M.text(process.version, 32), openssl: M.text((process.versions && process.versions.openssl) || '', 32) };
         if (st.error) out.settings.error = st.error;
         if (d.settings.tmdbKeyError && d.settings.tmdbKeyError()) out.settings.tmdbKeyError = d.settings.tmdbKeyError();
+        if (d.reports) { out.reportRelay = d.reports.relay(); out.reportsPending = d.reports.pending(); }
         return out;
     };
+
+    // --- error reports (1.2, ADR-0028). report.preview composes and holds; only report.send sends,
+    // and it sends exactly the held text the UI showed. The park gate lives in the UI (the screens
+    // that offer «Сообщить разработчику» are not available while driving).
+    H['report.preview'] = a => {
+        if (!d.reports) throw ipcError('not_configured', 'report');
+        const reportId = d.reports.newId();
+        const r = composeReport({
+            reportId: reportId, kind: a.kind, origin: a.origin, error: a.error, app: a.app, uiLog: a.uiLog,
+            version: d.version, api: api.API_VERSION, proto: api.PROTO, now: clock(),
+            diag: H['diag.status'](), settings: d.settings, settingSpecs: S.SETTINGS,
+            logLines: d.logRing ? d.logRing.lines() : [],
+            player: typeof d.playback.info === 'function' ? d.playback.info() : { ctl: d.playback.ctlState() },
+            relay: d.reports.relay(), secrets: d.reportSecrets || [],
+            // the reply carries the body as a JSON string: keep the whole reply line under the limit
+            maxEncodedBytes: api.LIMITS.replyBudgetBytes - 1024
+        });
+        const h = d.reports.hold(reportId, r.body);
+        log.info('report preview', { reportId: reportId, kind: a.kind, bytes: r.bytes, truncated: r.truncated });
+        return { reportId: reportId, relay: d.reports.relay(), text: r.body, bytes: r.bytes, truncated: r.truncated, logLines: r.logLines, uiLines: r.uiLines, expiresInMs: h.expiresInMs };
+    };
+    H['report.send'] = async a => {
+        if (!d.reports) throw ipcError('not_configured', 'report');
+        if (d.reports.relay() !== 'configured') throw ipcError('not_configured', 'report');
+        const r = await d.reports.send(a.reportId);
+        if (!r) throw ipcError('expired', 'report.preview again');
+        return r;
+    };
+    H['report.pending'] = () => ({ relay: d.reports ? d.reports.relay() : 'none', pending: d.reports ? d.reports.pending() : 0 });
     /** diag.status `net`: TMDB state + where names come from + last failure per service + clock. */
     function netDiag(net) {
         const o = { state: net.state, tmdb: net.tmdb, cached: !!net.cached };

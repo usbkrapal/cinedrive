@@ -4,7 +4,8 @@
 // a change marks only that node paint-dirty (visual props) or the tree layout-dirty (size inputs).
 // A frame is the concatenation of the cached buffers in paint order, plus CLIP ops for scroll
 // views and the focus ring on top. Layout runs only when something that affects size changed, and
-// re-records only nodes whose frame really moved (layout.js setFrame).
+// re-records only nodes whose frame really moved (layout.js setFrame). Scrolling moves the frames of the
+// scroll view's content without a layout (scrollBy).
 //
 // Node types (factories below): Screen, Container (column), Row, Column, Stack, Grid, ScrollView,
 // Text, Image, Video, Button, FocusRing.
@@ -15,7 +16,7 @@ const layout = require('./layout');
 
 // props that change sizes (layout pass); anything else only repaints the node
 const LAYOUT_PROPS = ['width', 'height', 'minWidth', 'minHeight', 'padding', 'gap', 'rowGap', 'align', 'justify', 'grow',
-    'alignSelf', 'alignX', 'alignY', 'fill', 'visible', 'text', 'style', 'maxLines', 'columns', 'cellWidth', 'cellHeight', 'direction', 'aspect'];
+    'alignSelf', 'alignX', 'alignY', 'fill', 'shrink', 'visible', 'text', 'style', 'maxLines', 'columns', 'cellWidth', 'cellHeight', 'direction', 'aspect'];
 
 let seq = 0;
 
@@ -222,7 +223,7 @@ class Scene {
         this.byKey = new Map();
         this.out = new OpWriter(16384);
         this.tmp = new OpWriter(1024);
-        this.stats = { frames: 0, recorded: 0, layouts: 0 };
+        this.stats = { frames: 0, recorded: 0, layouts: 0, scrolls: 0 };
         this.focusTarget = null;     // set by the focus engine
     }
     _attach(n) { n.walk(c => { c.scene = this; this.byKey.set(c.key, c); c._dirty = true; }); }
@@ -320,7 +321,19 @@ class Scene {
             if (clip) out.clip(clip.x, clip.y, clip.w, clip.h); else out.noclip();
         } else node.children.forEach(ch => this._paint(ch, clip, out));
     }
-    /** The topmost focusable / pressable node under a point (logical px), honouring clips. */
+    /**
+     * The shown focusTrap node (a dialog) that owns the input, null: none. The last one in tree order, the
+     * same one focus.js keeps the knob in; touch (hitTest, scrollAt) reaches nothing outside it.
+     */
+    activeTrap() {
+        const visit = n => {
+            if (n.props.visible === false) return null;
+            for (let i = n.children.length - 1; i >= 0; i--) { const t = visit(n.children[i]); if (t) return t; }
+            return n.props.focusTrap ? n : null;
+        };
+        return this.root ? visit(this.root) : null;
+    }
+    /** The topmost focusable / pressable node under a point (logical px), honouring clips and an open dialog. */
     hitTest(x, y) {
         let hit = null;
         const visit = (n, clip) => {
@@ -330,10 +343,12 @@ class Scene {
             if ((n.props.focusable || n.props.onPress) && inside(n.frame, x, y) && n.props.disabled !== true) hit = n;
             n.children.forEach(ch => visit(ch, c));
         };
-        if (this.root) visit(this.root, null);
+        const trap = this.activeTrap();
+        if (trap) visit(trap, this.clipOf(trap));
+        else if (this.root) visit(this.root, null);
         return hit;
     }
-    /** The innermost scroll view under a point (drag scrolling). */
+    /** The innermost scroll view under a point (drag scrolling), inside an open dialog only its own. */
     scrollAt(x, y) {
         let hit = null;
         const visit = n => {
@@ -341,18 +356,38 @@ class Scene {
             if (n.kind === 'scroll') hit = n;
             n.children.forEach(visit);
         };
-        if (this.root) visit(this.root);
+        const top = this.activeTrap() || this.root;
+        if (top) visit(top);
         return hit;
     }
 }
 
-/** Moves a scroll view by delta px (clamped at layout); returns true if the offset changed. */
+/**
+ * Moves a scroll view by delta px (clamped to the content); returns true if the offset changed.
+ * Scrolling is not a layout: when the scene is laid out, the content is moved by the change of the whole-px
+ * offset (state.applied, see layout.js) and the moved nodes are re-recorded when drawn; sizes, text lines
+ * and everything outside the scroll view stay as they are. Frames stay absolute, so hit testing, culling,
+ * the clip and the focus ring need nothing else. Without a valid layout it falls back to one.
+ */
 function scrollBy(node, delta) {
     const st = node.state, max = st.max != null ? st.max : Infinity;
     const next = Math.max(0, Math.min(max, (st.scroll || 0) + delta));
     if (next === st.scroll) return false;
     st.scroll = next;
-    node.markLayoutDirty();
+    const sc = node.scene;
+    if (!sc || sc.needsLayout || st.applied == null || !node.isShown()) { node.markLayoutDirty(); return true; }
+    const off = Math.round(next), d = st.applied - off;
+    if (!d) return true;
+    st.applied = off;
+    const dx = node.props.direction !== 'y' ? d : 0, dy = dx ? 0 : d;
+    node.children.forEach(c => c.walk(n => {
+        const f = n.frame;
+        n.frame = { x: f.x + dx, y: f.y + dy, w: f.w, h: f.h };
+        n._dirty = true;
+    }));
+    sc.stats.scrolls++;
+    sc.dirty = true;
+    sc._placeRing();
     return true;
 }
 

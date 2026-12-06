@@ -8,7 +8,7 @@ Decisions: [ADR-0002](../../docs/adr/0002-renderer.md), [ADR-0011](../../docs/ad
 | `theme_midnight.js` | "Midnight Cinema" tokens: colours, 8 px spacing, type scale, focus outline, touch target |
 | `op_writer.js` | FRAME op encoder (mgu-render/1 ops incl. native picture op 18) + `disassemble()` |
 | `scene.js` | retained scene: `Screen Container Row Column Stack Grid ScrollView Text Image Button FocusRing`, per-node op buffers, dirty flags, clips, culling, hit test |
-| `layout.js` | flex-like layout: fixed sizes, min sizes, padding, gap, align / alignSelf, justify, grow, stack, grid, scroll |
+| `layout.js` | flex-like layout: fixed sizes, min sizes, padding, gap, align / alignSelf, justify, grow, shrink (overflow taken from `shrink > 0` children when nothing grows), stack, grid, scroll |
 | `focus.js` | focus engine: spatial tilt, knob order per scope, scopes + memory + `focusDefault`, traps, scroll-into-view; focus never presses |
 | `nav_stack.js` | screen stack with Back, focus snapshot per screen, depth limit |
 | `text_engine.js` | baked-atlas text: measure, wrap, ellipsis, glyph fallback, GLYPHS quads |
@@ -25,6 +25,17 @@ Decisions: [ADR-0002](../../docs/adr/0002-renderer.md), [ADR-0011](../../docs/ad
 - A frame is sent only when something is dirty; idle = the last frame again once a second.
 - A focus move re-records the old node, the new node and the ring (test: `scene.test.js`).
 - Layout re-records only nodes whose frame (or text lines) changed.
+- Scrolling is not a layout (0.1.3): `scrollBy` moves the content's frames by the change of the whole-px
+  offset (`state.applied`); the result equals a full layout at that offset (test: `scroll_perf.test.js`).
+  Focus moves and touch drags in a list therefore run no layout.
+- A text node keeps its natural width and lines per (text, style, maxLines, width) (`node._tm`); a refresh
+  hands the memo to the rebuilt node of the same key. `measure()` results are kept for one arrange pass.
+- Focus operations walk the tree once (`FocusEngine._op`).
+- A refresh does not break a touch (test: `touch_refresh.test.js`): a drag goes on in the scroll view of the
+  same key; a tap survives only if the same key is still under the finger with the same texts and pictures,
+  and then runs the handler of the button first touched; a view the finger scrolled keeps its offset until
+  focus next moves inside it.
+- The start of a drag picks the scroll view: the innermost one (outwards) that scrolls in that direction.
 - Coordinates are logical px of a scale-1 full-screen placement; content stays in the safe area.
 - `DROP_IMAGE` goes out after the `FRAME` that no longer uses the picture.
 - A picture refused for lack of room is tried again on every frame drawn (a failed load is not).

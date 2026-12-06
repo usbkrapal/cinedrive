@@ -269,9 +269,13 @@ async function main() {
             await u.until(() => u.find('det:title') && u.find('det:title').props.text, 5000, 'title');
             return { screen: u.top().id, title: u.find('det:title').props.text };
         });
-        await step('sources: «Источники» finds sources through the configured Jackett, with verdicts', async () => {
-            u.press('det:sources');
+        await step('sources: «Смотреть», then «Выбрать вручную»: sources through the configured Jackett, with verdicts', async () => {
+            u.press('det:watch');
+            await u.until(() => u.top().id === 'sources' && u.find('src:manual'), 20000, 'sources with «Выбрать вручную»');
+            u.press('src:manual');
             await u.until(() => u.top().id === 'sources' && u.keys(/^src:\d+$/).length > 0, 20000, 'source rows');
+            await u.until(() => u.top().model.status === 'done', 20000, 'search done');
+            assert.strictEqual(u.top().id, 'sources', 'autoplay stayed off after «Выбрать вручную»');
             const list = Array.from(u.top().model.byId.values());
             return { sources: list.length, verdicts: list.slice(0, 5).map(s => s.verdict && s.verdict.level), jackettCalls: M.jackett.requests.length };
         });
@@ -378,6 +382,48 @@ async function main() {
             const last = M.torrserver.requests.filter(r => /^\/stream\//.test(r.path)).pop();
             u.host.back('e2e'); await u.settle(4);
             return { state: 'Playing', streamIndex: last && last.query.index, streamName: last && decodeURIComponent(last.path.split('/').pop()) };
+        });
+        await step('waiting status: TorrServer holds the stream headers 3 s; the player\'s `progress` events reach the player screen', async () => {
+            const got = [], texts = [];
+            const c = await u.a.player.ensure();
+            const onProgress = ev => got.push(ev);
+            c.on('progress', onProgress);
+            const call1 = u.a.core.call;
+            // once the session is prepared, the next stream request (the player's) is answered 3 s late
+            u.a.core.call = function (name) {
+                return call1.apply(null, arguments).then(r => {
+                    if (name === 'playback.prepare' && r.status === 'ready') M.torrserver.override({ match: /^\/stream\//, delayMs: 3000, times: 1 });
+                    return r;
+                });
+            };
+            try {
+                while (u.host.nav.depth > 1) u.host.nav.pop();
+                u.a.open('details', { tmdbType: 'tv', tmdbId: 800001 });
+                await u.until(() => u.find('det:ep1'), 15000, 'episodes');
+                u.press('det:ep1');
+                await u.until(() => ['player', 'sources', 'files'].indexOf(u.top().id) >= 0, 20000, 'sources/player');
+                if (u.top().id !== 'player') { await u.until(() => u.top().id !== 'sources' || u.keys(/^src:\d+$/).length > 0 || u.find('src:consent'), 20000, 'sources'); await playFromSources(u); }
+                pl = u.top();
+                await u.until(() => {
+                    const n = u.find('pl:status'), t = n && n.props.visible !== false ? String(n.props.text || '').trim() : '';
+                    if (t && texts.indexOf(t) < 0) texts.push(t);
+                    return pl.model.state === 'Playing';
+                }, 30000, 'Playing after the late headers');
+            } finally {
+                u.a.core.call = call1;
+                c.removeListener('progress', onProgress);
+            }
+            const st = await c.status();
+            u.host.back('e2e'); await u.settle(4);
+            const ev = { events: got.length, stages: got.map(e => e.stage).filter((v, i, a) => a.indexOf(v) === i), maxWaitedMs: got.reduce((m, e) => Math.max(m, e.waitedMs || 0), 0), texts: texts };
+            if (stack.kind === 'real') {           // the FAKE player sends no progress events
+                assert.ok(got.filter(e => e.stage === 'connecting').length >= 3, 'connecting events: ' + JSON.stringify(got));
+                assert.ok(texts.some(t => /^Подключение к TorrServer… [12] с$/.test(t)), 'seconds on screen: ' + JSON.stringify(texts));
+                ['version', 'decoder', 'degraded', 'degradedReason'].forEach(k => assert.ok(k in st || (st.flags && k in st.flags), 'status.' + k + ' in ' + Object.keys(st)));
+                assert.strictEqual(typeof st.hw.openTimeouts, 'number');
+                ev.status = { version: st.version, decoder: st.decoder, flags: st.flags, degradedReason: st.degradedReason, hw: st.hw };
+            }
+            return ev;
         });
         await step('settings: driving mode «Только звук» saved; mode 3 needs the consent page', async () => {
             while (u.host.nav.depth > 1) u.host.nav.pop();

@@ -19,10 +19,13 @@ const T = require('./core_api_types');
 const S = require('./core_api_settings');
 
 const PROTO = 1;                    // major: a mismatch closes the connection (error "proto")
-const API_VERSION = '1.1.0';        // semver of this table; minor = additive (new methods/fields)
+const API_VERSION = '1.2.0';        // semver of this table; minor = additive (new methods/fields)
 // 1.1: settings.test status `dns` + cause/clockSuspect, error code `dns`, net.state cached/reason/
 // cause/clockSuspect, diag.status net details + runtime, diag.net (docs/CORE_API.md §2.1, §9)
-const CAPS = ['settings', 'catalog', 'image', 'sources', 'playback', 'library', 'diag', 'cancel', 'api/1.0', 'api/1.1'];
+// 1.2: error reports (ADR-0028): report.preview / report.send / report.pending, event
+// report.changed, diag.status reportRelay / reportsPending (docs/CORE_API.md §9.2);
+// diag.status player version / hw / lastPrepare / lastPlayerError (docs/CORE_API.md §12)
+const CAPS = ['settings', 'catalog', 'image', 'sources', 'playback', 'library', 'diag', 'cancel', 'report', 'api/1.0', 'api/1.1', 'api/1.2'];
 
 const LIMITS = {
     maxLineBytes: 65536,            // ARCHITECTURE §4.1: a longer line closes the connection
@@ -65,6 +68,8 @@ const ERRORS = {
     no_video: 'torrent has no playable video file',
     player_down: 'player-ctl.sock not reachable; playback impossible',
     consent_required: 'action needs a recorded consent (keyed torrent link, ADR-0016)'
+    // 1.2: report.send answers `expired` (preview gone: run report.preview again) and
+    // `not_configured` with detail `report` (this build has no report relay)
 };
 
 const opt = T.opt, obj = T.obj, arr = T.arr;
@@ -75,7 +80,25 @@ const NET_STATE = { type: 'enum', values: ['unknown', 'ok', 'offline', 'degraded
 const TEST_STATUS = { type: 'enum', values: ['ok', 'auth', 'unreachable', 'timeout', 'tls', 'dns', 'rate_limited', 'bad_response', 'not_configured', 'not_found'] };
 const CAUSE = { type: 'string', max: 40, pattern: /^[A-Z0-9_]{1,40}$/ };     // ENOTFOUND, CERT_NOT_YET_VALID, ... never a URL
 const NET_REASON = { type: 'enum', values: ['dns', 'tls', 'unreachable', 'timeout', 'rate_limited', 'upstream'] };
+const RELAY_STATE = { type: 'enum', values: ['configured', 'none'] };
+const REPORT_ID = { type: 'string', max: 16, pattern: /^[0-9a-f]{16}$/ };
+const REPORT_TEXT = (max, pattern) => ({ type: 'string', min: 1, max: max, pattern: pattern });
+const SHORT_CODE = /^[A-Za-z0-9_.:-]{1,64}$/;
 const SERVICE_ERROR = obj({ kind: NET_REASON, cause: opt(CAUSE), at: T.EPOCH_MS, okAt: opt(T.EPOCH_MS) });
+// 1.2 diag.status.player playback diagnostics (docs/CORE_API.md §12): codes and timings only
+const PB_CODE = { type: 'string', max: 64, pattern: /^[A-Za-z0-9_.:-]{1,64}$/ };
+const PB_STAGE_MS = { type: 'int', min: 0, max: 600000 };
+const PB_PREPARE = obj({
+    stage: { type: 'enum', values: ['torrent', 'file', 'preload', 'ctl', 'open', 'done'] },
+    code: PB_CODE, cause: opt(PB_CODE), ms: PB_STAGE_MS, at: T.EPOCH_MS,
+    preload: opt({ type: 'enum', values: ['done', 'stall', 'deadline', 'error', 'canceled'] }),
+    tail: opt({ type: 'enum', values: ['pending', 'ok', 'failed', 'deadline', 'canceled'] }),
+    retried: opt({ type: 'bool' }),
+    relay: opt({ type: 'bool' }),                              // https TorrServer through Core's relay (ADR-0029)
+    stages: arr(obj({ name: { type: 'enum', values: ['torrent', 'preload', 'ctl', 'open'] }, ms: PB_STAGE_MS }), 8)
+});
+const PB_HW = obj({ ok: { type: 'bool' }, reason: opt(T.text(64)), api: opt(T.text(16)), h264: opt(T.text(16)), hevc: opt(T.text(16)),
+    openTimeouts: opt({ type: 'int', min: 0, max: 1000000 }) });   // > 0: hardware open hung, software only
 
 const LIBRARY_ENTRY = obj({
     key: { type: 'string', max: 64 },
@@ -328,7 +351,12 @@ const METHODS = {
             settings: obj({ loaded: { type: 'bool' }, error: opt(T.text(64)), tmdbKey: { type: 'bool' }, tmdbKeySource: opt({ type: 'enum', values: ['builtin', 'user', 'none'] }), tmdbKeyError: opt({ type: 'enum', values: ['invalid', 'unreadable'] }), parsers: { type: 'int', min: 0, max: 8 }, torrservers: { type: 'int', min: 0, max: 4 } }),
             storage: obj({ readOnly: { type: 'bool' }, bookmarks: { type: 'int', min: 0, max: 100000 }, history: { type: 'int', min: 0, max: 100000 }, progress: { type: 'int', min: 0, max: 100000 } }),
             cache: obj({ imageBytes: { type: 'int', min: 0, max: Number.MAX_SAFE_INTEGER }, jsonBytes: { type: 'int', min: 0, max: Number.MAX_SAFE_INTEGER }, maxBytes: { type: 'int', min: 0, max: Number.MAX_SAFE_INTEGER } }),
-            player: obj({ ctl: { type: 'enum', values: ['connected', 'down', 'unknown'] } })
+            player: obj({ ctl: { type: 'enum', values: ['connected', 'down', 'unknown'] },
+                // 1.2 (0.1.3, CORE_API §12): player hello version/hw, the last playback.prepare, the last player-ctl error
+                version: opt(T.text(64)), hw: opt(PB_HW), lastPrepare: opt(PB_PREPARE),
+                lastPlayerError: opt(obj({ code: PB_CODE, op: T.text(32), at: T.EPOCH_MS })) }),
+            // 1.2 (ADR-0028): is a report relay built in; reports waiting in the offline queue
+            reportRelay: opt(RELAY_STATE), reportsPending: opt({ type: 'int', min: 0, max: 5 })
         })
     },
     'diag.net': {
@@ -343,6 +371,59 @@ const METHODS = {
             clockSuspect: opt({ type: 'bool' })
         }),
         timeoutMs: 20000
+    },
+    // --- error reports (1.2, ADR-0028, docs/CORE_API.md §9.2). Never sent without report.send.
+    'report.preview': {
+        summary: '1.2: compose an error report (redacted diag + logs) and return the exact JSON text report.send would send',
+        args: {
+            kind: { type: 'enum', values: ['error', 'manual'], default: 'manual' },
+            origin: { type: 'enum', values: ['sources', 'player', 'settings', 'diagnostics'], default: 'diagnostics' },   // where the button was
+            error: opt(obj({                                       // the failure being reported (kind error)
+                code: REPORT_TEXT(64, SHORT_CODE),                 // UI string id or contract error code, e.g. sources.playFailed / player_down
+                cause: opt(REPORT_TEXT(40, /^[A-Z0-9_]{1,40}$/)),
+                screen: opt(REPORT_TEXT(40, /^[A-Za-z0-9_.-]{1,40}$/)),
+                op: opt(REPORT_TEXT(64, SHORT_CODE)),              // e.g. playback.prepare, settings.test:parser
+                at: opt(T.EPOCH_MS),
+                title: opt(T.text(512)),                           // the failing item's title (shown in the preview)
+                message: opt(T.text(300)),                         // the text the user saw
+                detail: opt(T.text(200))                           // reply detail (never a URL: Core scrubs anyway)
+            })),
+            app: opt(obj({
+                version: opt(T.text(32)),                          // app.json version
+                screen: opt(REPORT_TEXT(40, /^[A-Za-z0-9_.-]{1,40}$/)),
+                park: opt({ type: 'enum', values: ['parked', 'driving', 'unknown'] }),
+                drivingMode: opt(T.text(32))
+            })),
+            uiLog: opt(arr({ type: 'string', max: 400 }, 80))     // UI log tail, oldest first (Core redacts again)
+        },
+        reply: obj({
+            reportId: REPORT_ID,
+            relay: RELAY_STATE,                                    // none: show «Отправка отчётов не настроена»
+            text: { type: 'string', min: 2, max: 49152 },          // the exact request body (compact JSON, UTF-8)
+            bytes: { type: 'int', min: 2, max: 49152 },
+            truncated: { type: 'bool' },                           // older log lines were dropped to fit 48 KiB
+            logLines: { type: 'int', min: 0, max: 200 },
+            uiLines: { type: 'int', min: 0, max: 80 },
+            expiresInMs: { type: 'int', min: 0, max: 3600000 }     // report.send must come before this
+        }),
+        timeoutMs: 10000
+    },
+    'report.send': {
+        summary: '1.2: send exactly the previewed report (by reportId) to the relay; offline -> kept in the queue (≤ 5) and re-sent later',
+        args: { reportId: REPORT_ID },
+        reply: obj({
+            reportId: REPORT_ID,
+            status: { type: 'enum', values: ['sent', 'queued', 'rejected'] },
+            relayId: opt({ type: 'string', max: 64, pattern: /^[A-Za-z0-9_.:-]{1,64}$/ }),
+            pending: { type: 'int', min: 0, max: 5 }
+        }),
+        events: ['report.changed'],
+        timeoutMs: 20000
+    },
+    'report.pending': {
+        summary: '1.2: relay configured? reports waiting in the offline queue',
+        args: EMPTY,
+        reply: obj({ relay: RELAY_STATE, pending: { type: 'int', min: 0, max: 5 } })
     },
     'cache.clear': {
         summary: 'delete cached TMDB JSON and/or decoded images (FEATURE_PARITY §2 "Clear TMDB cache")',
@@ -383,6 +464,8 @@ const EVENTS = {
         peers: opt({ type: 'int', min: 0, max: 100000 }),
         speedBps: opt({ type: 'int', min: 0, max: Number.MAX_SAFE_INTEGER })
     }),
+    // 1.2: the offline report queue changed (a report was queued, delivered or dropped)
+    'report.changed': obj({ pending: { type: 'int', min: 0, max: 5 }, delivered: { type: 'int', min: 0, max: 5 } }),
     'library.changed': obj({ what: { type: 'enum', values: ['bookmarks', 'history', 'progress'] }, key: opt({ type: 'string', max: 64 }) })
 };
 

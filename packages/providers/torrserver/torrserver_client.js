@@ -335,7 +335,10 @@ function createTorrServerClient(cfg, deps) {
      * 0/absent (Lampa's "NaN = ready", API_COMPATIBILITY §1.5) and either bytes already arrived or two
      * stats in a row (five while the &preload request is still open) report the torrent Working
      * (stat 3) with no preload in progress: a TorrServer
-     * whose preload cache is set to 0 never preloads (spec-2). Rejects TIMEOUT after 30 s without
+     * whose preload cache is set to 0 never preloads (spec-2). Also resolves when TorrServer finished
+     * below 95 %: the &preload request has returned and a later stat says Working (3; 2 = preloading)
+     * with the same byte count as the stat before. MatriX reports its full preload_size for a smaller file and
+     * stops early (0.1.3, tests/e2e/real_chain). Rejects TIMEOUT after 30 s without
      * progress, and TIMEOUT at `deadline` (ms on `now`) however slowly bytes still trickle in.
      * @param {{signal?: *, fileName?: string, intervalMs?: number, stallMs?: number, deadline?: number, onProgress?: Function, now?: Function}} [opts]
      */
@@ -353,6 +356,7 @@ function createTorrServerClient(cfg, deps) {
         for (;;) {
             if (o.signal && o.signal.aborted) throw new ProviderError('CANCELED', 'cancelled', { providerId: providerId });
             let st = null;
+            const returned = preloadSettled;          // before this stat was asked
             try { st = await streamStat(hash, fileId, { signal: o.signal, fileName: o.fileName }); } catch (e) {
                 if (e.code === 'CANCELED' || e.code === 'AUTH') throw e;
             }
@@ -367,6 +371,8 @@ function createTorrServerClient(cfg, deps) {
                 // still open (it may not have started preloading yet) five are needed (QA defect 9)
                 idleWorking = size === 0 && Number(st.stat) === 3 ? idleWorking + 1 : 0;
                 if (idleWorking >= (preloadSettled ? 2 : 5)) return st;
+                // finished below 95 %: &preload returned, not preloading any more, no new bytes since the last stat
+                if (returned && done > 0 && done === last && Number(st.stat) === 3) return st;
                 if (done !== last) { last = done; lastChange = now(); }
             }
             if (now() - lastChange >= stallMs) throw new ProviderError('TIMEOUT', 'preload made no progress', { providerId: providerId });

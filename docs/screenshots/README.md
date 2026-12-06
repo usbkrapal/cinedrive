@@ -45,6 +45,15 @@ the temp state dir of that run.
 | 12_editor_parser.png | parser editor: focus on «Тип» (not the rail), Сохранить / Удалить / Отмена in the title row, all five fields inside the 638 px layer |
 | 13_editor_torrserver.png | TorrServer editor: focus on «Название», buttons in the title row |
 | 14_offline_banner_dns.png | FAKE Core with `CINEDRIVE_FAKE_NET=dns` (`node dev/emu.js --fake-core`): banner «Нет связи с TMDB (DNS)» (no claim of saved data: nothing was cached), rows name the DNS reason |
+| 04b_details_back.png | 0.1.3 work: movie Details with «← Назад» in the header row (FAKE Core); no «Источники» button any more («Смотреть» is the way to the sources) |
+| 10b_diagnostics_report.png | 0.1.3 work: Diagnostics (FAKE Core) with «← Назад» and «Отправить отчёт» in the header row, narrower button padding so all five fit the 1510 px column |
+| 12b_editor_parser_back.png | 0.1.3 work: parser editor with «← Назад» before the title; Сохранить / Удалить / Отмена still in the title row, all fields inside the layer with the offline banner shown |
+| 15_sources_failed_report.png | 0.1.3 work: Sources after a failed start (FAKE Core without a player: «Плеер не запущен»): the note stays above the list, «Сообщить разработчику» beside «Повторить» |
+| 16_report_preview.png | 0.1.3 work: «Отчёт разработчику» (FAKE Core, relay configured): the exact body as «key: value» lines in focusable blocks, size and log line counts, focus on the first block (not on «Отправить») |
+| 16b_report_preview_error.png | the same preview after two knob steps: the `error` block (code `sources.playFailed:player_down`, the text the user saw, operation, time) |
+| 16c_report_sent.png | after «Отправить»: «Отправлено, № FAKE-…» (the FAKE Core's relay id; nothing left the laptop), «Готово» focused |
+| 16d_report_not_configured.png | FAKE Core `--report-relay none --net-fault dns`: «Отправка отчётов не настроена», no «Отправить», the body still shown |
+| 17_settings_test_report.png | FAKE Core `--net-fault dns`: a failed «Проверить» of a FIXTURE parser with «Сообщить разработчику» under its result |
 
 Fixed since the 0.1.0 capture: the rail ran off the 638 px layer («Настройки» invisible); Home showed one row
 under a tall hero; the radio marks were not baked (placeholder box); the rail showed «Главная» on screens
@@ -65,3 +74,12 @@ blue label); the app now draws `#3166B5` with a white bold label there. Their la
 
 Still visible: `07_player_fake_frames.png` shows the FAKE frame counter «84» under the title bar (part of the
 FAKE pattern, not the UI).
+
+0.1.3 work (2026-12-06, port 8096, agent-browser session `cd013`): 04b, 10b, 12b and 15-17 were shot with the
+FAKE Core started by hand (`node dev/fake_core.js --sock S --img-dir D --latency-ms 120 [--report-relay none
+--net-fault dns]`) and the emulator pointed at it (`CINEDRIVE_CORE_SOCK=S node dev/emu.js --no-open --port
+8096`), without a player, so every start fails with `player_down`. The FAKE Core's report body is a stand-in
+of relay schema 1 (two FAKE log lines, `node`/`openssl` = `FAKE`); the REAL Core composes the real one
+(`packages/core/report_compose.js`). The player's error state with «Сообщить разработчику» is not shot (it
+needs a player that fails after opening); it is covered by `apps/cinedrive/test/report.test.js`. The arrow
+of «← Назад» is U+2190: «‹» is not in the baked atlases.

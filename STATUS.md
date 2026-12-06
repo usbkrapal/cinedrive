@@ -1,10 +1,60 @@
 # CINEDRIVE status
 
-Updated 2026-12-06 (0.1.2 lease DNS round after the first car test of 0.1.1; 0.1.1 built-in TMDB key round; the 0.1.0 sections below are older). Everything below was run on a laptop (macOS arm64) or in
-Docker (linux/amd64 under emulation in colima). **No car results exist.** Emulator and Docker results
-say nothing about the head unit.
+Updated 2026-12-06 (0.1.3 round after the car test of 0.1.2; 0.1.2 lease DNS round; 0.1.1 built-in TMDB key round; the 0.1.0 sections below are older). Everything below was run on a laptop (macOS arm64) or in
+Docker (linux/amd64 under emulation in colima). **No car results exist for 0.1.3.** Emulator and Docker results
+say nothing about the head unit. Car observations of 0.1.1 and 0.1.2 were reported by a human and are marked as such.
+
+## 0.1.3: https relay, reports, passenger Search and Settings (ADR-0028, ADR-0029, ADR-0020 rev 4)
+
+**Desk: in progress (integration not finished; the version bump to 0.1.3 has not been done). Car: not run.**
+
+What the owner reported from the car with 0.1.2 (human report, not measured by us):
+
+- catalogue, parser and TorrServer preload work;
+- Node 8.16.2 with OpenSSL 1.1.1t;
+- Core found no mgu-uplink lease file; names resolved through the system DNS (one earlier ETIMEOUT);
+- player-ctl connected; the park state read as parked;
+- the TorrServer address is `https`, and the http-only player cannot open it (reproduced on the desk
+  with a real TorrServer).
+
+So the 0.1.2 DNS explanation was **not confirmed** for this car, and **why 0.1.1 failed is unknown**.
+
+Done on the desk (details in CHANGELOG 0.1.3): https TorrServer relayed through Core on loopback
+(ADR-0029); Telegram error reports with preview and consent (ADR-0028, API 1.2.0); Search and Settings
+while moving for passengers only, with a new agreement version that must be accepted again (ADR-0020
+rev 4); one «Смотреть» button with «Выбрать вручную»; launch errors stay visible; player waits,
+watchdogs and `progress` event; Core `session.open` timeout 5 s with one reconnect; smoother lists;
+«‹ Назад»; title length, login with a colon and small-file preload fixes.
+
+| Run | Result |
+|---|---|
+| after the ADR-0020 safety fixes (off survives a UI restart, covered keyboard closes): `npm test`, Node 23.7.0 | 2221 pass, 0 fail, 0 skip |
+| same code, Node 8.16.2 in Docker: apps, platform, core, ui, syntax and static guard tests only | 1389 pass, 0 fail, 1 skip (needs a non-root user) |
+| `npm test`, `sh test/node8.sh`, player Docker runs, `sh tests/e2e/run_docker.sh`, real-chain e2e with a real TorrServer | see the release run (counts are not recorded here until it finishes) |
+
+Fix round after the integration reviews (all desk): relay token grace period and monotonic clock, connection
+limits, no chunked relay replies; player backoff on empty 206, hardware probe watchdog, current capabilities,
+abandoned sessions (exit code 3); dialogs block touch; touch survives rebuilds; late old-session errors, «Повторить»
+after `expired`, 16 s watchdog; drive safety (every gate flip delivered, off without Core, persisted permission,
+covered keyboard closes). Known limits: an off lost when both Core and the app's write fail and the UI restarts;
+a Core restart ends an https film (retry searches again); a hung Core keeps the prepare dialog until the
+request timeout. Safety fix round runs: Node 23.7.0 whole suite 2221 pass; Node 8.16.2 subset 1389 pass, 1 skip.
+Player Docker runs of the native round (FAKE MSDK): ctest 7/7, integration 47 pass, also under ASan/UBSan. The
+release player (`dist/`) is being rebuilt and tested by a separate job; its counts are not recorded here.
+
+Not run: anything on a car; release.yml on GitHub; the report relay Worker deployment with a real
+Telegram chat; the `CINEDRIVE_REPORT_URL` repository variable in a real release build. Unverified on
+the car: that the https relay plays video end to end (TLS from Core to the TorrServer, the player over
+loopback); that reports leave the head unit through the uplink; passenger Search and Settings in
+motion; the 5 s `session.open` timeout and the player watchdogs on real hardware.
+
+Open: why 0.1.1 failed on the car; whether the lease file exists and is readable by uids 3941/3942
+(Core found none on this car); the items listed under 0.1.2 below that were not closed; the version bump
+and `BUILD_FLOOR` (`packages/core/clock_floor.js`) move at release.
 
 ## 0.1.2: lease DNS and real error causes (ADR-0027), 2026-12-06
+
+> **Car follow-up (human report):** the DNS explanation below was not confirmed for this car. See 0.1.3.
 
 **Desk: done. Car: not run.** First car test of 0.1.1 (BMW iDrive 7): TorrServer by IP address
 «Проверить» worked; TMDB and a Jackett parser by host name showed «Сервер недоступен». Diagnosis

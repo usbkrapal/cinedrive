@@ -51,6 +51,13 @@ given inputs.
   name. Required unless `--dry-run` (an empty or malformed value fails before anything is built; the
   value is never printed). Written only as `files/services/cinedrive-core/tmdb_builtin_key.json`;
   provenance says only `tmdbKey.present`. A dry run without it records `incomplete: tmdb-key`.
+- `CINEDRIVE_REPORT_URL` (environment, optional, ADR-0028): the error-report relay address from the
+  GitHub repository **variable** of the same name (not a secret). `https://host[:port]` only, the
+  Worker's origin (a trailing `/report` is removed; another path, userinfo, query or fragment fails
+  the build, because Core appends `/report` itself). Written as
+  `files/services/cinedrive-core/report_relay.json` `{"schema":1,"url":…}`; provenance records
+  `reportRelay.present`. Unset: no file, the release cannot send reports (not an error; `release.yml`
+  prints a warning).
 - Stages the supervisor, Core and the closure of its literal requires from `services/` and
   `packages/` (never `test/`, `fixtures/`, `node_modules/`), `check.sh`, notices and licences,
   `build-provenance.json`; writes `component.json` with `files[]` (sha256, mode) and a deterministic
@@ -92,6 +99,15 @@ the code.
 - **Local and CI without the secret:** `--dry-run` allows a missing key (provenance records
   `incomplete: tmdb-key`; not publishable); desk and e2e runs use the env var `CINEDRIVE_TMDB_KEY`
   with a FIXTURE value. Never write a real value into the repo, docs, tests or logs.
+
+## The CINEDRIVE_REPORT_URL variable (ADR-0028)
+
+- A repository **variable** (Settings, Secrets and variables, Actions, Variables), not a secret: it is
+  only the address of the owner's report relay (`relay/report-worker/`), which keeps the Telegram bot
+  token and chat id as Cloudflare Worker secrets. `.github/workflows/report-relay-deploy.yml` deploys
+  the relay and sets the variable; otherwise the maintainer sets it to the Worker URL by hand.
+- `release.yml` passes `vars.CINEDRIVE_REPORT_URL` to the packaging step. Desk runs use the env var
+  `CINEDRIVE_REPORT_URL` for Core directly (only when the package file is absent).
 
 ## Status
 

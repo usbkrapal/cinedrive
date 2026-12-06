@@ -8,6 +8,10 @@
 //   const ctl = await connectPlayerCtl({ path, version });
 //   await ctl.openSession({ session, url, auth: {user, password}, title, ttlMs: 60000 });
 //   await ctl.revoke(session);   ctl.close();
+//   await ctl.openSession(a, { timeoutMs: 5000 });   // per-call timeout (0.1.3)
+// opts.timeoutMs bounds the connect + hello only; requests use opts.requestTimeoutMs (default 5000)
+// or the per-call timeout. A short connect timeout (sources.find warm-up: 1.5 s) must never become
+// the session.open timeout (0.1.3 car finding: «Открытие…» failed after ~1 s with ETIMEDOUT).
 // Rejections: err.code = the player's code (bad_request, bad_url, ...), bad_args, ECLOSED, ETIMEDOUT.
 
 const crypto = require('crypto');
@@ -28,20 +32,21 @@ class PlayerCtlClient {
     constructor(ipc, opts) {
         this.ipc = ipc;
         this.hello = ipc.hello;
-        this.timeoutMs = (opts && opts.timeoutMs) || 5000;
+        this.timeoutMs = (opts && opts.requestTimeoutMs) || 5000;
         this.closed = false;
         ipc.on('close', () => { this.closed = true; });
     }
-    _cmd(name, args) {
+    _cmd(name, args, o) {
         const v = P.validateCommand(P.CTL_COMMANDS, name, args);
         // the detail names the field only: the value may be a URL with a key in it
         if (!v.ok) return Promise.reject(err('bad_args', 'player-ctl ' + name + ': ' + v.field + ' ' + v.reason, v.field));
         if (this.closed) return Promise.reject(err('ECLOSED', 'player-ctl connection closed'));
-        return this.ipc.request(name, v.value, { timeoutMs: this.timeoutMs });
+        return this.ipc.request(name, v.value, { timeoutMs: (o && o.timeoutMs > 0) ? o.timeoutMs : this.timeoutMs });
     }
-    openSession(a) { return this._cmd('session.open', a); }
-    revoke(session) { return this._cmd('session.revoke', { session: session }); }
-    status() { return this._cmd('status'); }
+    /** @param {Object} a @param {{timeoutMs?: number}} [o] */
+    openSession(a, o) { return this._cmd('session.open', a, o); }
+    revoke(session, o) { return this._cmd('session.revoke', { session: session }, o); }
+    status(o) { return this._cmd('status', undefined, o); }
     close() { this.ipc.close(); }
 }
 

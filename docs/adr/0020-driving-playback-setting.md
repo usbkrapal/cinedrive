@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # ADR-0020: "Playback while driving" setting
 
-Status: accepted (owner decision, revision 3: RideTube model). Number 0020 was chosen so that the ADRs
+Status: accepted (owner decision, revision 3: RideTube model; revision 4: Search and Settings for passengers in mode 3). Number 0020 was chosen so that the ADRs
 written in parallel by the build agents (0010 and later) do not collide.
 
 ## Context
@@ -56,6 +56,7 @@ Choosing mode 3 opens a full-screen agreement, available only while parked. It i
 2. The driver must not watch the video while driving. The mode is meant for passengers.
 3. Video can distract the driver and lead to an accident. The user understands and accepts these risks and is responsible for using the mode.
 4. The user confirms that their car is coded for video in motion and that using this mode is legal where they drive. The authors of CINEDRIVE are not responsible for misuse, accidents, fines or damage.
+5. (revision 4) Search, the keyboard and settings while moving are available only in this mode and only for passengers. The driver must not operate the app while moving.
 
 The mode turns on only after the user scrolls to the end and presses «Я понимаю риски и принимаю условия». «Отмена», or leaving the page, switches the mode back off. The agreement is never pre-accepted.
 
@@ -77,8 +78,53 @@ arming in the same write, and an imported mode 3 becomes «Пауза».
   - Parked means a fresh speed (≤ 2 s old) below 1 km/h (ARCHITECTURE §9.5), and P where the selector is reported.
   - Unknown speed counts as driving.
 - **Mode 2 warning.** «Только звук» shows a short warning to confirm: listening can distract, and do not operate the app while moving.
-- **Controls while moving** are limited in every mode: pause, seek ±, and volume. Search, keyboard and settings are not available while moving.
+- **Controls while moving** are limited: pause, seek ±, and volume. Search, keyboard and settings are not available while moving, except as in revision 4 below.
 - **Storage.** The setting is kept in Core as `playback.drivingMode` (`"pause"` | `"audioOnly"` | `"videoForPassengers"`, default `"pause"`), plus `playback.vimConsent` (`{version, acceptedAt}`) and `playback.vimArmed`.
+
+### Revision 4: Search and Settings for passengers (owner decision)
+
+While moving, Search (with the on-screen keyboard) and Settings are available **only** when
+`playback.drivingMode` is `videoForPassengers` **and** it is armed with a valid consent of the current
+version, that is exactly when passengers may watch video (`decide()` → `passenger_video`; the UI asks
+`drive_state.restricted()`). In «Пауза» and «Только звук», and in mode 3 not armed or with an old consent,
+nothing changes: they are blocked while moving, with a toast.
+
+Still blocked while moving in every mode (parked-only): switching mode 3 or «Только звук» on, the agreement
+page, arming, the first-run wizard (including its keyboard), and «Сообщить разработчику» (ADR-0028).
+Switching mode 3 off works at once, as before; after it Settings lock again at once and an open keyboard
+closes. The off is local first: the UI locks in the same press, also when Core is down, saves it as soon as Core
+answers, and treats mode 3 in Core's older values as «Пауза» until the agreement is accepted again (parked).
+
+The off also survives a restart of the UI. Core's stored mode 3 is never enough on its own: the UI keeps
+`driveVideo` (`{allowed, mode, consent}`) in the app's data (the kit's `data/settings.json`). `allowed` becomes true
+when the agreement is accepted (parked) and false in the press that switches mode 3 off, before Core is asked;
+`mode` / `consent` mark an off Core has not saved, which is sent again after the restart. A UI that starts without
+`allowed: true` treats mode 3 as «Пауза» and saves «Пауза» in Core. If Core cannot write its config, the off still
+counts in Core's memory (the call returns the error and the UI keeps retrying).
+
+- Restart while moving, no off pressed (update, head-unit restart): `allowed` is still true, the picture stays.
+- **Safety wins over that promise** when the app's data is lost: an unexpected app exit (MainApp wipes the folder),
+  a damaged settings file. A lost "allowed" and an unsaved off look the same, so mode 3 is off until the agreement
+  is accepted again while parked.
+- Remaining gap: the off stays unknown only if neither store takes it, that is Core does not save it **and** the
+  write of the app's file fails with the old file left intact (a read-only file system, or power cut before
+  the data reached the disk), and then the UI restarts. No durable place is left in that case.
+
+The on-screen keyboard and the agreement page leave the screen stack when the car starts, also while another screen
+covers them. The keyboard asks the live gate again when it comes on top and on every key.
+
+Screens already open when the car starts lose their actions under the same condition: in Search the field, kind
+chips, history, retry and "load more"; in Settings every change, «Проверить» and Diagnostics (and its buttons).
+Settings categories still switch, so «Пауза» and revoking stay reachable, and a result card already listed still
+opens, because browsing is allowed while moving. Arming asks the live park gate: a cached or stale "parked" never arms.
+
+No settings import is reachable from the UI or the Core API; `Settings.importDoc()` keeps revoking the consent.
+
+The agreement gains point 5 (above, Russian and English) and its version goes from 1 to 2
+(`CONSENT_VERSION`, `packages/core_api/core_api_settings.js`). A consent of version 1 is no longer valid:
+on load Core repairs mode 3 to «Пауза» and arming to off, the drive lock treats it as no consent, and choosing
+mode 3 again (parked) opens the agreement. Tests: `apps/cinedrive/test/drive_moving.test.js`
+(«ADR-0020 rev 4»), `apps/cinedrive/test/drive_safety.test.js`.
 
 ## Consequences
 
@@ -92,4 +138,4 @@ arming in the same write, and an imported mode 3 becomes «Пауза».
 
 **Research task (U-VIM):** find the ID7 signal or HMI state for the stock video-in-motion permission. Start from MGU_COMPATIBILITY signals and the stock media player. Verify it on the car only with the owner's permission, parked and then on a closed area.
 
-CLAUDE.md's safety rule changes from "no setting enables video while driving" to: "video while driving only in mode 3, after recorded consent and arming while parked; the speed gate fails closed for modes 1 and 2 and for arming".
+CLAUDE.md's safety rule changes from "no setting enables video while driving" to: "video while driving only in mode 3, after recorded consent and arming while parked; the speed gate fails closed for modes 1 and 2 and for arming". Revision 4 adds: Search, the keyboard and Settings in motion only under that same condition.

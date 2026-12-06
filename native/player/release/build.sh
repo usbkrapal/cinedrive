@@ -4,7 +4,7 @@
 # ADR-0006, ADR-0023). Host needs: docker (linux/amd64), curl, sha256sum or shasum.
 #
 #   sh native/player/release/build.sh                 # -> dist/ (repo root)
-#   CD_RELEASE_VERSION=0.1.2 CD_DIST_DIR=/some/dir sh native/player/release/build.sh
+#   CD_RELEASE_VERSION=0.1.3 CD_DIST_DIR=/some/dir sh native/player/release/build.sh
 #   CD_FFMPEG_TARBALL=/path/ffmpeg-5.1.11.tar.xz sh ...   # use a local copy (hash still checked)
 #
 # Steps: fetch the pinned FFmpeg tarball (ffmpeg.lock) and check its SHA-256 -> build (or reuse) the

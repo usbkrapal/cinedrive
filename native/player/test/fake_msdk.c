@@ -15,10 +15,16 @@
  *                                 arrive or at the drain, like a decoder that bumps on a full DPB
  *                                 (no VUI max_dec_frame_buffering): the drain then returns N frames
  *   FAKE_MSDK_STATS=PATH          counters appended at each MFXClose ("sessions frames resets busy moresurf")
+ *   FAKE_MSDK_HANG=init|close|decode   once FAKE_MSDK_HANG_ARM (a path) exists, the next MFXInitEx (a
+ *                                 wedged driver at decoder open), MFXClose (a stuck teardown) or
+ *                                 DecodeFrameAsync (a stuck vout) blocks for FAKE_MSDK_HANG_MS (default
+ *                                 30000); once per process. The test creates the file after the start-up
+ *                                 probe, or before the start to hang the probe itself.
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <libavcodec/avcodec.h>
 
@@ -47,6 +53,24 @@ struct _mfxSession {
 static int env_int(const char *k) { const char *v = getenv(k); return v ? atoi(v) : 0; }
 static int fail_is(const char *what) { const char *v = getenv("FAKE_MSDK_FAIL"); return v && strcmp(v, what) == 0; }
 
+/* FAKE_MSDK_HANG: blocks once when `what` is the armed call and the arm file exists. */
+static int g_hung;
+static void maybe_hang(const char *what)
+{
+    const char *v = getenv("FAKE_MSDK_HANG"), *arm = getenv("FAKE_MSDK_HANG_ARM");
+    int ms = env_int("FAKE_MSDK_HANG_MS");
+    struct timespec ts;
+    FILE *f;
+    if (!v || strcmp(v, what) != 0 || !arm || !(f = fopen(arm, "r"))) return;
+    fclose(f);
+    if (__atomic_exchange_n(&g_hung, 1, __ATOMIC_SEQ_CST)) return;
+    if (ms <= 0) ms = 30000;
+    fprintf(stderr, "fake_msdk: %s hangs for %d ms\n", what, ms);
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    while (nanosleep(&ts, &ts) != 0) {}
+}
+
 /* --- libva ---------------------------------------------------------------------------------- */
 static int fake_display;
 void *vaGetDisplayDRM(int fd) { return fd >= 0 ? &fake_display : NULL; }
@@ -56,6 +80,7 @@ int vaTerminate(void *dpy) { (void)dpy; return 0; }
 /* --- session ------------------------------------------------------------------------------- */
 mfxStatus MFXInitEx(mfxInitParam par, mfxSession *s)
 {
+    maybe_hang("init");
     if (fail_is("init") || !(par.Implementation & MFX_IMPL_HARDWARE)) return MFX_ERR_UNSUPPORTED;
     *s = calloc(1, sizeof **s);
     return *s ? MFX_ERR_NONE : MFX_ERR_MEMORY_ALLOC;
@@ -81,6 +106,7 @@ static void dec_free(mfxSession s)
 mfxStatus MFXClose(mfxSession s)
 {
     const char *path = getenv("FAKE_MSDK_STATS");
+    maybe_hang("close");
     if (path && s->codec) {
         FILE *f = fopen(path, "a");
         if (f) { fprintf(f, "session %s frames=%ld resets=%ld busy=%ld moresurf=%ld\n", s->codec == FAKE_CODEC_HEVC ? "hevc" : "h264", s->frames, s->resets, s->busy, s->moresurf); fclose(f); }
@@ -215,6 +241,7 @@ mfxStatus MFXVideoDECODE_DecodeFrameAsync(mfxSession s, mfxBitstream *bs, mfxFra
     *out = NULL;
     *sp = NULL;
     if (!s->dec) return MFX_ERR_NOT_INITIALIZED;
+    maybe_hang("decode");
     if (!work || work->Data.Locked) return MFX_ERR_UNDEFINED_BEHAVIOR;
     s->calls++;
     if (s->calls == 2) { s->moresurf++; return MFX_ERR_MORE_SURFACE; }   /* exercise the caller's retry paths */

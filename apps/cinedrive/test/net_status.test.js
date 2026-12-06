@@ -126,13 +126,18 @@ describe('net faults on the FAKE Core (UI end to end)', () => {
             assert.strictEqual(h.find('set:testres:tmdb:').props.text, 'Test: Connection refused · code ECONNREFUSED');
         } finally { await h.stop(); }
     });
-    it('while moving the tests still run (read-only) and show their result', async () => {
+    it('while moving «Проверить» runs for passengers (mode 3 armed) and is refused in «Пауза» (ADR-0020 rev 4)', async () => {
         const h = await startHarness({ netFault: 'tls' });
         try {
+            await h.app.driveOn({ 'playback.vimConsent': { version: SM.CONSENT_VERSION }, 'playback.drivingMode': 'videoForPassengers' });
             h.app.open('settings', { cat: 'parsers' }); await h.settle();
             h.gate.set(false); await h.settle();
             h.press('set:testbtn:parser:fake-jacred'); await h.settle();
             assert.strictEqual(h.find('set:testres:parser:fake-jacred').props.text, 'Проверка: Ошибка сертификата (TLS) · код UNABLE_TO_VERIFY_LEAF_SIGNATURE');
+            await h.app.driveOff({ 'playback.drivingMode': 'pause' }); await h.settle();
+            delete h.top().model.tests['parser:fake-jacred']; h.host.refresh(h.top());
+            h.press('set:testbtn:parser:fake-jacred'); await h.settle();
+            assert.ok(!h.find('set:testres:parser:fake-jacred'), 'no test in motion');
             const before = JSON.stringify(h.fake.settings.parsers);
             h.press('set:p1:up'); await h.settle();
             assert.strictEqual(JSON.stringify(h.fake.settings.parsers), before, 'no reorder while moving');

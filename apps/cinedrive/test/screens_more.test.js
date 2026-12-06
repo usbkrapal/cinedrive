@@ -49,6 +49,10 @@ describe('wizard step by step', () => {
             h.press('wz:next'); await h.settle();
             assert.strictEqual(h.top().model.step, 'ts');
             h.press('wz:ts:url'); typeOnKeyboard(h, 'http://ts.fake.invalid:8090'); await h.settle();
+            h.press('wz:ts:user'); typeOnKeyboard(h, 'fake:user'); await h.settle();
+            h.press('wz:next'); await h.settle();
+            assert.strictEqual(h.top().model.step, 'ts', 'a login with a colon is refused (HTTP Basic)');
+            h.top().model.tsUser = '';
             h.press('wz:ts:user'); typeOnKeyboard(h, 'fakeuser'); await h.settle();
             h.press('wz:ts:pass'); typeOnKeyboard(h, 'FIXTUREpass'); await h.settle();
             h.press('wz:next'); await h.settle();

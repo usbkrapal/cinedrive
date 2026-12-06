@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # CINEDRIVE: установка / Installation
 
-> **Экспериментальная версия 0.1.x. Не проверена на автомобиле.** Всё ниже собрано и проверено
+> **Экспериментальная версия 0.1.x (0.1.3 в разработке). Не проверена на автомобиле.** Всё ниже собрано и проверено
 > только на ноутбуке (эмулятор) и в Docker. Поведение на головном устройстве (BMW iDrive 7, MGU)
 > никто ещё не измерял. Ставьте на свой риск и только на стоянке.
 >
@@ -52,9 +52,16 @@ your own parser and your own TorrServer.
 Кнопка «Проверить» в настройках проверяет сохранённую запись. Ключи и пароли хранятся только в
 сервисе (`/var/opt/cinedrive-d/state`, доступ только у uid сервиса) и не пишутся в журналы.
 
+**TorrServer по https** (0.1.3): адрес можно указать как `https://…`; видео идёт через ретранслятор в
+сервисе (ADR-0029). Проверено на компьютере с настоящим TorrServer, **на автомобиле не проверено**.
+
+**Сообщить разработчику** (0.1.3, ADR-0028): кнопка показывает текст отчёта и отправляет его только после
+вашего «Отправить», только на стоянке. Адрес ретранслятора добавляется в сборку; в сборке без него отчётов нет.
+
 **В движении**: по умолчанию видео ставится на паузу. Настройка «Воспроизведение в движении»:
 «Пауза» / «Только звук» / «Видео в движении (для пассажиров)» — последний режим только после
-вашего согласия и включения на стоянке (ADR-0020). Если скорость или передача неизвестны, система
+вашего согласия и включения на стоянке (ADR-0020). Только в этом режиме поиск и настройки открываются на
+ходу. Соглашение в 0.1.3 новой версии: согласие из 0.1.2 нужно принять заново. Если скорость или передача неизвестны, система
 считает, что машина едет.
 
 ### Обновление
@@ -89,10 +96,13 @@ your own parser and your own TorrServer.
   MediaPlayer и синхронизация с картинкой (звук ни одним автоматическим тестом не проверяется),
   аппаратное декодирование (MSDK проверено только против заглушки; программное декодирование H.264
   может не справляться с нагрузкой процессора), датчик стоянки.
+- https TorrServer (ретранслятор в Core) и всё остальное из 0.1.3 на автомобиле не проверялись.
 - HEVC и разрешение выше 1080p ограничены; звук AC3/DTS может не воспроизводиться.
 - Интернет для сервиса идёт только через mgu-uplink (uid сервиса 3941 и 3942). У mgu-uplink нет
   своего DNS: в 0.1.1 имена TMDB и парсеров на машине не находились (работали только IP-адреса).
-  В 0.1.2 имена ищутся через DNS-серверы mgu-uplink; **на автомобиле не проверено**. Если
+  В 0.1.2 имена ищутся через DNS-серверы mgu-uplink, если есть файл lease. По сообщению владельца, на его
+  машине с 0.1.2 Core этот файл не нашёл и имена разрешились системным DNS, так что объяснение 0.1.2 не
+  подтвердилось, а причина сбоя 0.1.1 неизвестна. Если
   «Проверить» всё ещё пишет про DNS, убедитесь, что mgu-uplink в сети, или укажите парсер и
   TorrServer по IP-адресу.
 - Неожиданное падение приложения стирает его папку на устройстве (правило MainApp); поэтому всё
@@ -130,8 +140,16 @@ password); playback (resume, next episode, maximum quality). «Проверит�
 saved entry. Keys and passwords live only in the service's state dir (readable only by the service
 uid) and are never logged.
 
+**https TorrServer** (0.1.3): you may enter `https://…`; video goes through a relay in the service
+(ADR-0029). Tested on a laptop with a real TorrServer, **not verified on a car**.
+
+**Report to the developer** (0.1.3, ADR-0028): the button shows the report text and sends it only after you
+press «Отправить», parked only. The relay address is added by the release build; a build without it has no
+reports.
+
 **While driving** video pauses by default. The setting offers Pause / Audio only / Video while
-driving (for passengers); the last needs your consent and arming while parked (ADR-0020). Unknown
+driving (for passengers); the last needs your consent and arming while parked (ADR-0020). Only that mode opens Search and Settings
+while moving. The agreement has a new version in 0.1.3: accept it again if you consented in 0.1.2. Unknown
 speed or gear counts as driving.
 
 ### Update
@@ -164,11 +182,13 @@ Remove **CINEDRIVE** in the Store, then **cinedrive-d** if nothing else needs it
   car**: the picture on the display (op 19, frame file), speaker audio through MediaPlayer and A/V
   sync (no automatic run checks audio at all), hardware decode (MSDK was only tested against a fake;
   software H.264 may exceed the CPU budget), the park-gate signals.
+- The https TorrServer relay and everything else new in 0.1.3 has not been tried on a car.
 - HEVC and above-1080p are gated; AC3/DTS audio may not play.
 - The service reaches the internet only through mgu-uplink (service uids 3941 and 3942). mgu-uplink
   provides no name resolver, so 0.1.1 could not resolve TMDB and parser host names on the car (only
-  IP addresses worked). 0.1.2 resolves names through the uplink's lease DNS; **not verified on a
-  car**. If «Проверить» still shows «DNS», check that mgu-uplink is online, or enter parser and
+  IP addresses worked). 0.1.2 resolves names through the uplink's lease DNS when a lease file exists. The owner reported that
+  on their car Core found no lease file and names resolved through the system DNS, so the 0.1.2
+  explanation was not confirmed and why 0.1.1 failed is unknown. If «Проверить» still shows «DNS», check that mgu-uplink is online, or enter parser and
   TorrServer by IP address.
 - An unexpected app crash wipes the app folder on the unit (MainApp rule); durable data lives in
   the service.

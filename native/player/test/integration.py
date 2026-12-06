@@ -387,6 +387,16 @@ class RangeHandler(http.server.BaseHTTPRequestHandler):
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
+        if srv.hdr_delay:  # TorrServer: no header until the piece of this offset is downloaded
+            rng0 = self.headers.get('Range') or 'bytes=0-'
+            delay = srv.hdr_delay(int(rng0.replace('bytes=', '').partition('-')[0] or 0))
+            if delay is None:  # never: hold the connection open without a byte
+                srv.held += 1
+                deadline = time.time() + 600
+                while time.time() < deadline and not srv.stopping:
+                    time.sleep(0.1)
+                return
+            time.sleep(delay)
         if time.time() < srv.down_until:  # simulated outage after the drop
             self.send_response(503)
             self.send_header('Content-Length', '0')
@@ -450,13 +460,19 @@ class RangeHandler(http.server.BaseHTTPRequestHandler):
                     self.wfile.write(chunk)
                 except OSError:
                     return
+                if srv.rate:  # slow link: bytes per second
+                    time.sleep(len(chunk) / srv.rate)
                 sent += len(chunk)
                 left -= len(chunk)
 
 
-def start_server(files, need_auth=None, drop_after=None, down_for=0, cap=None):
+def start_server(files, need_auth=None, drop_after=None, down_for=0, cap=None, hdr_delay=None, rate=None):
     srv = RangeServer(('127.0.0.1', 0), RangeHandler)
     srv.cap = cap
+    srv.hdr_delay = hdr_delay  # fn(offset) -> seconds before the header, None = never
+    srv.held = 0
+    srv.stopping = False
+    srv.rate = rate
     srv.files = files
     srv.requests = []
     srv.need_auth = need_auth
@@ -938,6 +954,152 @@ def http_link_down_gives_network_error():
         check(1.5 < time.time() - t0 < 8, 'gave up after the retry budget')
     finally:
         check(p.close() == 0, 'clean exit')
+
+
+def progress_events(p, start=0):
+    with p.cv:
+        return [e for e in p.events[start:] if e.get('ev') == 'progress']
+
+
+@test
+def http_slow_headers_still_play():
+    """TorrServer sends no header until the piece is there (cold start): 30 s without a byte, then
+    data. The first-header wait (60 s) is not the 15 s idle timeout: the session must play, and the
+    UI gets `progress` {stage: connecting} at most twice a second meanwhile."""
+    files = {'/stream/fixture.mkv': media('fixture_h264_aac_720p.mkv')}
+    srv, base = start_server(files, hdr_delay=lambda off: 30.0 if off == 0 else 0)
+    p = Player().connect()
+    try:
+        m = p.mark()
+        t0 = time.time()
+        p.open(base + '/stream/fixture.mkv?link=FIXTUREHASH&index=1&play')
+        p.cmd('video', on=True)
+        p.wait_state('Playing', 50, m)
+        waited = time.time() - t0
+        check(waited >= 29, 'the header really came late (%.1f s)' % waited)
+        check(not [e for e in p.events[m:] if e.get('ev') == 'error'], 'no error while waiting')
+        prog = [e for e in progress_events(p, m) if e['stage'] == 'connecting']
+        check(len(prog) >= 20, 'progress while connecting: %d events' % len(prog))
+        gaps = [b['_t'] - a['_t'] for a, b in zip(prog, prog[1:])]
+        check(min(gaps) > 0.3, 'at most ~2 progress events per second: min gap %.3f s' % min(gaps))
+        check(all(e['attempt'] == 1 for e in prog), 'one request, no retry: %r' % [e['attempt'] for e in prog][:5])
+        check(prog[-1]['waitedMs'] >= 25000 and prog[-1]['waitedMs'] > prog[0]['waitedMs'], 'waitedMs grows: %r' % prog[-1])
+        check(all(set(e) >= {'stage', 'attempt', 'waitedMs', 'bytes'} for e in prog), 'progress fields %r' % prog[0])
+        s0 = p.header()['seq']
+        time.sleep(1.0)
+        check(p.header()['seq'] > s0 + 15, 'frames advance after the slow header')
+        print('    header after %.1f s, %d progress events, last %r' % (
+            waited, len(prog), {k: v for k, v in prog[-1].items() if k not in ('_t', 'seq')}))
+    finally:
+        check(p.close() == 0, 'clean exit')
+        srv.stopping = True
+        srv.shutdown()
+
+
+@test
+def http_never_headers_gives_network_error():
+    """A server that accepts and never answers: Error network, detail "no_headers head 0", within
+    the open cap (shortened here: --open-timeout-ms 8000, --http-header-ms 3000; 120 s / 60 s by
+    default). Every attempt is logged with reason and offset; the control socket keeps answering."""
+    files = {'/a.mkv': media('fixture_h264_aac_720p.mkv')}
+    srv, base = start_server(files, hdr_delay=lambda off: None)
+    p = Player(extra=['--open-timeout-ms', '8000', '--http-header-ms', '3000']).connect()
+    try:
+        m = p.mark()
+        t0 = time.time()
+        p.open(base + '/a.mkv')
+        time.sleep(1.0)
+        t1 = time.time()
+        st = p.ctl_conn().cmd('status')
+        check(st['ok'] and time.time() - t1 < 1.0, 'ctl status answers while connecting')
+        check(st['data']['state'] == 'Resolving' and st['data']['version'], 'ctl status %r' % st['data'])
+        err = p.wait(lambda e: e.get('ev') == 'error', 20, 'error', m)
+        took = time.time() - t0
+        check(err['code'] == 'network' and err['retriable'] is True, 'network error: %r' % err)
+        check(err['detail'] == 'no_headers head 0', 'detail: %r' % err['detail'])
+        check(7 < took < 12, 'within the open cap: %.1f s' % took)
+        p.wait_state('Error', 5, m)
+        log = p.logtext()
+        check('net: attempt 1 to 127.0.0.1 at 0 (head) failed: no_headers' in log, 'attempt logged')
+        check('net: giving up on 127.0.0.1' in log, 'give-up logged')
+        check(srv.held >= 2, 'retried within the cap: %d requests' % srv.held)
+        print('    error after %.1f s, %d attempts: %r' % (took, srv.held, err['detail']))
+    finally:
+        check(p.close() == 0, 'clean exit')
+        srv.stopping = True
+        srv.shutdown()
+
+
+@test
+def http_tail_budget_kept_across_rereads():
+    """moov at the end, the tail never answers (cold mp4 tail): FFmpeg reads the tail again after a
+    failed read; the retry budget belongs to the outage, so the session fails once, fast."""
+    path = media('fixture_moov_end.mp4')
+    size = os.path.getsize(path)
+    files = {'/m.mp4': path}
+    srv, base = start_server(files, hdr_delay=lambda off: None if off > size // 2 else 0)
+    p = Player(extra=['--net-retry-ms', '4000', '--http-header-ms', '1500', '--open-timeout-ms', '60000']).connect()
+    try:
+        m = p.mark()
+        t0 = time.time()
+        p.open(base + '/m.mp4')
+        err = p.wait(lambda e: e.get('ev') == 'error', 30, 'error', m)
+        took = time.time() - t0
+        check(err['code'] == 'network', 'network error: %r' % err)
+        check(err['detail'].startswith('no_headers tail '), 'tail detail: %r' % err['detail'])
+        check(took < 9, 'one budget, not one per re-read: %.1f s' % took)
+        tail = [r for r in srv.requests if r['range'] and int(r['range'][6:].split('-')[0]) > size // 2]
+        print('    tail failed after %.1f s, %d tail requests: %r' % (took, len(tail), err['detail']))
+    finally:
+        check(p.close() == 0, 'clean exit')
+        srv.stopping = True
+        srv.shutdown()
+
+
+@test
+def progress_buffering_and_reconnecting():
+    """progress {stage: buffering, percent} while filling, {stage: reconnecting} during an outage."""
+    files = {'/a.mkv': media('fixture_h264_aac_720p.mkv')}
+    srv, base = start_server(files, drop_after=1500000, down_for=2.5)
+    p = Player(extra=['--net-retry-ms', '20000']).connect()
+    try:
+        m = p.mark()
+        p.open(base + '/a.mkv')
+        p.wait_state('Playing', 15, m)
+        p.wait(lambda e: e.get('ev') == 'flags' and not e['flags']['reconnecting'] and
+               any(x.get('ev') == 'flags' and x['flags']['reconnecting'] for x in p.events[m:]), 20, 'outage over', m)
+        stages = [e['stage'] for e in progress_events(p, m)]
+        check('reconnecting' in stages, 'reconnecting progress: %r' % stages)
+        rec = [e for e in progress_events(p, m) if e['stage'] == 'reconnecting']
+        check(all(e['attempt'] >= 1 and e['waitedMs'] >= 0 for e in rec), 'reconnecting fields %r' % rec[:2])
+        buf = [e for e in progress_events(p, m) if e['stage'] == 'buffering']
+        check(all(0 <= e['percent'] <= 99 for e in buf), 'buffering percent %r' % buf[:3])
+        print('    progress stages: %s' % ' '.join(sorted(set(stages))))
+    finally:
+        check(p.close() == 0, 'clean exit')
+        srv.shutdown()
+
+
+@test
+def progress_buffering_percent():
+    """A slow link (~1.5x the clip's bitrate): progress {stage: buffering} with a percent that grows."""
+    files = {'/a.mkv': media('fixture_h264_aac_720p.mkv')}
+    srv, base = start_server(files, rate=550000)
+    p = Player().connect()
+    try:
+        m = p.mark()
+        p.open(base + '/a.mkv')
+        p.wait_state('Playing', 30, m)
+        buf = [e for e in progress_events(p, m) if e['stage'] == 'buffering']
+        check(len(buf) >= 3, 'buffering progress: %r' % [(e['stage'], e.get('percent')) for e in progress_events(p, m)])
+        pcts = [e['percent'] for e in buf]
+        check(all(0 <= x <= 99 for x in pcts) and pcts[-1] > pcts[0], 'percent grows: %r' % pcts)
+        check(buf[-1]['bytes'] > buf[0]['bytes'] > 0, 'bytes grow')
+        print('    buffering percent %s' % pcts)
+    finally:
+        check(p.close() == 0, 'clean exit')
+        srv.stopping = True
+        srv.shutdown()
 
 
 @test
@@ -1581,7 +1743,7 @@ def msdk_failure_falls_back_to_software():
     p = fake_msdk_player(env={'FAKE_MSDK_FAIL': 'init'}).connect()
     try:
         hello = [e for e in p.events if e.get('ev') == 'hello'][0]
-        check(hello['codecs']['h264'] == 'sw' and hello['hw'] == {'ok': False, 'reason': 'mfx_init', 'api': '0.0'}, 'hello %r' % hello)
+        check(hello['codecs']['h264'] == 'sw' and hello['hw'] == {'ok': False, 'reason': 'mfx_init', 'api': '0.0', 'openTimeouts': 0}, 'hello %r' % hello)
     finally:
         check(p.close() == 0, 'clean exit')
     # 2) the device fails mid-stream: software takes over, playback goes on to the end
@@ -1602,6 +1764,285 @@ def msdk_failure_falls_back_to_software():
         del fl
     finally:
         check(p.close() == 0, 'clean exit')
+
+
+@test
+def msdk_stuck_open_falls_back_to_software():
+    """The hardware open never returns (wedged driver, FAKE hook): after the watchdog the session
+    decodes in software, flags.degraded with status.degradedReason hw_timeout; later opens skip the
+    hardware; hello/status report hw.openTimeouts."""
+    if not ARGS.fake_msdk:
+        print('    (no --fake-msdk: skipped)')
+        return
+    arm = tempfile.mktemp(prefix='cd-hang-')
+    p = fake_msdk_player(env={'FAKE_MSDK_HANG': 'init', 'FAKE_MSDK_HANG_ARM': arm, 'FAKE_MSDK_HANG_MS': '20000'},
+                         extra=['--hw-open-timeout-ms', '2000']).connect()
+    open(arm, 'w').close()  # armed after the start-up probe
+    try:
+        m = p.mark()
+        t0 = time.time()
+        p.open(media('fixture_h264_aac_720p.mp4'))
+        p.cmd('video', on=True)
+        p.wait(lambda e: e.get('ev') == 'flags' and e['flags']['degraded'], 15, 'degraded flag', m)
+        p.wait_state('Playing', 15, m)
+        took = time.time() - t0
+        check(1.8 < took < 10, 'watchdog then software: %.1f s' % took)
+        st = p.status()
+        check(st['decoder'] == 'sw' and st['degradedReason'] == 'hw_timeout', 'status %r' % {k: st[k] for k in ('decoder', 'degradedReason', 'flags')})
+        check(st['hw']['openTimeouts'] == 1 and st['version'], 'status hw %r' % st['hw'])
+        ctl = p.ctl_conn().cmd('status')['data']
+        check(ctl['decoder'] == 'sw' and ctl['degraded'] is True and ctl['degradedReason'] == 'hw_timeout', 'ctl status %r' % ctl)
+        check(ctl['hw']['openTimeouts'] == 1 and ctl['version'], 'ctl hw %r' % ctl)
+        check(ctl['codecs'] == {'h264': 'sw', 'hevc': 'none'} and 'msdk' not in ctl['caps'] and ctl['hw']['ok'] is False
+              and ctl['hw']['reason'] == 'hw_timeout', 'caps follow the disabled hardware: %r' % ctl)
+        check(wait_frame_after(p, 0), 'software frames')
+        log = p.logtext()
+        check('did not return within 2000 ms' in log, 'watchdog logged')
+        # the next session goes straight to software (the stuck call may still hold the device)
+        m = p.mark()
+        t0 = time.time()
+        p.open(media('fixture_h264_aac_720p.mp4'))
+        p.wait_state('Playing', 15, m)
+        check(time.time() - t0 < 5, 'no second watchdog wait')
+        check(p.status()['degradedReason'] == 'hw_timeout', 'still degraded: hw_timeout')
+        print('    hardware open abandoned after 2 s, software played; second open %.1f s' % (time.time() - t0))
+    finally:
+        check(p.close() == 0, 'clean exit')
+        os.unlink(arm)
+
+
+@test
+def stuck_teardown_does_not_block_control():
+    """The decoder close never returns (FAKE MFXClose hang): stop answers after the bounded join
+    (--stop-timeout-ms), the UI sees Idle, Core's session.open answers, a new session plays."""
+    if not ARGS.fake_msdk:
+        print('    (no --fake-msdk: skipped)')
+        return
+    arm = tempfile.mktemp(prefix='cd-hang-')
+    p = fake_msdk_player(env={'FAKE_MSDK_HANG': 'close', 'FAKE_MSDK_HANG_ARM': arm, 'FAKE_MSDK_HANG_MS': '20000'},
+                         extra=['--stop-timeout-ms', '1500']).connect()
+    open(arm, 'w').close()  # armed after the start-up probe
+    try:
+        m = p.mark()
+        p.open(media('fixture_h264_aac_720p.mp4'))
+        p.cmd('video', on=True)
+        p.wait_state('Playing', 15, m)
+        check(p.status()['decoder'] == 'hw', 'hardware session')
+        m = p.mark()
+        t0 = time.time()
+        r = p.cmd('stop', timeout=10)
+        took = time.time() - t0
+        check(r['ok'], 'stop ok: %r' % r)
+        check(1.3 < took < 4, 'bounded stop: %.1f s' % took)
+        p.wait_state('Idle', 3, m)
+        t1 = time.time()
+        tok = p.session(media('fixture_h264_aac_720p.mp4'))
+        check(time.time() - t1 < 1, 'session.open answers at once')
+        m = p.mark()
+        r = p.cmd('open', session=tok)
+        check(r['ok'], 'open on the fresh player: %r' % r)
+        p.wait_state('Playing', 15, m)
+        st = p.status()
+        check(st['state'] == 'Playing', 'fresh player plays')
+        check(st['decoder'] == 'sw' and st['codecs']['h264'] == 'sw', 'not back to the wedged driver: %r' % st)
+        log = p.logtext()
+        check('did not stop within 1500 ms' in log, 'bounded join logged')
+        check('fake_msdk: close hangs' in log, 'the FAKE close hung: %s' % log[-600:])
+        check('abandoned to the reaper' in log and 'fresh player in place' in log, 'abandon logged')
+        print('    stop answered after %.1f s with the teardown stuck; new session plays' % took)
+    finally:
+        check(p.close() == 0, 'clean exit')
+        os.unlink(arm)
+
+
+def hang_player(what, hang_ms, extra=(), env=None, armed=False):
+    """FAKE MSDK player whose next `what` call hangs once; p.arm() arms it (armed: before the start)."""
+    arm = tempfile.mktemp(prefix='cd-hang-')
+    if armed:
+        open(arm, 'w').close()
+    e = {'FAKE_MSDK_HANG': what, 'FAKE_MSDK_HANG_ARM': arm, 'FAKE_MSDK_HANG_MS': str(hang_ms)}
+    e.update(env or {})
+    p = fake_msdk_player(env=e, extra=extra).connect()
+    p.arm = lambda: open(arm, 'w').close()
+    return p
+
+
+def wait_log(p, text, timeout):
+    deadline = time.time() + timeout
+    while text not in p.logtext():
+        check(time.time() < deadline, 'log line %r; log ends %s' % (text, p.logtext()[-800:]))
+        time.sleep(0.05)
+
+
+@test
+def msdk_stuck_probe_starts_in_software():
+    """The driver already hangs in the start-up probe: the sockets still come up after the watchdog,
+    software only, and quit does not wait for the stuck thread."""
+    if not ARGS.fake_msdk:
+        print('    (no --fake-msdk: skipped)')
+        return
+    p = hang_player('init', 20000, extra=['--hw-open-timeout-ms', '1500'], armed=True)
+    try:
+        hello = [e for e in p.events if e.get('ev') == 'hello'][0]
+        check(hello['codecs'] == {'h264': 'sw', 'hevc': 'none'} and 'msdk' not in hello['caps'], 'hello %r' % hello)
+        check(hello['hw']['ok'] is False and hello['hw']['reason'] == 'probe_timeout' and hello['hw']['openTimeouts'] == 1, 'hw %r' % hello['hw'])
+        m = p.mark()
+        p.open(media('fixture_h264_aac_720p.mp4'))
+        p.wait_state('Playing', 15, m)
+        p.cmd('video', on=True)
+        check(wait_frame_after(p, 0), 'software frames')
+    finally:
+        t0 = time.time()
+        check(p.close() == 0, 'clean exit')
+        check(time.time() - t0 < 5, 'quit with the probe still stuck: %.1f s' % (time.time() - t0))
+
+
+@test
+def msdk_stuck_open_drops_hevc():
+    """HEVC has no software path: once hardware is off, caps and preflight say so (Core stops offering it)."""
+    if not ARGS.fake_msdk:
+        print('    (no --fake-msdk: skipped)')
+        return
+    p = hang_player('init', 20000, extra=['--hw-open-timeout-ms', '1000'], env={'FAKE_MSDK_HEVC': '1'})
+    try:
+        check(p.status()['codecs'] == {'h264': 'hw', 'hevc': 'hw'}, 'probe found both')
+        p.arm()
+        m = p.mark()
+        p.open(media('fixture_hevc_aac.mkv'))
+        err = p.wait(lambda e: e.get('ev') == 'error', 15, 'error', m)
+        check(err['code'] == 'decoder_init' and err['detail'] == 'hw_timeout', 'first open: %r' % err)
+        st = p.ctl_conn().cmd('status')['data']
+        check(st['codecs'] == {'h264': 'sw', 'hevc': 'none'} and 'hevc' not in st['caps'] and 'msdk' not in st['caps'], 'caps now: %r' % st)
+        m = p.mark()
+        p.open(media('fixture_hevc_aac.mkv'))
+        err = p.wait(lambda e: e.get('ev') == 'error', 15, 'error', m)
+        check(err['code'] == 'unsupported_video_codec' and err['detail'] == 'hevc', 'next open: %r' % err)
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+@test
+def msdk_late_open_is_closed():
+    """The hung hardware open returns after the watchdog: the helper closes that session while the
+    software session plays on (lifetime code, meant for the ASan run)."""
+    if not ARGS.fake_msdk:
+        print('    (no --fake-msdk: skipped)')
+        return
+    p = hang_player('init', 4000, extra=['--hw-open-timeout-ms', '1000'])
+    p.arm()
+    try:
+        m = p.mark()
+        p.open(media('fixture_h264_aac_720p.mp4'))
+        p.cmd('video', on=True)
+        p.wait_state('Playing', 15, m)
+        wait_log(p, 'an abandoned hardware open returned after the watchdog (ok); closed', 10)
+        s0 = seq_now(p)
+        check(wait_frame_after(p, s0), 'still playing')
+        check(p.status()['decoder'] == 'sw', 'software stays')
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+@test
+def abandoned_session_is_freed_when_it_ends():
+    """A hung MFXClose (teardown) or DecodeFrameAsync (vout) that returns after the bounded stop: the
+    reaper frees the old player while a fresh one plays (lifetime code, meant for the ASan run)."""
+    if not ARGS.fake_msdk:
+        print('    (no --fake-msdk: skipped)')
+        return
+    for what in ('close', 'decode'):
+        p = hang_player(what, 5000, extra=['--stop-timeout-ms', '1000'])
+        try:
+            m = p.mark()
+            p.open(media('fixture_h264_aac_720p.mp4'))
+            p.cmd('video', on=True)
+            p.wait_state('Playing', 15, m)
+            check(wait_frame_after(p, 0) and p.status()['decoder'] == 'hw', 'hardware session')
+            p.arm()
+            if what == 'decode':
+                wait_log(p, 'fake_msdk: decode hangs', 3)
+            check(p.cmd('stop')['ok'], 'stop')
+            check('abandoned to the reaper' in p.logtext(), what + ': abandoned')
+            check(os.listdir(p.media) == [], 'audio files of the abandoned session are gone: %r' % os.listdir(p.media))
+            m = p.mark()
+            check(p.open(media('fixture_h264_aac_720p.mp4'))['ok'], 'open')
+            p.cmd('video', on=True)
+            p.wait_state('Playing', 15, m)
+            check(p.status()['degradedReason'] == 'hw_timeout', 'software after the abandoned hardware session')
+            wait_log(p, 'an abandoned session finally ended; freed', 10)
+            check(wait_frame_after(p, seq_now(p)), 'the fresh player plays on')
+            check(len(os.listdir(p.media)) == 1, 'its audio files are untouched')
+            check(not [e for e in p.events[m:] if e.get('ev') == 'error'], 'no error')
+        finally:
+            check(p.close() == 0, 'clean exit')
+        print('    %s: abandoned, then freed while the next session played' % what)
+
+
+@test
+def msdk_stop_during_open():
+    """Stop (Back) while the hardware opens: quiet, no software fallback; the next open waits for the
+    one helper, then uses hardware if it came back in time, else software within the same timeout."""
+    if not ARGS.fake_msdk:
+        print('    (no --fake-msdk: skipped)')
+        return
+    for hang, limit, dec in ((3000, 10000, 'hw'), (20000, 3000, 'sw')):
+        p = hang_player('init', hang, extra=['--hw-open-timeout-ms', str(limit)])
+        p.arm()
+        try:
+            m = p.mark()
+            p.open(media('fixture_h264_aac_720p.mp4'))
+            wait_log(p, 'fake_msdk: init hangs', 10)
+            t0 = time.time()
+            check(p.cmd('stop')['ok'], 'stop')
+            check(time.time() - t0 < 1, 'stop ends the wait')
+            p.wait_state('Idle', 3, m)
+            check('software fallback' not in p.logtext(), 'no software open during the stop')
+            check(not [e for e in p.events[m:] if e.get('ev') == 'error' or (e.get('ev') == 'flags' and e['flags']['degraded'])], 'quiet stop')
+            m = p.mark()
+            p.open(media('fixture_h264_aac_720p.mp4'))
+            p.wait_state('Playing', 15, m)
+            took = time.time() - t0
+            st = p.status()
+            check(st['decoder'] == dec and st['hw']['openTimeouts'] == (0 if dec == 'hw' else 1), 'second open: %r %r' % (st['decoder'], st['hw']))
+            check(1.5 < took < 8, 'second open took %.1f s' % took)
+        finally:
+            check(p.close() == 0, 'clean exit')
+
+
+@test
+def abandoned_sessions_restart_the_process():
+    """Two abandoned sessions stuck at the same time: exit code 3 (the supervisor starts a clean
+    process). One that ended in between does not count. The FAKE pread shim sticks the demux thread."""
+    if not ARGS.dns_shim:
+        print('    (no --dns-shim: skipped)')
+        return
+    arm = tempfile.mktemp(prefix='cd-pread-')
+    env = {'LD_PRELOAD': os.path.abspath(ARGS.dns_shim), 'FAKE_PREAD_HANG_ARM': arm, 'FAKE_PREAD_HANG_MS': '4000'}
+    if ARGS.sanitized:
+        env['ASAN_OPTIONS'] = 'verify_asan_link_order=0'
+    p = Player(env=env, extra=['--stop-timeout-ms', '500']).connect()
+    open(arm, 'w').close()
+
+    def open_stuck(n):
+        check(p.open(media('fixture_h264_aac_720p.mp4'))['ok'], 'open %d' % n)
+        deadline = time.time() + 5
+        while p.logtext().count('fake_pread: hangs') < n:
+            check(time.time() < deadline, 'demux %d stuck in pread: %s' % (n, p.logtext()[-400:]))
+            time.sleep(0.02)
+    try:
+        open_stuck(1)
+        check(p.cmd('stop')['ok'], 'stop 1')
+        wait_log(p, 'an abandoned session finally ended; freed', 10)
+        open_stuck(2)
+        check(p.cmd('stop')['ok'], 'stop 2: one stuck session, still alive')
+        open_stuck(3)
+        p.send_raw(b'{"id":9000,"cmd":"stop"}\n')
+        rc = p.proc.wait(timeout=5)
+        check(rc == 3, 'exit code %r' % rc)
+        check('2 abandoned sessions still stuck: exiting' in p.logtext(), 'logged')
+    finally:
+        os.unlink(arm)
+        p.close()
 
 
 @test
