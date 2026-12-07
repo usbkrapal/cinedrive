@@ -135,7 +135,9 @@ function createLibrary(opts) {
             timecodes.put(key, { posMs: a.posMs, durationMs: a.durationMs });
             const prev = history.get(tk) || {};
             const bm = bookmarks.get(tk) || {};
-            const h = { item: { tmdbType: a.item.tmdbType, tmdbId: a.item.tmdbId }, last: plainItem(a.item), title: a.title || prev.title || bm.title || tk };
+            // an episode opened for a few seconds does not take the place of the one being watched
+            const kept = a.posMs < CONTINUE_MIN_MS && prev.last && itemKey(prev.last) !== key && (timecodes.get(itemKey(prev.last)) || { posMs: 0 }).posMs >= CONTINUE_MIN_MS;
+            const h = { item: { tmdbType: a.item.tmdbType, tmdbId: a.item.tmdbId }, last: kept ? prev.last : plainItem(a.item), title: a.title || prev.title || bm.title || tk };
             const poster = a.posterPath || prev.posterPath || bm.posterPath, year = a.year || prev.year || bm.year;
             if (poster) h.posterPath = poster;
             if (year) h.year = year;
@@ -168,7 +170,7 @@ function createLibrary(opts) {
             };
             if (rowId === 'bookmarks') return bookmarks.list().map(r => card(r.v, r.v.title, r.v.posterPath, r.v.year));
             if (rowId === 'history') return history.list().map(r => card(r.v.item, r.v.title, r.v.posterPath, r.v.year));
-            return continueEntries(40).map(h => card(h.item, h.title, h.posterPath, h.year));
+            return continueEntries(50).map(h => card(h.item, h.title, h.posterPath, h.year));
         },
         hasContinue: () => continueEntries(1).length > 0,
         counts: () => ({ bookmarks: bookmarks.size, history: history.size, progress: timecodes.size }),

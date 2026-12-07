@@ -107,8 +107,8 @@ describe('core_api: settings contract', () => {
     it('defaults are empty: no keys, no hosts, nothing configured, mode pause', () => {
         const d = S.defaults();
         assert.deepStrictEqual(d['tmdb.key'], { set: false });
-        assert.strictEqual(d['tmdb.apiBase'], '');
-        assert.strictEqual(d['tmdb.imageBase'], '');
+        assert.ok(Object.keys(d).every(k => !/base/i.test(k)), 'no TMDB address setting (ADR-0031)');
+        assert.strictEqual(d['tmdb.dns'], 'auto');
         assert.deepStrictEqual(d.parsers, []);
         assert.deepStrictEqual(d.torrservers, []);
         assert.strictEqual(d['playback.drivingMode'], 'pause');
@@ -117,9 +117,12 @@ describe('core_api: settings contract', () => {
         assert.ok(!/https?:\/\//.test(JSON.stringify(d)));
         assert.ok(api.validateReply('settings.get', { values: d, schemaVersion: 1 }, { strict: true }).ok);
     });
-    it('settings.set: base URLs refuse userinfo, query and fragment; TMDB bases need https', () => {
+    it('settings.set: base URLs refuse userinfo, query and fragment; TMDB addresses cannot be set at all', () => {
         const set = v => api.validateArgs('settings.set', { values: v });
-        assert.ok(set({ 'tmdb.apiBase': 'https://tmdb-proxy.invalid/3' }).ok);
+        assert.ok(!set({ 'tmdb.apiBase': 'https://tmdb-proxy.invalid/3' }).ok);
+        assert.ok(!set({ 'tmdb.imageBase': 'https://tmdb-proxy.invalid/t/p' }).ok);
+        assert.ok(set({ 'tmdb.dns': 'quad9' }).ok && set({ 'tmdb.dns': 'auto' }).ok);
+        assert.ok(!set({ 'tmdb.dns': '192.0.2.1' }).ok, 'no resolver address can be typed');
         assert.ok(!set({ 'tmdb.apiBase': 'http://tmdb-proxy.invalid/3' }).ok);
         const p = (url) => set({ parsers: [{ entryId: 'p1', type: 'jackett', url: url, enabled: true, priority: 0 }] });
         assert.ok(p('http://192.0.2.1:9117').ok);

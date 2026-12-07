@@ -252,8 +252,8 @@ describe('images/image_service over loopback HTTP', () => {
     function svc() {
         const store = createImageStore({ dir: path.join(dir, 'img') });
         store.open();
-        const adapter = createNodeHttpAdapter({ map: { 'https://img.fixture.invalid': origin } });
-        return { store: store, s: createImageService({ store: store, http: adapter, imageBase: () => 'https://img.fixture.invalid/t/p' }), adapter: adapter };
+        const adapter = createNodeHttpAdapter({ map: { 'https://image.tmdb.org': origin } });
+        return { store: store, s: createImageService({ store: store, http: adapter }), adapter: adapter };
     }
 
     it('fetches, decodes, crops to cover and writes premultiplied RGBA; second call is a cache hit', async () => {
@@ -268,24 +268,23 @@ describe('images/image_service over loopback HTTP', () => {
         assert.strictEqual(hits, before1, 'no second fetch');
         assert.ok(x.adapter.seen.every(q => !/api_key|Authorization/i.test(q.url + JSON.stringify(q.headers || {}))), 'image requests carry no key');
     });
-    it('switching tmdb.imageBase never serves pictures fetched from the previous server', async () => {
+    it('ADR-0031: only the official picture host; an imageBase option is ignored; a redirect is not followed', async () => {
         const store = createImageStore({ dir: path.join(dir, 'img-base') });
         store.open();
-        let base = 'https://img.fixture.invalid/t/p';
-        const s = createImageService({ store: store, http: createNodeHttpAdapter({ map: { 'https://img.fixture.invalid': origin } }), imageBase: () => base });
-        const a = { path: '/fixturePoster1.jpg', size: 'w342', w: 50, h: 50, fit: 'cover' };
-        const r = await s.get(a);
-        base = 'https://img-other.fixture.invalid/t/p';                             // not mapped: unreachable
-        const e = await s.get(a).then(() => null, err => err);
-        assert.ok(e && e.ipcCode, 'no cached picture from the old base');
-        base = 'https://img.fixture.invalid/t/p';
-        assert.strictEqual((await s.get(a)).key, r.key);
+        const sent = [];
+        let answer = { status: 302, headers: { location: 'https://evil.fixture.invalid/x.jpg' }, body: Buffer.alloc(0) };
+        const s = createImageService({ store: store, http: { request: o => { sent.push(o); return Promise.resolve(answer); } }, imageBase: () => 'https://evil.fixture.invalid/t/p' });
+        const get = () => s.get({ path: '/fixtureRedirect.jpg', size: 'w342', fit: 'cover' }).then(() => null, e => e.ipcCode);
+        assert.strictEqual(await get(), 'upstream');
+        answer = { status: 200, headers: {}, body: Buffer.alloc(10), url: 'https://evil.fixture.invalid/x.jpg' };
+        assert.strictEqual(await get(), 'upstream', 'an answer from another host is refused');
+        assert.deepStrictEqual(sent.map(o => [o.url, o.followRedirects]), [['https://image.tmdb.org/t/p/w342/fixtureRedirect.jpg', false], ['https://image.tmdb.org/t/p/w342/fixtureRedirect.jpg', false]]);
     });
     it('network failures keep their kind: dns, tls, unreachable (contract 1.1)', async () => {
         const store = createImageStore({ dir: path.join(dir, 'img-netkind') });
         store.open();
         let fail = null;
-        const s = createImageService({ store: store, http: { request: () => Promise.reject(fail) }, imageBase: () => 'https://img.fixture.invalid/t/p' });
+        const s = createImageService({ store: store, http: { request: () => Promise.reject(fail) } });
         const kind = async f => { fail = f; return s.get({ path: '/fixtureNet.jpg', size: 'w342', fit: 'cover' }).then(() => null, e => e.ipcCode); };
         assert.strictEqual(await kind(Object.assign(new Error('lookup'), { code: 'ENET', dns: true, cause: 'ENOTFOUND' })), 'dns');
         assert.strictEqual(await kind(Object.assign(new Error('cert'), { code: 'ENET', tls: true, cause: 'CERT_HAS_EXPIRED' })), 'tls');
@@ -294,7 +293,7 @@ describe('images/image_service over loopback HTTP', () => {
     it('a host that never answers: work is bounded (busy beyond maxJobs, ≤ maxFetches requests) and aborted when the last waiter leaves', async () => {
         const store = createImageStore({ dir: path.join(dir, 'img-hang') });
         store.open();
-        const s = createImageService({ store: store, http: createNodeHttpAdapter({ map: { 'https://img.fixture.invalid': origin } }), imageBase: () => 'https://img.fixture.invalid/t/p', maxJobs: 6, maxFetches: 2 });
+        const s = createImageService({ store: store, http: createNodeHttpAdapter({ map: { 'https://image.tmdb.org': origin } }), maxJobs: 6, maxFetches: 2 });
         const sources = [], pending = [];
         const before0 = hanging.length;
         for (let i = 0; i < 6; i++) {
@@ -324,6 +323,31 @@ describe('images/image_service over loopback HTTP', () => {
         // and the service still works
         const ok = await s.get({ path: '/fixturePoster1.jpg', size: 'w342', w: 40, h: 40, fit: 'cover' });
         assert.strictEqual(ok.w, 40);
+    });
+    it('a progressive JPEG is downloaded once an hour, not on every retry, and the log says why', async () => {
+        const store = createImageStore({ dir: path.join(dir, 'img-bad') });
+        store.open();
+        let now = 1000, fetched = 0, body = encodeJpeg(synth(16, 16), 16, 16, { sof: 0xc2 }), status = 200;
+        const warned = [];
+        const s = createImageService({ store: store, clock: () => now, log: { warn: (m, f) => warned.push(m + ': ' + f.why), debug() {}, info() {} },
+            http: { request: () => { fetched++; return Promise.resolve({ status: status, body: body }); } } });
+        const get = p => s.get({ path: p, size: 'w342', w: 8, h: 8, fit: 'cover' }).then(() => 'ok', e => e.ipcCode);
+        assert.strictEqual(await get('/fixtureA.jpg'), 'upstream');
+        assert.strictEqual(await get('/fixtureA.jpg'), 'upstream');
+        assert.strictEqual(fetched, 1, 'no second download');
+        assert.strictEqual(await get('/fixtureB.jpg'), 'upstream');
+        assert.deepStrictEqual(warned, ['picture not usable: JPEG: unsupported progressive JPEG']);
+        now += 3600000;
+        body = jpeg;
+        assert.strictEqual(await get('/fixtureA.jpg'), 'ok', 'asked again after an hour');
+        // broken data and HTTP errors are transient: asked again at once
+        body = jpeg.slice(0, 400);
+        assert.strictEqual(await get('/fixtureC.jpg'), 'upstream');
+        status = 503;
+        assert.strictEqual(await get('/fixtureC.jpg'), 'upstream');
+        status = 200; body = jpeg;
+        assert.strictEqual(await get('/fixtureC.jpg'), 'ok');
+        assert.ok(warned.indexOf('picture not usable: HTTP 503') > 0, warned.join());
     });
     it('PNG with alpha comes out premultiplied; errors map to contract codes', async () => {
         const x = svc();

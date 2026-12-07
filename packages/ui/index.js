@@ -39,7 +39,7 @@ module.exports = {
     decodePng: png.decodePng, encodePng: png.encodePng, premultiply: png.premultiply, makePoster: posterSynth.makePoster, tint: posterSynth.tint,
     FocusEngine: focus.FocusEngine, NavStack: navStack.NavStack, Rotary: Rotary,
     renderProto: renderProto, createRenderLinkClass: renderLink.createRenderLinkClass,
-    UiHost: uiHost.UiHost, viewportFor: uiHost.viewportFor,
+    UiHost: uiHost.UiHost, viewportFor: uiHost.viewportFor, fullAreaFor: uiHost.fullAreaFor,
     Osk: osk.Osk, Badge: widgets.Badge, ProgressBar: widgets.ProgressBar, setProgress: widgets.setProgress, Skeleton: widgets.Skeleton, Dialog: widgets.Dialog, tone: widgets.tone,
     defaultFaces: defaultFaces, syntheticPoster: syntheticPoster
 };

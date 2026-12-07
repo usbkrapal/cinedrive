@@ -10,6 +10,7 @@ const tmp = require('../../../test/lib/tmp');
 const { startMock } = require('../../../tests/contract/mock_servers');
 const { createNodeHttpAdapter } = require('../../providers/test/lib/node_http_adapter');
 const { createPlayback } = require('../core_playback');
+const { videoFiles } = require('../../providers/torrserver/torrserver_files');
 
 const HASH = '1111111111111111111111111111111111111111';
 const A = { user: 'fixture-a', pass: 'FIXTURE-fake-password-a' };
@@ -49,6 +50,30 @@ describe('core playback: TorrServer entry snapshot (URL and auth stay paired)', 
     }
     const args = { sourceId: 'FIXTURE-src', item: { tmdbType: 'movie', tmdbId: 900001 } };
 
+    it('suggest: a single video of another episode is not played as the wanted one', () => {
+        const s = setup('suggest'), item = { tmdbType: 'tv', tmdbId: 1, season: 1, episode: 2 };
+        const one = (path, episode, title) => { const f = s.pb.suggest([{ isVideo: true, path: path, size: 1, season: 1, episode: episode }], item, title); return f ? 'plays' : 'asks'; };
+        assert.strictEqual(one('[FixtureGroup] Star Harbor - 01 [720p].mkv', 1, null), 'asks');
+        assert.strictEqual(one('Fixture.S01E02.mkv', 2, null), 'plays');
+        assert.strictEqual(one('Fixture.mkv', 0, null), 'plays', 'a file that names no episode');
+        assert.strictEqual(one('9 lives.mkv', 9, '2'), 'plays', 'the release title names the episode');
+        assert.strictEqual(one('Fixture.S01E01-E02.mkv', 1, null), 'plays', 'two episodes in one file');
+        s.pb.close();
+    });
+    it('suggest: a pack of several seasons never gives an episode of another season', () => {
+        const s = setup('seasons');
+        const pack = counts => { const l = []; counts.forEach((n, i) => { for (let e = 1; e <= n; e++) l.push({ id: l.length + 1, length: 1e9, path: 'Star Harbor/Season ' + (i + 1) + '/Star.Harbor.S0' + (i + 1) + 'E' + (e < 10 ? '0' : '') + e + '.mkv' }); }); return l; };
+        const pick = (stats, season, episode) => {
+            const f = s.pb.suggest(videoFiles(stats, { isSerial: true }).map(v => Object.assign({ isVideo: true, size: v.length }, v)), { tmdbType: 'tv', tmdbId: 1, season: season, episode: episode }, null);
+            return f && f.path.split('/').pop();
+        };
+        assert.strictEqual(pick(pack([8, 9]), 1, 9), null, 'S02E09 is not the ninth episode of season 1');
+        assert.strictEqual(pick(pack([9, 8]), 2, 9), null);
+        assert.strictEqual(pick(pack([8, 8]), 1, 9), null);
+        assert.strictEqual(pick(pack([8, 9]), 2, 9), 'Star.Harbor.S02E09.mkv');
+        assert.strictEqual(pick([1, 2, 3].map(n => ({ id: n, length: 1e9, path: 'Star Harbor/0' + n + '.mkv' })), 2, 3), '03.mkv', 'files that name no season');
+        s.pb.close();
+    });
     it('no change: session.open gets the URL and the auth of the same server', async function () {
         this.timeout(10000);
         const s = setup('same');

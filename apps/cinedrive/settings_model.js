@@ -91,21 +91,48 @@ function detailText(app, r) {
     // anything else only when it cannot be a URL or a key (short words, no ':' '/' '@' '=' '?')
     return /^[A-Za-z0-9 ._-]{1,40}$/.test(d) && /[a-z] [a-z]/i.test(d) ? d : '';
 }
+/** Which DNS the TMDB requests used (1.3: {mode, used?, cause?}); Quad9's failure with its code. '' from an older Core. */
+function dnsText(app, d) {
+    if (!d) return '';
+    if (d.mode === 'quad9' && CAUSE_RE.test(d.cause || '')) return app.t('dns.quad9Fail', { c: d.cause });
+    const by = d.used && known(app, 'dns.by.' + d.used);
+    return by ? app.t('dns.used', { v: by }) : '';
+}
+// no route at all: another resolver changes nothing
+const NO_ROUTE = { ENETUNREACH: 1, EHOSTUNREACH: 1, ENETDOWN: 1, EADDRNOTAVAIL: 1 };
+/**
+ * May «Другой DNS для TMDB» fix this TMDB failure (ADR-0031)? DNS errors, sinkhole answers, refused, reset, timeout,
+ * and a certificate of another site (the address leads elsewhere). Only while the switch is off; an older
+ * Core without the setting: never.
+ * @param {string} reason net.state reason, settings.test status or a reply's error code @param {string} [cause]
+ */
+function dnsMayHelp(app, reason, cause) {
+    if (!app.settings || app.settings['tmdb.dns'] !== 'auto' || NO_ROUTE[cause]) return false;
+    return reason === 'dns' || reason === 'unreachable' || reason === 'timeout' || (reason === 'tls' && cause === 'ERR_TLS_CERT_ALTNAME_INVALID');
+}
+/** «Попробовать другой DNS»: turns the switch on (Home reloads on the settings.changed event); true when saved. */
+function tryOtherDns(app) {
+    if (app.drive.restricted()) { app.toast(app.t('common.movingBlocked')); return Promise.resolve(false); }
+    return save(app, { 'tmdb.dns': 'quad9' });
+}
+
 /**
  * settings.test reply -> {text, ok, cause}: a short localized line (Settings rows, the wizard). The cause
  * code (1.1) names what really failed (DNS, TLS, refused) instead of a bare «Сервер недоступен»; a 1.0
  * Core sends no cause and gets the plain status text.
  */
 function testResult(app, r) {
-    if (r.status === 'ok') return { ok: true, text: app.t('settings.test.ok', { ms: r.latencyMs != null ? r.latencyMs : '?' }) + (r.version ? ' · ' + r.version : '') };
+    const via = dnsText(app, r.dns);
+    if (r.status === 'ok') return { ok: true, text: app.t('settings.test.ok', { ms: r.latencyMs != null ? r.latencyMs : '?' }) + (r.version ? ' · ' + r.version : '') + (via ? ' · ' + via : '') };
     const cause = typeof r.cause === 'string' && CAUSE_RE.test(r.cause) ? r.cause : '';
-    const byCause = cause && (r.status === 'unreachable' || r.status === 'tls' || r.status === 'timeout') ? known(app, 'settings.test.cause.' + cause) : null;
+    const byCause = cause && (r.status === 'unreachable' || r.status === 'tls' || r.status === 'timeout' || r.status === 'dns') ? known(app, 'settings.test.cause.' + cause) : null;
     let msg = byCause || known(app, 'settings.test.' + r.status) || kit.errorText(app, { code: r.status });
     const extra = [];
     const det = detailText(app, r);
     if (det) extra.push(det);
     if (cause) extra.push(app.t('settings.test.code', { c: cause }));
     if (r.clockSuspect === true) extra.push(app.t('settings.test.clock'));
+    if (via) extra.push(via);
     if (extra.length) msg += ' · ' + extra.join(' · ');
     return { ok: false, text: app.t('settings.test.fail', { msg: msg }), cause: cause || null, status: r.status };
 }
@@ -119,4 +146,4 @@ function runTestResult(app, kind, entryId) {
 }
 function runTest(app, kind, entryId) { return runTestResult(app, kind, entryId).then(r => r.text); }
 
-module.exports = { withCleared: withCleared, cycle: cycle, value: value, urlProblem: urlProblem, tsUserOk: tsUserOk, hostOf: hostOf, newEntryId: newEntryId, writable: writable, save: save, testText: testText, testResult: testResult, runTest: runTest, runTestResult: runTestResult, SETTINGS: S.SETTINGS, CONSENT_VERSION: S.CONSENT_VERSION };
+module.exports = { dnsText: dnsText, dnsMayHelp: dnsMayHelp, tryOtherDns: tryOtherDns, withCleared: withCleared, cycle: cycle, value: value, urlProblem: urlProblem, tsUserOk: tsUserOk, hostOf: hostOf, newEntryId: newEntryId, writable: writable, save: save, testText: testText, testResult: testResult, runTest: runTest, runTestResult: runTestResult, SETTINGS: S.SETTINGS, CONSENT_VERSION: S.CONSENT_VERSION };

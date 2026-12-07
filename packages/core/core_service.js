@@ -18,7 +18,9 @@
 //   mgu-uplink lease (packages/networking/uplink_dns.js). Each consumer gets the transport wrapped
 //   with its service name so the last transport failure per service (tmdb, images, parser,
 //   torrserver) shows in diag.status. dnsStatus (optional): () -> uplink_dns status() for
-//   diag.status (default: the shared resolver's); lookup (optional): the resolver diag.net uses;
+//   diag.status (default: the shared resolver's); lookup (optional): the normal resolver of the TMDB
+//   requests and diag.net; quad9 (tests): the Quad9 resolver (packages/networking/quad9_dns.js). TMDB and picture
+//   requests go through packages/networking/tmdb_dns.js (setting tmdb.dns, ADR-0031), the others do not;
 //   diagNetMs (tests only): {dns, https, total} overrides diag.net's time budget.
 // - playerCtlPath: the player's player-ctl.sock (CINEDRIVE_PLAYER_CTL_SOCK); without it
 //   playback.prepare answers player_down.
@@ -41,6 +43,7 @@ const { Settings } = require('./settings');
 const { createLibrary } = require('./library');
 const { buildCommands } = require('./core_api');
 const { createNetState } = require('./net_state');
+const { createTmdbDns } = require('../networking/tmdb_dns');
 const { createSources } = require('./core_sources');
 const { createPlayback } = require('./core_playback');
 const { createReports } = require('./core_reports');
@@ -105,10 +108,15 @@ function createCore(opts) {
     const reports = createReports({ dir: opts.stateDir, http: http, relayUrl: opts.reportRelayUrl || '', clock: clock, log: log.child('report'), version: version,
         startDelayMs: opts.reportStartDelayMs, onChange: v => broadcast('report.changed', v) });
     const net = createNetState({ clock: clock, onChange: v => { broadcast('net.state', v); if (v && v.state === 'ok') reports.onNetOk(); } });
+    const H = require('../networking/http');
+    const dnsStatus = typeof opts.dnsStatus === 'function' ? opts.dnsStatus : defaultDnsStatus;
+    const tmdbDns = createTmdbDns({ mode: () => settings.value('tmdb.dns'), lookup: typeof opts.lookup === 'function' ? opts.lookup : H.lookup, dnsStatus: dnsStatus,
+        quad9: opts.quad9, agent: H.agents.alt, closeIdle: H.closeIdleSockets });
+    const tmdbHttp = tmdbDns.http(http);
     const jsonCache = createJsonCache({ dir: opts.cacheDir || path.join(opts.stateDir, 'cache'), clock: clock, log: log.child('cache') });
     const imageStore = createImageStore({ dir: opts.imgDir || path.join(opts.stateDir, 'img'), log: log.child('img') });
-    const catalog = createCatalog({ settings: settings, http: serviceHttp(http, net, 'tmdb'), cache: jsonCache, net: net, log: log.child('tmdb') });
-    const images = createImageService({ store: imageStore, http: serviceHttp(http, net, 'images'), imageBase: () => settings.value('tmdb.imageBase'), log: log.child('img') });
+    const catalog = createCatalog({ settings: settings, http: serviceHttp(tmdbHttp, net, 'tmdb'), cache: jsonCache, net: net, log: log.child('tmdb'), clock: clock });
+    const images = createImageService({ store: imageStore, http: serviceHttp(tmdbHttp, net, 'images'), log: log.child('img') });
     let playback = null;
     const sources = createSources({ settings: settings, catalog: catalog, http: serviceHttp(http, net, 'parser'), history: history, caps: () => playback.caps(), clock: clock, log: log.child('sources') });
     // same trust rules as the TorrServer control calls: Core's http defaults carry no extra `ca`
@@ -138,8 +146,7 @@ function createCore(opts) {
             settings: settings, library: library, catalog: catalog, images: images, sources: sources, playback: playback,
             imageStore: imageStore, jsonCache: jsonCache, net: net, version: version, platform: opts.platform || 'emu',
             clock: clock, startedAt: startedAt, broadcast: broadcast, applyCacheBudget: applyCacheBudget, log: log,
-            http: http, dnsStatus: typeof opts.dnsStatus === 'function' ? opts.dnsStatus : defaultDnsStatus,
-            lookup: typeof opts.lookup === 'function' ? opts.lookup : undefined, diagNetMs: opts.diagNetMs,
+            tmdbHttp: tmdbHttp, tmdbDns: tmdbDns, dnsStatus: dnsStatus, diagNetMs: opts.diagNetMs,
             reports: reports, logRing: opts.logRing || null, reportSecrets: builtinTmdbKey ? [builtinTmdbKey] : []
         });
         server = createIpcServer({
@@ -162,7 +169,7 @@ function createCore(opts) {
         log.info('core started', { version: version, proto: PROTO, api: api.API_VERSION });
         // where names come from (no addresses): on the car 'lease' is expected once the uplink is online
         try {
-            const ds = (typeof opts.dnsStatus === 'function' ? opts.dnsStatus : defaultDnsStatus)();
+            const ds = dnsStatus();
             log.info('name lookup', { source: ds.source, lease: ds.lease, dnsServers: ds.dnsServers, node: process.version, openssl: process.versions.openssl || '' });
         } catch (e) { /* diagnostics only */ }
     }
@@ -174,6 +181,7 @@ function createCore(opts) {
         history.close();
         playback.close();
         reports.close();
+        tmdbDns.changed();
         await streamProxy.close();
         if (started) log.info('core stopped');
         started = false;

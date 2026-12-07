@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: MIT -->
-# CINEDRIVE Core API (UI ↔ Core on `core.sock`), proto 1, API 1.2.0
+# CINEDRIVE Core API (UI ↔ Core on `core.sock`), proto 1, API 1.3.0
 
 The contract between the UI app and `cinedrive-core`. The **code is the normative table**:
 [`packages/core_api/schemas.js`](../packages/core_api/schemas.js) (methods, events, errors, limits),
@@ -28,7 +28,7 @@ Status (0.1.0): **implemented by the real Core** (`services/cinedrive-core` + `p
 - First message `{"cmd":"hello","proto":1,"app":"cinedrive","version":"0.1.0"}`; reply event
   `{"ev":"hello","proto":1,"version":"…","caps":[…]}`. `caps` contains the families
   `settings catalog image sources playback library diag cancel`, `api/1.0`, (since 1.1) `api/1.1` and
-  (since 1.2) `report`, `api/1.2`. A command before
+  (since 1.2) `report`, `api/1.2`, (since 1.3) `api/1.3`. A command before
   hello or a different `proto` → `{"ev":"error","code":"proto"}` and close (UI: "update required").
 - Request `{"id":<u32>,"cmd":"<method>", …args}`; reply `{"ev":"reply","id","ok":true,"data"}` or
   `{"ev":"reply","id","ok":false,"err","detail"?}`; events `{"ev":"<name>","seq":n, …}` (`seq`
@@ -58,6 +58,17 @@ resolution, see §9.1):
 `report.preview`, `report.send`, `report.pending`, event `report.changed`, `diag.status` fields
 `reportRelay` and `reportsPending`, error detail `report` for `not_configured` (§9.2). A 1.1 UI
 ignores all of it (unknown events are dropped, unknown reply fields are not validated).
+
+**1.3.0**, two parts released together:
+
+- ADR-0031: settings `tmdb.apiBase` and `tmdb.imageBase` **removed** (`settings.set` answers `bad_args`),
+  `tmdb.dns` added; `settings.test` (kind `tmdb`) field `dns`, `diag.status.net.tmdbDns`, `diag.net` `dns.source`
+  `quad9_doh|quad9_plain` and `dns.quad9Cause`; cause `EDNSBLOCK`; `library.continue.list` `limit` up to 50. A
+  removal is a major change by the rule above; `PROTO` stays 1 because app and Core are released together. A 1.2 UI
+  with a 1.3 Core rejects `settings.get` (a required key is missing).
+- Section «Фильтр» (additive): `catalog.discover` arguments `genreMatch`, `yearFrom`, `yearTo`, `minVotes`,
+  `originCountry`, `releasedOnly` (§5) and the setting `catalog.filter` (§4). An older Core drops the new arguments
+  (wider results) and refuses to save the setting; Store installs update both together.
 
 A 1.0 UI is **not** fully compatible with a 1.1 Core: its `core_client` validates every reply
 against its own schema, whose `settings.test` status enum has no `dns`, so such a reply is rejected
@@ -137,7 +148,7 @@ values?, min?, max?, pattern?, secret?, fields?, of?}]}` for building forms;
 |---|---|---|
 | `ui.language` | `ru`\|`en`, `ru` | |
 | `tmdb.key` | secret, `""` | user's v3 key or v4 read token (ADR-0008); used only when the build has no built-in key (ADR-0026); the 0.1.1 UI no longer sets it |
-| `tmdb.apiBase`, `tmdb.imageBase` | https base URL, `""` | `""` = official hosts; no query/fragment/userinfo |
+| `tmdb.dns` | `auto`\|`quad9`, `auto` | 1.3: who is asked for the addresses of the TMDB hosts (ADR-0031). TMDB addresses cannot be set |
 | `tmdb.language` | `ru-RU`\|`en-US` | |
 | `parsers` | list ≤ 8 of `{entryId, type: jackett\|jacred\|prowlarr, name?, url, apiKey (secret), enabled, priority}`, `[]` | `priority` 0..100, lower first |
 | `parser.timeoutS` | 15/30/60/90/120, 15 | API_COMPATIBILITY §6 |
@@ -146,12 +157,14 @@ values?, min?, max?, pattern?, secret?, fields?, of?}]}` for building forms;
 | `torrserver.keyedLinkConsent` | bool, false | standing consent for keyed torrent links (ADR-0016) |
 | `player.resume`, `player.autoNext` | bool, true | |
 | `player.seekStepS` | 5/10/15/30/60, 10 | |
-| `player.audioLang` | auto/ru/en/original, auto | |
+| `player.audioLang` | auto/ru/en/original/any, auto | «Язык озвучки»; auto = the interface language; `any` added in 0.1.5 without an API bump (app and Core are updated together) |
 | `player.maxResolution` | 720p/1080p/2160p, 1080p | feeds the Source Selection Engine |
+| `player.fullScreen` | bool, true | film over the whole display (ADR-0030); added without an API bump; an older Core without it = off |
 | `player.allowHevc` | bool, false | HEVC gated (ADR-0003) |
 | `playback.drivingMode` | `pause`\|`audioOnly`\|`videoForPassengers`, `pause` | ADR-0020 |
 | `playback.vimConsent` | `{version, acceptedAt}` or absent | set `{version:N}` (Core stamps `acceptedAt`), `{version:0}` revokes |
 | `playback.vimArmed` | bool, false | |
+| `catalog.filter` | object, movies without conditions | last choices of «Фильтр»: `{type: movies\|series\|cartoons\|cartoonSeries\|animeMovies\|animeSeries, genreIds ≤ 7, genreMatch, period: any\|this\|last\|range, yearFrom?, yearTo?, minRating: 0\|5\|6\|7\|8, country?, language?, sortBy}` (1.3) |
 | `cache.maxMB` | 32/64/128/256/512, 128 | TMDB JSON + decoded images |
 
 Rules:
@@ -181,6 +194,10 @@ Rules:
   unit's clock is before this build's date (`packages/core/clock_floor.js`), or the certificate is
   "not yet valid" at all. A JacRed whose `/api/v1.0/conf` answers only `{"apikey": bool}` (classic
   JacRed) is accepted as JacRed (1.1; before, such servers were `bad_response` "unsupported server").
+  1.3, kind `tmdb`: `dns {mode: auto|quad9, used?: lease|system|quad9_doh|quad9_plain, cause?}` = the DNS of the last
+  TMDB lookup; `cause` = why Quad9 failed (then `used` is the normal lookup that stood in). Absent in `auto`
+  before the first lookup. Cause `EDNSBLOCK` (status `dns`): the request failed and the DNS had answered only
+  `0.x`/`127.x` addresses.
 
 ## 5. Catalog and images
 
@@ -193,8 +210,15 @@ Rules:
 | `catalog.season` | `tmdbId, season, offset=0, limit=40` | `{…, totalEpisodes, offset, episodes:[{episode, name, overview?, airDate?, runtimeMin?, stillPath?, rating?, progress?}]}` |
 | `catalog.person` | `personId` | `{personId, name, biography?, birthday?, deathday?, placeOfBirth?, profilePath?, knownFor?, credits:[Card]}` |
 | `catalog.genres` | `tmdbType` | `{tmdbType, genres:[{id, name}]}` |
-| `catalog.discover` | `tmdbType, page, genreIds?, year?, minRating?, sortBy=popularity\|rating\|release\|votes, originalLanguage?` | Page |
+| `catalog.discover` | `tmdbType, page, genreIds?, year?, minRating?, sortBy=popularity\|rating\|release\|votes, originalLanguage?`; 1.3 `genreMatch?=all\|any, yearFrom?, yearTo?, minVotes?, originCountry?, releasedOnly?` | Page |
 | `image.get` | `path, size (w92…original), w?, h?, fit=cover\|contain\|none` | `{key, file, w, h, stride, bytes, format:'rgba8888', premultiplied:true}` |
+
+`catalog.discover` 1.3 → TMDB (movie / tv): `genreMatch` all = `with_genres` joined by commas, any = by pipes (TMDB
+documents no mix of both); `yearFrom` / `yearTo` (inclusive) = `primary_release_date` / `first_air_date` `.gte` / `.lte`;
+`minVotes` = `vote_count.gte`; `originCountry` (two capitals, also `SU`) = `with_origin_country`; `releasedOnly` = the
+same date `.lte` today, where a clock behind the build counts as the build's date. `year` together with `yearFrom` /
+`yearTo`, or `yearFrom` after `yearTo`, is `bad_args` (`schemas.discoverProblem`). Cached per set of arguments for 6 h like
+every list; the key holds "released", not the date, so yesterday's answer still serves when TMDB is unreachable.
 
 Row ids: TMDB rows `trending_week now_playing popular_movie popular_tv top_rated_movie top_rated_tv
 upcoming airing_today`, genre rows `genre:<movie|tv>:<genreId>`, library rows `continue bookmarks
@@ -202,7 +226,7 @@ history`. Library rows work without a TMDB key; TMDB rows need it (`not_configur
 Core caches TMDB JSON ≤ 7 days (FEATURE_PARITY §2) and returns localized text with the `en`
 fallback for empty overviews (R-6a).
 
-`image.get`: Core fetches the TMDB image (official host or the user's `tmdb.imageBase`), decodes
+`image.get`: Core fetches the TMDB image (official host only), decodes
 JPEG/PNG (input ≤ 2 MiB), scales (`cover` = exactly `w`x`h` cropped; `contain` = inside the box;
 `none` = natural size of the bucket), premultiplies, and writes `<imgDir>/<key>.rgba` (0640, group
 A on the car, ARCHITECTURE §6.4). `bytes == w*h*4 == stride*h`. The UI reads the file **right
@@ -227,7 +251,7 @@ pending|ok|empty|error|timeout|canceled, count, ms?, error?}`.
 
 Source (UI-safe view of SourceResult, API_COMPATIBILITY §5.1): `{sourceId, providerId, title,
 tracker, size?, sizeText?, seeders?, leechers?, publishDate?, quality:{resolution?, source?, hdr?,
-is3d}, vcodec?, acodec[], audioChannels?, languages[], voices[], season[], episode?, verdict, rank}`.
+is3d}, vcodec?, acodec[], audioChannels?, languages[], voices[], dub? {langs[], kinds[], original, studio?} (0.1.5, SELECTION.md §5), season[], episode?, verdict, rank}`.
 **No magnet, infohash, torrent URL or details URL** reaches the UI; Core keeps them by `sourceId`
 (at least until the connection closes or 2000 newer sources; then `expired`).
 
@@ -238,7 +262,7 @@ localized lines (codes are stable; `detail` is a short token like `hevc`, `2160p
 dolby_vision is_3d aac_ok audio_ac3 audio_eac3 audio_dts audio_truehd audio_atmos audio_unknown
 audio_multichannel container_unknown container_ok remux_huge size_huge size_unknown no_seeders
 low_seeders old_release season_pack episode_match episode_mismatch season_mismatch lang_match
-lang_unknown keyed_link`. Default sort: `rank` ascending (engine order). The engine itself
+lang_unknown lang_other keyed_link`. Default sort: `rank` ascending (engine order). The engine itself
 (rules from ADR-0003 HEVC gate, ADR-0004 AAC-only car audio, PLAYER.md SW decode ≤ 1080p,
 `player.maxResolution`, `player.allowHevc`) is Core/provider work; `dev/fake_core/fixture_sources.js`
 has an illustrative version. Verdicts are predictions from release titles, **unverified on car**.
@@ -251,14 +275,21 @@ has an illustrative version. Verdicts are predictions from release titles, **unv
    emits `playback.progress {sourceId, stage: adding|metadata|preloading|opening, percent?, peers?,
    speedBps?}`. A keyed torrent link (ADR-0016) without `consentKeyedLink` or
    `torrserver.keyedLinkConsent` → `consent_required`.
-2. `playback.prepare {sourceId, item, fileIndex?, title?, startMs?, consentKeyedLink}` →
+2. `playback.prepare {sourceId, item, fileIndex?, title?, startMs?, consentKeyedLink, release?}` →
    - `{status:'choose_file', files}` when `fileIndex` is absent and Core cannot pick one file
-     (several non-sample videos, no episode match); the UI shows the picker and calls again;
-   - `{status:'ready', session, expiresInMs, startMs, file}`: Core built the stream URL
+     (several non-sample videos, no episode match, or a single video whose name says another episode;
+     the episode number alone counts only when all files have the same season); the UI shows the picker and calls again;
+   - `{status:'ready', session, expiresInMs, startMs, file, release?, relayRun?}`: Core built the stream URL
      (API_COMPATIBILITY §8 decision 2) and sent `session.open {session, url, auth?, title, ttlMs}`
      on `player-ctl.sock` (docs/PLAYER_CLIENT.md §3). `startMs` absent in the request = stored
      progress when `player.resume` and not watched, else 0.
    - `player_down` when player-ctl is not reachable.
+   - 0.1.5, additive (no version bump), ADR-0029 «Core restart during a film»: `release {infohash (40 lowercase hex),
+     title, keyed?}` names the torrent, never a link or credentials; the argument takes exactly these fields. Given back
+     with `fileIndex`, it stands in for a `sourceId` this run of Core does not know: the same file of the same torrent,
+     without a preload. `expired` (detail `release`): the release is gone, or the tracker replaced it. `relayRun` (16
+     hex): the bytes come through Core's relay and end with the run of Core whose `diag.status.runId` this is. The UI
+     sends `release` only if a reply had it, so an older Core never sees the field.
 3. The UI sends `open {session, startMs, autoplay}` on `player.sock` within `expiresInMs` (60 s,
    one use). **The UI never sees the URL or the TorrServer credentials.**
 4. While playing, the UI saves `library.progress.save` every 10 s and on pause/stop/end
@@ -271,11 +302,11 @@ has an illustrative version. Verdicts are predictions from release titles, **unv
 | `library.bookmark.add` | `item, title, posterPath?, year?` | `{key, count, evicted}`; stores ids, title, poster path, year only (TMDB cache rule) |
 | `library.bookmark.remove` | `item` | `{removed}` |
 | `library.bookmark.list` | `limit≤100, offset` | `{items:[{key, item, title, posterPath?, year?, addedAt?}], total}` newest first |
-| `library.progress.save` | `item, posMs, durationMs, title?, posterPath?, year?` | `{key, watched}`; also moves the title to the top of history |
+| `library.progress.save` | `item, posMs, durationMs, title?, posterPath?, year?` | `{key, watched}`; also moves the title to the top of history; an episode saved below 30 s does not replace `last` while that one has 30 s or more |
 | `library.progress.get` | `item` | `{key, found, posMs?, durationMs?, watched?, updatedAt?}` |
 | `library.history.list` | `limit≤100, offset` | `{items:[HistoryEntry], total}` one entry per title, newest first |
 | `library.history.remove` | `item` | `{removed}` (progress records stay) |
-| `library.continue.list` | `limit≤40` | history entries with `posMs ≥ 30 s` and not watched |
+| `library.continue.list` | `limit≤50` (1.3; before 40) | history entries with `posMs ≥ 30 s` and not watched |
 
 HistoryEntry `{key, item (title), last (movie or episode item), title, posterPath?, year?, posMs,
 durationMs, watched, watchedAt}`. **Watched** = `durationMs > 0 && posMs ≥ 0.9·durationMs`.
@@ -283,7 +314,7 @@ Changes emit `library.changed {what: bookmarks|history|progress, key?}`.
 
 ## 9. Diagnostics, cache, events
 
-- `diag.status` → `{ok, version, proto, api, uptimeS, platform: mgu|emu|fake, net:{state, tmdb, …1.1 fields below},
+- `diag.status` → `{ok, version, proto, api, runId? (0.1.5: one run of Core), uptimeS, platform: mgu|emu|fake, net:{state, tmdb, …1.1 fields below},
   settings:{loaded, error?, tmdbKey, tmdbKeySource?: builtin|user|none, tmdbKeyError?: invalid|unreadable, parsers, torrservers}, storage:{readOnly, bookmarks, history,
   progress}, cache:{imageBytes, jsonBytes, maxBytes}, player:{ctl: connected|down|unknown},
   reportRelay?: configured|none (1.2), reportsPending?: 0..5 (1.2)}`. No
@@ -299,9 +330,10 @@ Changes emit `library.changed {what: bookmarks|history|progress, key?}`.
   parser?, torrserver?: {kind: dns|tls|unreachable|timeout|rate_limited|upstream, cause?, at,
   okAt?}}` (last transport failure per service; `okAt` = a later success), `clock` (Core's wall
   clock, ISO), `clockBehind` (before the build date), `buildFloor` (`YYYY-MM-DD`).
+  1.3: `tmdbDns?` as `settings.test.dns` (§4).
   `diag.status.runtime {node, openssl}`: `process.version`, `process.versions.openssl` of Core.
-- 1.1 `diag.net {target: tmdb}` → `{target, dns:{ok, ms, source: lease|system|literal, addresses,
-  cause?}, https:{ok, ms, status?, cause?, tls?}, clockSuspect?}`: resolves the TMDB API host the
+- 1.1 `diag.net {target: tmdb}` → `{target, dns:{ok, ms, source: lease|system|quad9_doh|quad9_plain|literal, addresses,
+  cause?, quad9Cause?}, https:{ok, ms, status?, cause?, tls?}, clockSuspect?}`: resolves the TMDB API host the
   way every request does and makes one HTTPS `GET /configuration` **without the key**; any HTTP
   status (401 expected) means DNS, route and TLS work. Timeout 20 s; Core keeps inside it: lookup at
   most 10 s (`dns.cause` `ETIMEOUT`), then one HTTPS attempt without retries for the time left (at
@@ -370,7 +402,7 @@ parsers, TorrServer control and probes) resolves names through
 (30 s..5 min); each lease server has its own resolver per query: the first is asked at once, the
 next one when the previous failed or after 1.5 s without an answer (deadline 4 s + 1.5 s per extra
 server, at most 8 s; "no such name" is final); without a lease the system resolver (desk, Docker, LAN). IP literals
-and `localhost` never use the lease. TLS still verifies the certificate against the host name.
+and `localhost` never use the lease. With `tmdb.dns` = `quad9` the TMDB hosts are asked at Quad9 first (ADR-0031). TLS still verifies the certificate against the host name.
 Desk tests can point Core at a FIXTURE lease with `CINEDRIVE_UPLINK_LEASE=/abs/path`.
 - Aliases Core may keep for ADR-0012 clients: `progress.save/get` → `library.progress.*`,
   `health` → `diag.status`. The UI uses only canonical names.

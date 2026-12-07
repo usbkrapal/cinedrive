@@ -26,7 +26,7 @@
 //   More options (all optional):
 //     followRedirects (true), maxRedirects (5), ca (extra trust anchors for self-hosted servers;
 //     verification stays on), sensitiveHeaders (extra header names to drop on cross-origin
-//     redirects; an array of strings, else EHTTP), decompress (true: asks for gzip/deflate and decodes), agent (tests only),
+//     redirects; an array of strings, else EHTTP), decompress (true: asks for gzip/deflate and decodes), agent (a keep-alive pool: `agents.alt` for TMDB with another DNS, tmdb_dns.js; else tests only),
 //     lookup (a dns.lookup-compatible function; default: the mgu-uplink lease resolver of
 //     ./uplink_dns.js, which falls back to the system resolver when there is no lease).
 //     `body` may be a string, a Buffer or a plain object/array (sent as JSON).
@@ -88,12 +88,14 @@ const SENSITIVE_HEADERS = ['authorization', 'proxy-authorization', 'cookie', 'x-
 const SENSITIVE_PARAMS = ['api_key', 'apikey', 'passkey', 'jackett_apikey', 'token', 'access_token'];
 
 function makeAgents() {
+    const httpsAgent = () => new https.Agent({ keepAlive: true, keepAliveMsecs: 1000, maxSockets: 8, maxFreeSockets: 4, rejectUnauthorized: true });
     const a = {
         http: new http.Agent({ keepAlive: true, keepAliveMsecs: 1000, maxSockets: 8, maxFreeSockets: 4 }),
-        https: new https.Agent({ keepAlive: true, keepAliveMsecs: 1000, maxSockets: 8, maxFreeSockets: 4, rejectUnauthorized: true })
+        https: httpsAgent(),
+        alt: httpsAgent()            // sockets to addresses another resolver gave; never mixed with `https`
     };
     // Idle keep-alive sockets: close after a while, never keep the process alive.
-    [a.http, a.https].forEach(agent => agent.on('free', socket => {
+    [a.http, a.https, a.alt].forEach(agent => agent.on('free', socket => {
         socket.__cinedriveFree = true;
         if (!socket.__cinedriveIdle) {
             socket.__cinedriveIdle = true;
@@ -106,11 +108,11 @@ function makeAgents() {
 }
 const agents = makeAgents();
 
-function destroyAgents() { agents.http.destroy(); agents.https.destroy(); }
+function destroyAgents() { agents.http.destroy(); agents.https.destroy(); agents.alt.destroy(); }
 
 /** Closes idle keep-alive sockets only (in-use sockets finish or fail on their own). */
 function closeIdleSockets() {
-    [agents.http, agents.https].forEach(agent => {
+    [agents.http, agents.https, agents.alt].forEach(agent => {
         const free = agent.freeSockets || {};
         Object.keys(free).forEach(name => (free[name] || []).slice().forEach(s => { try { s.destroy(); } catch (e) { /* ignore */ } }));
     });

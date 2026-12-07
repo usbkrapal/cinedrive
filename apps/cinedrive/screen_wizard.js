@@ -57,6 +57,7 @@ function wizardScreen(app) {
     }
     function urlOk(u) { if (SM.urlProblem(u, false)) { app.toast(app.t('settings.urlInvalid'), 4000); return false; } return true; }
     scr.saveTwo = () => {
+        if (!w.pUrl || !w.tsUrl) { app.toast(app.t(w.pUrl ? 'wizard.two.needTs' : 'wizard.two.needParser'), 4000); return; }
         if (!urlOk(w.pUrl) || !urlOk(w.tsUrl)) return;
         saveThen({ parsers: [parserItem('jacred', w.pUrl)], torrservers: [tsItem(w.tsUrl)] }, 'finish');
     };
@@ -87,7 +88,7 @@ function wizardScreen(app) {
         if (s === 'lang') {
             col.add(kit.heading(ctx, 'wz:h', app.t('wizard.lang.title')));
             ['ru', 'en'].forEach(l => col.add(kit.choiceRow(ctx, 'wz:lang:' + l, app.t('settings.lang.' + l), app.lang === l ? '●' : '', guard(() => {
-                SM.save(app, { 'ui.language': l }, { quiet: true }).then(ok => { if (ok) { app.setLanguage(l); go('how'); } });
+                SM.save(app, { 'ui.language': l, 'tmdb.language': l === 'en' ? 'en-US' : 'ru-RU' }, { quiet: true }).then(ok => { if (ok) { app.setLanguage(l); go('how'); } });
             }))));
         } else if (s === 'how') {
             col.add(kit.heading(ctx, 'wz:h', app.t('wizard.fast.title')));

@@ -139,38 +139,29 @@ Interfaces (VERIFIED as names/shapes used by media-client and RideTube on cars, 
   `sendButtonEvent {button: PLAY|PAUSE, action: PRESS|RELEASE}`, fields `currentItemTime {elapsed, total}` (ms),
   `playerState`.
 
-`media_audio_mgu.js`:
-- `connect()`: finds exactly one source matching `/oap.?generic.?media/i` and a sink matching
-  `/mediasink.?front/i`; removes an old connection of **that source on that sink** (a killed run, or
-  another OAP app on the shared source), connects (one retry), waits for `CS_CONNECTED` (≤ 8 s).
-  Other sources' connections are never touched. Failure removes the half-made connection.
-- `playFile(path, {startMs, atMs})`: path must be inside `/run/cinedrive-media/`, no `..`, `.aac`/`.m4a`.
-  Then `setTime(atMs - startMs)`. One `PLAY` press if no tick comes within 2 s (media-client saw this need).
-- Clock: `currentItemTime` subscription, plus a 500 ms `getValue` poll when no event came for 1 s
-  (PLAYER_RESEARCH D7). Ticks with `total <= 1` (right after `playFile`) and ticks from before our
-  `setTime` landed (3 s window: ticks more than 2 s away from the target, for forward **and**
-  backward seeks) are dropped. `clock.elapsedMs = file.startMs + elapsed` (media time),
-  `monoMs = process.hrtime` ms. No clock while paused.
-- Every 5 s the connection is checked: gone or not `CS_CONNECTED` -> `routeLost` + state `suspended`.
-  An AudioManager restart (availability false) voids the connection id (never reused). A MediaPlayer
-  restart drops the proxy (rebuilt on the next `playFile`) and, while a file is open, emits
-  `routeLost {reason: 'mediaplayer_restart'}`. A malformed route-check reply is a warning only.
-- `pause()` / `resume()`: `sendButtonEvent PAUSE/PLAY` (press + release). `resume()` rejects with
-  `audio_not_connected` when there is no route (after `routeLost`): PLAY would play into nothing. `release()`: PAUSE, then
-  only our own connection is removed (identity re-checked: ids can be reused after a restart).
+`media_audio_mgu.js` (0.1.4; `setTime` is declared but not used):
+- `reconnect()`: finds exactly one source matching `/oap.?generic.?media/i` and a sink matching
+  `/mediasink.?front/i`; our connection and leftovers of **that source on that sink** go first, then connect
+  (retries after 0.5, 1 and 2 s), then wait for `CS_CONNECTED` (≤ 8 s). Other sources' connections are never touched.
+- `playFile(path, {fileId, startMs, lenMs, final})`: a finished file inside `/run/cinedrive-media/`, no `..`,
+  `.aac`/`.m4a`. Started = two advancing readings. At 2 s without them one `PLAY` press if `playerState` is known and
+  not PLAY; at 3.5 s `stalled {start: true}`. The answer to `playFile` is only recorded.
+- Clock: `currentItemTime` events, or polls when none come. A value counts only if it is greater than the last one of
+  this file. `clock {fileElapsedMs, monoMs, errMs, sync}`: when the value was true, and how exactly that is known.
+- `quiet()`, `release()`, `shutdown()` and a lost route: the "must be silent" machine of ADR-0004 point 7 (times and
+  limits there). `quiet()` keeps the route while silence is proven; the others disconnect until it is confirmed.
+  Calling them again does not stop this. None waits for the answer of an earlier call.
+- Every second, and at a stall, the connection is checked: gone, or not `CS_CONNECTED` twice 0.75 s apart ->
+  `routeLost {reason, healthy}`, and our connection is given up; `healthy` = the sound advanced within the last 3 s, so
+  another source was chosen. After an AudioManager restart our old connection goes only if the list still shows it as
+  ours; a MediaPlayer restart drops the proxy.
 - Errors reject with `audio_*` codes; nothing throws into the UI loop; logs carry the file basename only.
 
-`media_audio_bridge.js` wires the player client: `audioFile` -> `connect()` once + `playFile(path,
-{startMs, atMs: max(startMs, last time.posMs)})`; `clock` -> `player.clock()` while the player is
-Playing/Buffering/Seeking; player Paused/Suspended -> `pause()`, back to Playing -> `resume()`;
-Idle/Ended/Error -> `release()`; `routeLost` -> `player.pause()` + `onRouteLost(reason)`. Back to
-Playing after a route loss (phone call, AudioManager or MediaPlayer restart) never calls a bare
-`resume()`: the bridge calls `connect()` and `playFile(last file, {startMs, atMs: max(startMs, last
-position)})` again, so the car sound comes back or the failure reaches `onError`.
+`media_audio_bridge.js` joins it to the player client: PLAYER_CLIENT §2.3, ADR-0004 revision 2.
 
 **Unverified on car:** U-A1 (names/permissions from a non-root app on 23w24), U-A2 (tick cadence,
-latency: the A/V offset setting covers it), U-A3 (codecs), whether `playFile` follows a growing file
-on our tmpfs, whether a PLAY press is needed, the sink name on this car.
+latency: the A/V offset setting covers it), U-A3 (codecs), that a new
+file on a live connection plays without `setTime`, whether a PLAY press is needed, the sink name on this car.
 
 ## 6. Emulator implementation
 
@@ -178,11 +169,10 @@ on our tmpfs, whether a PLAY press is needed, the sink name on this car.
   speed and `statusActualStageDrive`); when the panel is quiet for 2 s it feeds the profile every
   500 ms (`parked` = raw 0 + `'P'`, `driving` = 50 km/h + `'D'`, `none` = nothing). The real
   `park_gate.js` runs on top, unchanged.
-- Audio: `media_audio_emu.js` has the same API and events; the clock counts from `playFile`/`setTime`
-  while playing. Nothing is played (the UI process does not spawn host players). Paths get the car's
-  check (`safeMediaPath`) against `CINEDRIVE_MEDIA_DIR` (the emulator player's `--media-dir`; default
-  `/run/cinedrive-media/`), and `resume()` after `simulateRouteLost()` rejects like the car's.
-- The FAKE player (`dev/fake_player.js`) sends no `audioFile`, so in the emulator video timing comes
+- Audio: `media_audio_emu.js` is the real adapter on an emulated AudioManager and MediaPlayer
+  (`emu_media_player.js`: keeps the length seen at open, a stopped player needs a new connection). Nothing is audible.
+  Paths are checked against `CINEDRIVE_MEDIA_DIR` (default `/run/cinedrive-media/`).
+- The FAKE player (`dev/fake_player.js`) has no sound (`audioCut`: `no_audio`), so in the emulator video timing comes
   from the player's own clock.
 
 ## 7. Not in this package

@@ -18,6 +18,7 @@ const CODE_RE = /[^A-Za-z0-9_.:-]/g;
 const SCREEN_RE = /[^A-Za-z0-9_.-]/g;
 const CAUSE_RE = /^[A-Z0-9_]{1,40}$/;
 const UI_LOG_BYTES = 24000;          // the UI tail's share of the 64 KiB request line (Cyrillic is 2 bytes a char)
+const LOG_LINES = 80;
 const BLOCK_ROWS = 7;                // text rows per focusable block (one knob step scrolls about this much)
 const MAX_WRAP_ROWS = 400;           // wrap limit per line: far above anything Core sends (<= 1000 chars a line)
 
@@ -53,8 +54,11 @@ function previewArgs(app, a) {
     const mode = app.settings && app.settings['playback.drivingMode'];
     if (typeof mode === 'string') appInfo.drivingMode = mode.slice(0, 32);
     out.app = appInfo;
-    // the newest UI lines that fit UI_LOG_BYTES, oldest first
-    const tail = app.uiLog ? app.uiLog.tail(80) : [];
+    // the newest UI lines that fit UI_LOG_BYTES, oldest first; the film sound's facts (this and the previous
+    // session, kept after the player closed) are the last ones, so they are trimmed last
+    let sound = [];
+    try { sound = app.soundStats ? app.soundStats.summaryLines().map(cleanLine).slice(-LOG_LINES / 2) : []; } catch (err) { sound = []; }
+    const tail = (app.uiLog ? app.uiLog.tail(LOG_LINES - sound.length) : []).concat(sound);
     const lines = [];
     let bytes = 0;
     for (let i = tail.length - 1; i >= 0; i--) {

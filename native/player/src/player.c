@@ -24,7 +24,9 @@
 #include "source.h"
 
 #define AVIO_BUF 65536
-#define MAX_AFILES 64
+#define MAX_AFILES 2            /* cut files on disk: the one MediaPlayer plays and the next one */
+#define CUT_HOLE_MS 200         /* a cut ends where the packet times leave the sound by more than this */
+#define CUT_LATE_MS 500         /* no sound this close after the asked position: nothing to cut now */
 #define EV_BUF 16384
 
 int64_t cd_now_ms(void)
@@ -43,13 +45,17 @@ void cd_config_defaults(cd_config *c)
     c->media_dir = "/run/cinedrive-media";
     c->max_w = 1280;
     c->max_h = 720;
-    c->vq_max_ms = 6000;
-    c->vq_max_bytes = 16 * 1024 * 1024;
-    c->vq_max_pkts = 4096;
-    c->start_ms = 6000;
-    c->audio_chunk_ms = 60000;
-    c->audio_max_bytes = 32 * 1024 * 1024;
-    c->audio_keep_behind_ms = 10000;
+    c->vq_max_ms = 90000;
+    c->vq_max_bytes = 64 * 1024 * 1024;
+    c->vq_max_pkts = 8192;
+    c->start_ms = 10000;
+    c->start_soft_wait_ms = 8000;
+    c->start_soft_ms = 5000;
+    c->low_mem_mb = 600;
+    c->low_mem_bytes = 16 * 1024 * 1024;
+    c->meminfo_path = "/proc/meminfo";
+    c->audio_max_bytes = 16 * 1024 * 1024;
+    c->audio_keep_behind_ms = 5000;
     c->net_retry_ms = 120000;
     c->probe_bytes = 5 * 1024 * 1024;
     c->probe_ms = 3000;
@@ -72,13 +78,32 @@ typedef struct qpkt {
     struct qpkt *next;
 } qpkt;
 
+/* One AAC packet with its ADTS header, kept in RAM until it is 5 s behind the position. */
+typedef struct apkt {
+    struct apkt *next;
+    int64_t ms, end_ms;
+    size_t len;
+    uint8_t data[];
+} apkt;
+
+/* What the clock rules remember per audio file (and once for ticks without a fileId). */
+typedef struct {
+    int64_t last_elapsed;           /* last accepted reading, -1 none */
+    int64_t back_ms, fwd_ms;        /* sums of the backward / forward corrections applied */
+} clkrec;
+
+/* A finished file made by cd_player_audio_cut. It never changes. */
 typedef struct {
     int id;
-    int open;
+    int stale;                      /* made before the last seek: its ticks are ignored */
     int64_t start_ms, until_ms;
     size_t bytes;
-    char path[640];
+    clkrec clk;
+    char path[CD_CUT_PATH];
 } afile;
+
+enum { CK_STATE, CK_TIME, CK_FILE, CK_REPEAT, CK_FAR, CK_BUDGET, CK__COUNT };
+static const char *const CK_NAMES[CK__COUNT] = { "state", "time", "file", "repeat", "far", "budget" };
 
 struct cd_player {
     cd_config cfg;
@@ -99,6 +124,8 @@ struct cd_player {
     int has_auth;
     int64_t start_ms;
     int audio_track_req;
+    int nlangs;               /* cd_open_args */
+    cd_lang langs[CD_LANGS_MAX];
     unsigned seek_gen;
     int64_t seek_target;
     int seek_resync;                /* this seek_gen is a video resync (video on mid-session), not a user seek */
@@ -114,9 +141,17 @@ struct cd_player {
     int64_t duration_ms, last_shown_ms, frame_dur_ms;
     uint64_t decoded, shown, dropped, dec_errors;
     uint32_t mgvf_seq;
-    afile afiles[MAX_AFILES];
-    int nafiles;
+    size_t vq_cap;                  /* byte cap in use: vq_max_bytes, or low_mem_bytes when memory is short */
+    apkt *ah, *at;                  /* AAC store, in stream order */
+    int an;
     size_t abytes;
+    int64_t a_until;                /* end of the last stored packet since the last seek, INT64_MIN none */
+    unsigned audio_gen;             /* counts user seeks (not video resyncs) */
+    afile afiles[MAX_AFILES];       /* oldest first */
+    int nafiles, afile_id;
+    clkrec clk_nofile;
+    uint64_t clock_why[CK__COUNT];
+    int64_t clock_back_ms;
     int64_t last_time_emit, suspended_at;
     char sdir[512];
     cd_dec_kind dec_kind;           /* decoder in use */
@@ -146,10 +181,9 @@ struct cd_player {
     cd_mgvf mgvf;                   /* vout (opened by demux) */
     cd_aac_cfg aac;                 /* demux */
     int aac_framed, aac_need_check;
-    int afd, afile_id;
-    int64_t afile_start, afile_until, afile_emitted;
-    int audio_skip;                 /* after a video resync: skip audio packets already written */
-    int64_t audio_skip_until;
+    int64_t a_next_us;              /* film time after the last AAC packet read, INT64_MIN unknown */
+    int64_t audio_skip_until;       /* after a seek or video resync: packets up to here are in the store */
+    int64_t mem_checked;            /* control thread */
 };
 
 /* ------------------------------------------------------------------------------------------ */
@@ -284,108 +318,125 @@ static void q_flush(cd_player *p)
 
 static int q_full(cd_player *p)
 {
-    if (p->qn >= p->cfg.vq_max_pkts || p->qbytes >= (size_t)p->cfg.vq_max_bytes) return 1;
+    if (p->qn >= p->cfg.vq_max_pkts || p->qbytes >= p->vq_cap) return 1;
     return p->qh && p->q_last_end - p->qh->pts_ms >= p->cfg.vq_max_ms;
+}
+
+/* Where playback goes on: while Seeking the clock still shows the old place. */
+static int64_t play_pos(cd_player *p)
+{
+    return p->state == CD_ST_SEEKING ? p->seek_target : clock_pos(p);
 }
 
 static int64_t buffered_ms(cd_player *p)
 {
     int64_t ahead;
     if (!p->qh) return 0;
-    ahead = p->q_last_end - clock_pos(p);
+    ahead = p->q_last_end - play_pos(p);
     return ahead > 0 ? ahead : 0;
+}
+
+/* End of the stored sound minus the position. */
+static int64_t audio_lead_ms(cd_player *p)
+{
+    int64_t ahead = p->at ? p->at->end_ms - play_pos(p) : 0;
+    return ahead > 0 ? ahead : 0;
+}
+
+/* What can be played with picture and sound from here. */
+static int64_t lead_ms(cd_player *p)
+{
+    int64_t v = buffered_ms(p), a;
+    if (p->aidx < 0) return v;
+    a = audio_lead_ms(p);
+    return a < v ? a : v;
+}
+
+static int start_need_ms(cd_player *p)
+{
+    int cap = p->cfg.vq_max_ms * 3 / 4;
+    return p->cfg.start_ms < cap ? p->cfg.start_ms : cap;
+}
+
+static int astore_full(cd_player *p)
+{
+    return p->abytes + (size_t)p->an * sizeof(apkt) >= (size_t)p->cfg.audio_max_bytes;
+}
+
+/* The demuxer waits. A full audio store alone counts only with enough picture queued: a file with its
+ * sound far ahead of the picture must not stop the picture (audio_packet drops sound then). */
+static int demux_full(cd_player *p)
+{
+    return q_full(p) || (astore_full(p) && buffered_ms(p) >= start_need_ms(p));
 }
 
 static void check_buffered(cd_player *p)
 {
-    int need;
-    if (p->state != CD_ST_BUFFERING) return;
-    need = p->cfg.start_ms;
-    if (need > p->cfg.vq_max_ms * 3 / 4) need = p->cfg.vq_max_ms * 3 / 4;
-    if (!(p->eof || q_full(p) || buffered_ms(p) >= need)) return;
+    int need, soft;
+    if (p->state != CD_ST_BUFFERING || p->abort || (!p->qh && !p->eof)) return;
+    need = start_need_ms(p);
+    soft = p->cfg.start_soft_ms < need ? p->cfg.start_soft_ms : need;
+    /* Soft rule: a slow link, or a sound track with a hole or an early end, must not hold the film. */
+    if (!(p->eof || demux_full(p) || lead_ms(p) >= need
+          || (cd_now_ms() - p->buffering_since >= p->cfg.start_soft_wait_ms && buffered_ms(p) >= soft))) return;
     if (!p->first_buffered && !p->autoplay) sess_event(p, CD_EV_BUFFERED_READY, "buffered");
     else sess_event(p, p->intent_play ? CD_EV_BUFFERED_PLAY : CD_EV_BUFFERED_PAUSE, "buffered");
     p->first_buffered = 1;
 }
 
+/* A new read position (user seek or video resync): nothing queued or "at the end" counts any more. */
+static void bump_gen_locked(cd_player *p)
+{
+    p->seek_gen++;
+    q_flush(p);
+    p->eof = 0;
+    pthread_cond_broadcast(&p->cv);
+}
+
 /* ------------------------------------------------------------------------------------------ */
-/* audio: AAC remux to rotating ADTS files (ADR-0004)                                           */
+/* audio: AAC packets in RAM, finished ADTS files on request (ADR-0004, docs/PLAYER.md §4.3)     */
 
-static void afiles_cleanup_locked(cd_player *p, int all)
+/* mu held. Frees packets that ended before `before`. */
+static void astore_trim(cd_player *p, int64_t before)
 {
-    int i, j = 0;
-    int64_t pos = clock_pos(p);
-    for (i = 0; i < p->nafiles; i++) {
-        afile *f = &p->afiles[i];
-        if (all || (!f->open && f->until_ms + p->cfg.audio_keep_behind_ms < pos)) {
-            unlink(f->path);
-            p->abytes -= f->bytes;
-            continue;
-        }
-        if (j != i) p->afiles[j] = *f;
-        j++;
+    apkt *n;
+    while ((n = p->ah) && n->end_ms < before) {
+        p->ah = n->next;
+        if (!p->ah) p->at = NULL;
+        p->an--;
+        p->abytes -= n->len;
+        free(n);
     }
-    p->nafiles = j;
 }
 
-static void emit_audio_append(cd_player *p, int closed, int final)
+static void astore_clear(cd_player *p) { astore_trim(p, INT64_MAX); p->a_until = INT64_MIN; }
+
+/* mu held. Deletes the oldest files until `keep` are left. */
+static void afiles_prune(cd_player *p, int keep)
 {
-    char buf[256];
-    cd_jw w;
-    cd_jw_begin(&w, buf, sizeof buf);
-    cd_jw_str(&w, "ev", "audioAppend");
-    cd_jw_int(&w, "fileId", p->afile_id);
-    cd_jw_int(&w, "untilMs", p->afile_until);
-    if (closed) cd_jw_bool(&w, "closed", 1);
-    if (final) cd_jw_bool(&w, "final", 1);
-    pthread_mutex_lock(&p->mu);
-    emit_jw(p, &w, 0);
-    pthread_mutex_unlock(&p->mu);
-    p->afile_emitted = p->afile_until;
+    while (p->nafiles > keep) {
+        unlink(p->afiles[0].path);
+        p->nafiles--;
+        memmove(&p->afiles[0], &p->afiles[1], (size_t)p->nafiles * sizeof p->afiles[0]);
+    }
 }
 
-static void audio_close(cd_player *p, int final)
+/* mu held. The session's own directory; tried again at a cut if it could not be made at open. */
+static int make_sdir(cd_player *p)
 {
-    int i;
-    if (p->afd < 0) return;
-    close(p->afd);
-    p->afd = -1;
-    pthread_mutex_lock(&p->mu);
-    for (i = 0; i < p->nafiles; i++)
-        if (p->afiles[i].id == p->afile_id) { p->afiles[i].open = 0; p->afiles[i].until_ms = p->afile_until; }
-    pthread_mutex_unlock(&p->mu);
-    emit_audio_append(p, 1, final);
-}
-
-static int audio_open(cd_player *p, int64_t start_ms)
-{
-    char buf[1024];
-    cd_jw w;
-    afile *f;
-    pthread_mutex_lock(&p->mu);
-    if (p->wedged) { pthread_mutex_unlock(&p->mu); return -1; } /* abandoned: its files are gone for good */
-    if (p->nafiles >= MAX_AFILES) afiles_cleanup_locked(p, 0);
-    if (p->nafiles >= MAX_AFILES) { pthread_mutex_unlock(&p->mu); return -1; }
-    f = &p->afiles[p->nafiles];
-    memset(f, 0, sizeof *f);
-    f->id = ++p->afile_id;
-    f->open = 1;
-    f->start_ms = f->until_ms = start_ms;
-    snprintf(f->path, sizeof f->path, "%s/a-%d.aac", p->sdir, f->id);
-    p->afd = open(f->path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644);
-    if (p->afd < 0) { pthread_mutex_unlock(&p->mu); cd_log("audio: cannot create file (%s)", strerror(errno)); return -1; }
-    fchmod(p->afd, 0644); /* readable by the car's MediaPlayer (PLAYER_RESEARCH §5.5) */
-    p->nafiles++;
-    p->afile_start = p->afile_until = p->afile_emitted = start_ms;
-    cd_jw_begin(&w, buf, sizeof buf);
-    cd_jw_str(&w, "ev", "audioFile");
-    cd_jw_int(&w, "fileId", f->id);
-    cd_jw_str(&w, "path", f->path);
-    cd_jw_int(&w, "startMs", start_ms);
-    cd_jw_bool(&w, "final", 0);
-    emit_jw(p, &w, 0);
-    pthread_mutex_unlock(&p->mu);
-    return 0;
+    /* process-wide counter: an abandoned player's session dir may still exist (stop_ev) */
+    static int session_counter;
+    if (p->sdir[0]) return 0;
+    if (p->wedged || p->abort) return -1;
+    snprintf(p->sdir, sizeof p->sdir, "%s/s%d-%d", p->cfg.media_dir, (int)getpid(),
+             __atomic_add_fetch(&session_counter, 1, __ATOMIC_RELAXED));
+    if (mkdir(p->sdir, 0711) == 0) {
+        if (chmod(p->sdir, 0711) == 0) return 0;
+        rmdir(p->sdir);
+    }
+    cd_log("audio: cannot create session dir (%s)", strerror(errno));
+    p->sdir[0] = '\0';
+    return -1;
 }
 
 static int write_all(int fd, const uint8_t *b, size_t n)
@@ -400,48 +451,157 @@ static int write_all(int fd, const uint8_t *b, size_t n)
     return 0;
 }
 
-static void audio_packet(cd_player *p, AVPacket *pkt)
+/* demux: one AAC packet read under seek generation `gen` goes into the store. */
+static void audio_packet(cd_player *p, AVPacket *pkt, unsigned gen)
 {
     int64_t ts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
-    int64_t ms, dur;
-    uint8_t hdr[CD_ADTS_HDR];
-    size_t n = 0;
-    int i;
-    if (ts == AV_NOPTS_VALUE || pkt->size <= 0) return;
-    ms = av_rescale_q(ts, p->atb, (AVRational){ 1, 1000 }) - p->base_ms;
-    dur = pkt->duration > 0 ? av_rescale_q(pkt->duration, p->atb, (AVRational){ 1, 1000 }) : 21;
+    int64_t ms, dur, us;
+    size_t n;
+    apkt *a;
+    if (pkt->size <= 0) return;
     if (p->aac_need_check) {
         p->aac_need_check = 0;
         p->aac_framed = cd_adts_is_framed(pkt->data, (size_t)pkt->size);
         if (!p->aac_framed) { fail(p, "unsupported_audio_codec", "aac_config_missing", 0); return; }
     }
-    if (p->audio_skip) {
-        /* Video resync re-reads from an earlier keyframe: these packets are already in the files. */
+    /* Not pkt->duration or codecpar->frame_size: the release FFmpeg has no AAC decoder and leaves them
+     * empty, and then every packet of a 24 or 32 kHz track looked like a hole. */
+    us = cd_aac_packet_us(&p->aac, p->aac_framed, pkt->data, (size_t)pkt->size);
+    if (us <= 0) us = 21333;
+    dur = (us + 500) / 1000;
+    /* For the same reason only the first AAC frame of an MPEG-TS packet (or MKV lace) has a time: the
+     * others follow it. Nothing to go by right after a seek: dropped. */
+    if (ts != AV_NOPTS_VALUE) p->a_next_us = (av_rescale_q(ts, p->atb, (AVRational){ 1, 1000 }) - p->base_ms) * 1000;
+    else if (p->a_next_us == INT64_MIN) return;
+    ms = p->a_next_us / 1000;
+    p->a_next_us += us;
+    if (p->audio_skip_until != INT64_MIN) {
+        /* A video resync re-reads from an earlier keyframe: these packets are in the store already. */
         if (ms + dur / 2 < p->audio_skip_until) return;
-        p->audio_skip = 0;
+        p->audio_skip_until = INT64_MIN;
     }
-    if (p->afd >= 0 && ms - p->afile_start >= p->cfg.audio_chunk_ms) audio_close(p, 0);
-    if (p->afd < 0 && audio_open(p, ms) < 0) {
-        /* Without the audio files the car plays nothing: fail loudly, never play on silently. */
-        fail(p, "internal", "audio_file", 0);
-        return;
-    }
-    if (!p->aac_framed) {
-        if (cd_adts_header(hdr, &p->aac, (size_t)pkt->size) < 0) return; /* oversized frame: skipped */
-        n = sizeof hdr;
-    }
-    if ((n && write_all(p->afd, hdr, n)) || write_all(p->afd, pkt->data, (size_t)pkt->size)) {
-        cd_log("audio: write failed (%s)", strerror(errno));
-        fail(p, "internal", "audio_write", 0);
-        return;
-    }
-    p->afile_until = ms + dur;
+    n = p->aac_framed ? 0 : CD_ADTS_HDR;
+    a = malloc(sizeof *a + n + (size_t)pkt->size);
+    if (!a) { fail(p, "out_of_memory", "audio", 0); return; }
+    if (n && cd_adts_header(a->data, &p->aac, (size_t)pkt->size) < 0) { free(a); return; } /* oversized frame: skipped */
+    memcpy(a->data + n, pkt->data, (size_t)pkt->size);
+    a->next = NULL;
+    a->ms = ms;
+    a->end_ms = ms + dur;
+    a->len = n + (size_t)pkt->size;
     pthread_mutex_lock(&p->mu);
-    for (i = 0; i < p->nafiles; i++)
-        if (p->afiles[i].id == p->afile_id) { p->afiles[i].bytes += n + (size_t)pkt->size; p->afiles[i].until_ms = p->afile_until; }
-    p->abytes += n + (size_t)pkt->size;
+    if (gen != p->seek_gen || p->abort || astore_full(p)) {
+        pthread_mutex_unlock(&p->mu);
+        free(a);
+        return;
+    }
+    if (p->at) p->at->next = a; else p->ah = a;
+    p->at = a;
+    p->an++;
+    p->abytes += a->len;
+    p->a_until = a->end_ms;
     pthread_mutex_unlock(&p->mu);
-    if (p->afile_until - p->afile_emitted >= 1000) emit_audio_append(p, 0, 0);
+}
+
+const char *cd_player_audio_cut(cd_player *p, int ahead_ms, int min_ms, cd_cut *out, const char **detail)
+{
+    apkt *a, *first, *last;
+    uint8_t *buf, *w;
+    unsigned gen;
+    int64_t now, from, off = 0;
+    const char *err = NULL;
+    afile *f;
+    int fd, bad;
+    memset(out, 0, sizeof *out);
+    *detail = NULL;
+    pthread_mutex_lock(&p->mu);
+    if (p->state != CD_ST_PLAYING || p->abort || p->wedged) { err = "bad_state"; goto unlock; }
+    if (p->aidx < 0) { err = "no_audio"; *detail = "none"; goto unlock; }
+    now = cd_now_ms();
+    out->pos_ms = p->clk_media + (now - p->clk_mono);
+    from = out->pos_ms + ahead_ms;
+    for (first = p->ah; first && first->ms < from - 10; first = first->next) {}
+    if (!first || first->ms > from + CUT_LATE_MS) {
+        err = "no_audio";
+        *detail = !first && p->eof ? "end" : "ahead";
+        goto unlock;
+    }
+    /* Up to the newest packet, or to a hole in the sound: MediaPlayer would play on right across a
+     * hole, and everything after it would be heard too early. Differences of a few ms are rounding. */
+    out->bytes = first->len;
+    for (last = first; (a = last->next); last = a) {
+        int64_t d = a->ms - last->end_ms;
+        if (d > 5 || d < -5) off += d;
+        if (off > CUT_HOLE_MS || off < -CUT_HOLE_MS) break;
+        out->bytes += a->len;
+    }
+    out->start_ms = first->ms;
+    out->until_ms = last->end_ms;
+    out->due_mono_ms = now + (first->ms - out->pos_ms);
+    out->final = p->eof && !last->next;
+    if (!out->final && out->until_ms - out->start_ms < min_ms) { err = "short_audio"; goto unlock; }
+    if (make_sdir(p) < 0) { err = "internal"; *detail = "audio_file"; goto unlock; }
+    buf = malloc(out->bytes);
+    if (!buf) { err = "internal"; *detail = "audio_file"; goto unlock; }
+    for (a = first, w = buf;; a = a->next) {
+        memcpy(w, a->data, a->len);
+        w += a->len;
+        if (a == last) break;
+    }
+    gen = p->audio_gen;
+    out->id = ++p->afile_id;
+    snprintf(out->path, sizeof out->path, "%s/a-%d.aac", p->sdir, out->id);
+    afiles_prune(p, MAX_AFILES - 1); /* before the write: gives its space back */
+    pthread_mutex_unlock(&p->mu);
+
+    fd = open(out->path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644);
+    if (fd < 0) {
+        cd_log("audio: cannot create file (%s)", strerror(errno));
+        free(buf);
+        *detail = "audio_file";
+        return "internal";
+    }
+    bad = fchmod(fd, 0644) < 0 /* readable by the car's MediaPlayer (PLAYER_RESEARCH §5.5) */
+        || write_all(fd, buf, out->bytes) < 0;
+    if (bad) cd_log("audio: write failed (%s)", strerror(errno));
+    if (close(fd) < 0) bad = 1;
+    free(buf);
+    if (bad) {
+        unlink(out->path);
+        *detail = "audio_write";
+        return "internal";
+    }
+
+    pthread_mutex_lock(&p->mu);
+    if (gen != p->audio_gen || p->state != CD_ST_PLAYING || p->abort) {
+        unlink(out->path);
+        err = "bad_state";
+        *detail = "stale";
+        goto unlock;
+    }
+    f = &p->afiles[p->nafiles++];
+    memset(f, 0, sizeof *f);
+    f->id = out->id;
+    f->start_ms = out->start_ms;
+    f->until_ms = out->until_ms;
+    f->bytes = out->bytes;
+    f->clk.last_elapsed = -1;
+    memcpy(f->path, out->path, sizeof f->path);
+unlock:
+    pthread_mutex_unlock(&p->mu);
+    return err;
+}
+
+const char *cd_player_rebuffer(cd_player *p, int *applied)
+{
+    const char *err = NULL;
+    *applied = 0;
+    pthread_mutex_lock(&p->mu);
+    if (p->state != CD_ST_PLAYING || p->abort) err = "bad_state";
+    else if (!p->eof && !q_full(p) && buffered_ms(p) < start_need_ms(p)) /* a full queue would end Buffering at once */
+        *applied = sess_event(p, CD_EV_UNDERRUN, "audio_low") >= 0;
+    pthread_mutex_unlock(&p->mu);
+    return err;
 }
 
 /* ------------------------------------------------------------------------------------------ */
@@ -564,8 +724,7 @@ static int hw_fallback_locked(cd_player *p)
         p->seek_target = clock_pos(p);
         p->seek_resync = 1;
     }
-    p->seek_gen++;
-    pthread_cond_broadcast(&p->cv);
+    bump_gen_locked(p);
     return 0;
 }
 
@@ -611,6 +770,7 @@ static void *vout_main(void *arg)
                 pthread_mutex_unlock(&p->mu);
                 cd_vdec_flush(p->dec);
                 pthread_mutex_lock(&p->mu);
+                if (my_gen != p->seek_gen) continue; /* a newer seek came meanwhile: this one is void */
             }
             if (!p->video_on) {
                 show_now = 0;
@@ -728,6 +888,7 @@ static void *vout_main(void *arg)
             show(p, fr, f_ms);
             av_frame_unref(fr);
             have = 0;
+            if (my_gen != p->seek_gen) continue; /* a newer seek came while the frame was written: not done yet */
             show_now = 0;
             resyncing = 0;
             if (p->state == CD_ST_SEEKING) { clock_set(p, target >= 0 ? target : f_ms); sess_event(p, CD_EV_SEEK_DONE, "seek"); }
@@ -800,33 +961,72 @@ static const char *codec_name(enum AVCodecID id)
     return n ? n : "unknown";
 }
 
-static void emit_info(cd_player *p)
+/* The track's name from the container, cleaned: MKV / MP4 title, else an MP4 handler name that says something. */
+static size_t track_title(const AVStream *s, char *buf, size_t cap)
 {
-    char buf[EV_BUF]; /* not static: an abandoned player's demux thread may run at the same time */
-    char tmp[512];
+    const AVDictionaryEntry *e = av_dict_get(s->metadata, "title", NULL, 0);
+    size_t n = cd_title_clean(buf, cap, e ? e->value : NULL);
+    if (n) return n;
+    e = av_dict_get(s->metadata, "handler_name", NULL, 0);
+    n = cd_title_clean(buf, cap, e ? e->value : NULL);
+    if (n && cd_handler_is_title(buf)) return n;
+    buf[0] = '\0';
+    return 0;
+}
+
+/* open {audioLangs}: the stream to play, or -1 */
+static int pick_audio(cd_player *p)
+{
+    cd_track t[CD_TRACKS_MAX];
+    int at[CD_TRACKS_MAX], n = 0, k;
+    unsigned i;
+    for (i = 0; i < p->fmt->nb_streams && n < CD_TRACKS_MAX; i++) {
+        const AVStream *s = p->fmt->streams[i];
+        const AVDictionaryEntry *lang;
+        char title[512];
+        cd_aac_cfg aac;
+        const char *why;
+        if (s->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) continue;
+        lang = av_dict_get(s->metadata, "language", NULL, 0);
+        track_title(s, title, sizeof title);
+        t[n].lang = cd_lang_code(lang ? lang->value : NULL);
+        t[n].kind = s->disposition & (AV_DISPOSITION_COMMENT | AV_DISPOSITION_VISUAL_IMPAIRED) ? CD_TK_EXTRA : cd_title_kind(title);
+        t[n].playable = 0;
+        if (s->codecpar->codec_id == AV_CODEC_ID_AAC)
+            t[n].playable = cd_aac_parse_asc(s->codecpar->extradata, (size_t)s->codecpar->extradata_size, &aac, &why) == 0
+                            || strcmp(why, "aac_config_missing") == 0 ? 2 : 1;
+        at[n++] = (int)i;
+    }
+    k = cd_track_pick(t, n, p->langs, p->nlangs);
+    return k < 0 ? -1 : at[k];
+}
+
+/* title_max: longest track title in bytes, 0 none. Returns 0 when the event does not fit into buf. */
+static int build_info(cd_player *p, cd_jw *w, char *buf, size_t cap, size_t title_max)
+{
+    char tmp[512], title[CD_TITLE_MAX + 1];
     cd_caps caps;
-    cd_jw w;
     unsigned i;
     const AVCodecParameters *vp = p->fmt->streams[p->vidx]->codecpar;
     AVRational fr = p->fmt->streams[p->vidx]->avg_frame_rate;
     const char *prof = avcodec_profile_name(vp->codec_id, vp->profile);
     int first = 1;
     cd_vdec_caps_now(p->cfg.caps, &caps);
-    cd_jw_begin(&w, buf, sizeof buf);
-    cd_jw_str(&w, "ev", "info");
+    cd_jw_begin(w, buf, cap);
+    cd_jw_str(w, "ev", "info");
     /* unknown duration (-1: no container duration): leave the key out (PLAYER_CLIENT.md: optional, ≥ 0) */
-    if (p->duration_ms >= 0) cd_jw_int(&w, "durationMs", p->duration_ms);
+    if (p->duration_ms >= 0) cd_jw_int(w, "durationMs", p->duration_ms);
     {
         char cont[32];
         snprintf(cont, sizeof cont, "%s", p->fmt->iformat->name);
         cont[strcspn(cont, ",")] = '\0';
-        cd_jw_str(&w, "container", cont);
+        cd_jw_str(w, "container", cont);
     }
-    cd_jw_raw(&w, "video", ""); /* key only; the nested object is built by hand below */
-    cd_jw_append(&w, "{\"codec\":");
-    cd_jw_append_quoted(&w, codec_name(vp->codec_id));
-    cd_jw_append(&w, ",\"profile\":");
-    cd_jw_append_quoted(&w, prof ? prof : "");
+    cd_jw_raw(w, "video", ""); /* key only; the nested object is built by hand below */
+    cd_jw_append(w, "{\"codec\":");
+    cd_jw_append_quoted(w, codec_name(vp->codec_id));
+    cd_jw_append(w, ",\"profile\":");
+    cd_jw_append_quoted(w, prof ? prof : "");
     {
         /* the decoder the session will try first (flags.degraded tells if it fell back to sw) */
         cd_dec_kind k = vp->codec_id == AV_CODEC_ID_H264 ? caps.h264
@@ -834,26 +1034,41 @@ static void emit_info(cd_player *p)
         snprintf(tmp, sizeof tmp, ",\"w\":%d,\"h\":%d,\"fps\":%.3f,\"decoder\":\"%s\",\"pixfmt\":", vp->width, vp->height,
                  fr.den ? (double)fr.num / fr.den : 0.0, cd_dec_kind_name(k));
     }
-    cd_jw_append(&w, tmp);
-    cd_jw_append_quoted(&w, vp->format >= 0 ? av_get_pix_fmt_name((enum AVPixelFormat)vp->format) : "");
-    cd_jw_append(&w, "},\"audio\":[");
-    for (i = 0; i < p->fmt->nb_streams; i++) {
+    cd_jw_append(w, tmp);
+    cd_jw_append_quoted(w, vp->format >= 0 ? av_get_pix_fmt_name((enum AVPixelFormat)vp->format) : "");
+    cd_jw_append(w, "},\"audio\":[");
+    for (i = 0; i < p->fmt->nb_streams && i < CD_TRACKS_MAX; i++) { /* a higher index breaks the UI contract: the whole event would be lost */
         const AVStream *s = p->fmt->streams[i];
         const AVDictionaryEntry *lang;
         if (s->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) continue;
         lang = av_dict_get(s->metadata, "language", NULL, 0);
         snprintf(tmp, sizeof tmp, "%s{\"index\":%u,\"codec\":", first ? "" : ",", i);
-        cd_jw_append(&w, tmp);
-        cd_jw_append_quoted(&w, codec_name(s->codecpar->codec_id));
+        cd_jw_append(w, tmp);
+        cd_jw_append_quoted(w, codec_name(s->codecpar->codec_id));
         snprintf(tmp, sizeof tmp, ",\"channels\":%d,\"default\":%s,\"selected\":%s,\"lang\":",
                  s->codecpar->ch_layout.nb_channels, (s->disposition & AV_DISPOSITION_DEFAULT) ? "true" : "false",
                  (int)i == p->aidx ? "true" : "false");
-        cd_jw_append(&w, tmp);
-        cd_jw_append_quoted(&w, lang && strlen(lang->value) <= 8 ? lang->value : "");
-        cd_jw_append(&w, "}");
+        cd_jw_append(w, tmp);
+        cd_jw_append_quoted(w, lang && strlen(lang->value) <= 8 ? lang->value : "");
+        if (title_max && track_title(s, title, title_max + 1)) {
+            cd_jw_append(w, ",\"title\":");
+            cd_jw_append_quoted(w, title);
+        }
+        cd_jw_append(w, "}");
         first = 0;
     }
-    cd_jw_append(&w, "],\"subs\":[]");
+    /* subs: the player shows none, and the UI offers a subtitle button for any entry */
+    cd_jw_append(w, "],\"subs\":[]");
+    return !w->overflow && w->len + 3 <= cap; /* emit_jw closes it with "}\n" */
+}
+
+static void emit_info(cd_player *p)
+{
+    char buf[EV_BUF]; /* not static: an abandoned player's demux thread may run at the same time */
+    cd_jw w;
+    /* too many tracks with long titles: shorter titles, then none; the tracks always stay */
+    if (!build_info(p, &w, buf, sizeof buf, CD_TITLE_MAX) && !build_info(p, &w, buf, sizeof buf, CD_TITLE_MAX / 3))
+        build_info(p, &w, buf, sizeof buf, 0);
     pthread_mutex_lock(&p->mu);
     emit_jw(p, &w, 0);
     pthread_mutex_unlock(&p->mu);
@@ -885,7 +1100,7 @@ static int resolve(cd_player *p)
 {
     const char *code, *why;
     unsigned i;
-    int r, nth = 0, first_audio = -1, req_audio = -1;
+    int r, nth = 0, first_audio = -1, first_aac = 0, req_audio = -1;
     uint8_t *buf;
     AVCodecParameters *vp;
     cd_source_opts so;
@@ -950,17 +1165,22 @@ static int resolve(cd_player *p)
         p->frame_dur_ms = (fr.num > 0 && fr.den > 0) ? (int64_t)(1000.0 * fr.den / fr.num + 0.5) : 40;
         if (p->frame_dur_ms < 5 || p->frame_dur_ms > 200) p->frame_dur_ms = 40;
     }
-    /* Audio track choice: requested n-th audio stream, else the first AAC one. */
+    /* Audio track choice: the requested n-th audio stream, else by audioLangs, else the first AAC one. */
     p->aidx = -1;
     for (i = 0; i < p->fmt->nb_streams; i++) {
         AVCodecParameters *ap = p->fmt->streams[i]->codecpar;
         if (ap->codec_type != AVMEDIA_TYPE_AUDIO) continue;
-        if (first_audio < 0) first_audio = (int)i;
+        /* for the refusal: with audioLangs a commentary may be AAC and still not be taken */
+        if (first_audio < 0 || (first_aac && ap->codec_id != AV_CODEC_ID_AAC)) {
+            first_audio = (int)i;
+            first_aac = ap->codec_id == AV_CODEC_ID_AAC;
+        }
         if (p->audio_track_req >= 0 && nth == p->audio_track_req) req_audio = (int)i;
         if (p->audio_track_req < 0 && p->aidx < 0 && ap->codec_id == AV_CODEC_ID_AAC) p->aidx = (int)i;
         nth++;
     }
     if (p->audio_track_req >= 0) p->aidx = req_audio;
+    else if (p->nlangs >= 0) p->aidx = pick_audio(p);
     emit_info(p); /* before any codec refusal, so the UI can list the tracks */
     /* H.264 always (hw or sw); HEVC only when the probe found a hardware path or --sw-hevc is set
      * (ADR-0003 HEVC gate) and is still usable. The caps are the same ones hello/status report to Core. */
@@ -1013,16 +1233,9 @@ static int connect_session(cd_player *p)
         return -1;
     }
     if (p->aidx >= 0) {
-        /* process-wide counter: an abandoned player's session dir may still exist (stop_ev) */
-        static int session_counter;
-        snprintf(p->sdir, sizeof p->sdir, "%s/s%d-%d", p->cfg.media_dir, (int)getpid(),
-                 __atomic_add_fetch(&session_counter, 1, __ATOMIC_RELAXED));
-        if (mkdir(p->sdir, 0711) < 0 || chmod(p->sdir, 0711) < 0) {
-            cd_log("audio: cannot create session dir (%s)", strerror(errno));
-            p->sdir[0] = '\0';
-            fail(p, "internal", "media_dir", 0);
-            return -1;
-        }
+        pthread_mutex_lock(&p->mu);
+        make_sdir(p); /* on failure the film plays without sound: audioCut reports internal/audio_file */
+        pthread_mutex_unlock(&p->mu);
     }
     if (p->start_ms > 0) {
         int64_t ts = (p->start_ms + p->base_ms) * 1000;
@@ -1058,9 +1271,9 @@ static void *demux_main(void *arg)
         pthread_mutex_lock(&p->mu);
         for (;;) {
             if (p->abort || p->state == CD_ST_ERROR) break;
-            afiles_cleanup_locked(p, 0);
+            astore_trim(p, play_pos(p) - p->cfg.audio_keep_behind_ms);
             if (my_gen != p->seek_gen) break;
-            if (p->eof || q_full(p) || p->abytes >= (size_t)p->cfg.audio_max_bytes) {
+            if (p->eof || demux_full(p)) {
                 check_buffered(p);
                 timedwait_ms(p, 100);
                 continue;
@@ -1070,29 +1283,18 @@ static void *demux_main(void *arg)
         if (p->abort || p->state == CD_ST_ERROR) { pthread_mutex_unlock(&p->mu); break; }
         if (my_gen != p->seek_gen) {
             int64_t ts;
-            int resync = p->seek_resync;
             my_gen = p->seek_gen;
             ts = (p->seek_target + p->base_ms) * 1000;
             q_flush(p);
             p->vconsumed = 0;
             p->eof = 0;
+            /* A user seek has emptied the store (INT64_MIN: take every packet). A video resync re-reads
+             * from the keyframe before the position: skip the sound that is stored already. */
+            p->audio_skip_until = p->a_until;
+            p->a_next_us = INT64_MIN;
             pthread_mutex_unlock(&p->mu);
             if (av_seek_frame(p->fmt, -1, ts, AVSEEK_FLAG_BACKWARD) < 0)
                 avformat_seek_file(p->fmt, -1, INT64_MIN, ts, ts, 0);
-            if (resync) {
-                /* Video resync: re-read video from the keyframe before the position; audio goes on
-                 * in the current file, packets already written are skipped. */
-                p->audio_skip = 1;
-                p->audio_skip_until = p->afile_until;
-                continue;
-            }
-            /* Audio restarts in a new file at the first packet after the seek point. */
-            p->audio_skip = 0;
-            audio_close(p, 0);
-            p->afile_until = INT64_MIN;
-            pthread_mutex_lock(&p->mu);
-            afiles_cleanup_locked(p, 1);
-            pthread_mutex_unlock(&p->mu);
             continue;
         }
         pthread_mutex_unlock(&p->mu);
@@ -1110,7 +1312,6 @@ static void *demux_main(void *arg)
             check_buffered(p);
             pthread_cond_broadcast(&p->cv);
             pthread_mutex_unlock(&p->mu);
-            if (my_gen == p->seek_gen) audio_close(p, 1);
             continue;
         }
         if (pkt->stream_index == p->vidx) {
@@ -1141,14 +1342,13 @@ static void *demux_main(void *arg)
             pthread_cond_broadcast(&p->cv);
             pthread_mutex_unlock(&p->mu);
         } else if (pkt->stream_index == p->aidx) {
-            audio_packet(p, pkt);
+            audio_packet(p, pkt, my_gen);
             av_packet_unref(pkt);
         } else {
             av_packet_unref(pkt);
         }
     }
 out:
-    if (p->afd >= 0) { close(p->afd); p->afd = -1; } /* a stuck vout must not keep the file's blocks */
     av_packet_free(&pkt);
     return NULL;
 }
@@ -1171,7 +1371,8 @@ cd_player *cd_player_new(const cd_config *cfg, cd_emit_fn emit, void *ud)
     pthread_cond_init(&p->cv, &ca);
     pthread_condattr_destroy(&ca);
     p->state = CD_ST_IDLE;
-    p->afd = -1;
+    p->vq_cap = (size_t)cfg->vq_max_bytes;
+    p->a_until = INT64_MIN;
     p->mgvf.fd = -1;
     p->q_last_end = -1;
     p->last_shown_ms = -1;
@@ -1196,10 +1397,9 @@ static void teardown(cd_player *p)
     cd_source_close(&p->src);
     cd_mgvf_close(&p->mgvf);
     p->mgvf_ready = 0;
-    if (p->afd >= 0) { close(p->afd); p->afd = -1; }
     pthread_mutex_lock(&p->mu);
-    afiles_cleanup_locked(p, 1);
-    p->abytes = 0;
+    astore_clear(p);
+    afiles_prune(p, 0);
     if (p->sdir[0]) { rmdir(p->sdir); p->sdir[0] = '\0'; }
     cd_wipe(p->url, sizeof p->url);
     cd_wipe(p->user, sizeof p->user);
@@ -1282,7 +1482,9 @@ static const char *stop_ev(cd_player *p, cd_event ev, const char *reason)
                 p->muted = 1;
                 /* the stuck thread may never end: give back now what is safe to free under the lock */
                 q_flush(p);
-                if (p->nafiles > 0) { afiles_cleanup_locked(p, 1); rmdir(p->sdir); }
+                astore_clear(p);
+                afiles_prune(p, 0);
+                if (p->sdir[0]) { rmdir(p->sdir); p->sdir[0] = '\0'; }
                 pthread_mutex_unlock(&p->mu);
                 return NULL;
             }
@@ -1304,8 +1506,35 @@ static const char *stop_ev(cd_player *p, cd_event ev, const char *reason)
 
 const char *cd_player_stop(cd_player *p, const char *reason) { return stop_ev(p, CD_EV_STOP, reason); }
 
+/* Control thread, mu not held: the queue's byte cap follows the free memory of the machine. Memory
+ * that cannot be read counts as short. */
+static void check_memory(cd_player *p)
+{
+    long kb = -1;
+    int low = 0;
+    size_t cap = (size_t)p->cfg.vq_max_bytes;
+    p->mem_checked = cd_now_ms();
+    if (p->cfg.low_mem_mb > 0) {
+        char line[128];
+        FILE *f = fopen(p->cfg.meminfo_path, "re");
+        while (f && fgets(line, sizeof line, f))
+            if (sscanf(line, "MemAvailable: %ld", &kb) == 1) break;
+        if (f) fclose(f);
+        low = kb < (long)p->cfg.low_mem_mb * 1024;
+    }
+    if (low && cap > (size_t)p->cfg.low_mem_bytes) cap = (size_t)p->cfg.low_mem_bytes;
+    pthread_mutex_lock(&p->mu);
+    if (cap != p->vq_cap) {
+        cd_log("memory: %ld MB available, video queue cap now %zu KiB", kb < 0 ? -1 : kb / 1024, cap / 1024);
+        p->vq_cap = cap;
+        pthread_cond_broadcast(&p->cv);
+    }
+    pthread_mutex_unlock(&p->mu);
+}
+
 const char *cd_player_open(cd_player *p, const cd_open_args *a)
 {
+    check_memory(p);
     if (cd_player_state(p) != CD_ST_IDLE) cd_player_stop(p, "open");
     pthread_mutex_lock(&p->mu);
     if (p->wedged) { pthread_mutex_unlock(&p->mu); return "wedged"; }
@@ -1318,6 +1547,8 @@ const char *cd_player_open(cd_player *p, const cd_open_args *a)
     p->autoplay = a->autoplay;
     p->intent_play = a->autoplay;
     p->audio_track_req = a->audio_track;
+    p->nlangs = a->nlangs;
+    memcpy(p->langs, a->langs, sizeof p->langs);
     p->first_buffered = 0;
     p->video_on = 0; /* every session starts with video off (ARCHITECTURE §7.7) */
     p->video_epoch++;
@@ -1326,8 +1557,11 @@ const char *cd_player_open(cd_player *p, const cd_open_args *a)
     p->seek_target = -1;
     p->seek_resync = 0;
     p->vconsumed = 0;
-    p->audio_skip = 0;
-    p->afile_until = INT64_MIN;
+    p->audio_skip_until = p->a_until = p->a_next_us = INT64_MIN;
+    p->clk_nofile.last_elapsed = -1;
+    p->clk_nofile.back_ms = p->clk_nofile.fwd_ms = 0;
+    memset(p->clock_why, 0, sizeof p->clock_why);
+    p->clock_back_ms = 0;
     p->eof = 0;
     p->q_last_end = -1;
     p->clk_run = 0;
@@ -1379,14 +1613,21 @@ const char *cd_player_seek(cd_player *p, int64_t ms, int relative)
 {
     int64_t target;
     pthread_mutex_lock(&p->mu);
-    target = relative ? clock_pos(p) + ms : ms;
+    target = relative ? play_pos(p) + ms : ms; /* quick presses add up: not from the old place while Seeking */
     if (target < 0) target = 0;
     if (p->duration_ms > 0 && target > p->duration_ms) target = p->duration_ms;
     if (sess_event(p, CD_EV_SEEK, "seek") == CD_TR_INVALID) { pthread_mutex_unlock(&p->mu); return "bad_state"; }
     p->seek_target = target;
     p->seek_resync = 0;
-    p->seek_gen++;
-    pthread_cond_broadcast(&p->cv);
+    /* The sound of the old position is void now. The newest file stays on disk until the next cut or
+     * stop (MediaPlayer may still read it), but its clock ticks are ignored. */
+    p->audio_gen++;
+    astore_clear(p);
+    afiles_prune(p, 1);
+    if (p->nafiles) p->afiles[0].stale = 1;
+    p->clk_nofile.last_elapsed = -1;
+    p->clk_nofile.back_ms = p->clk_nofile.fwd_ms = 0;
+    bump_gen_locked(p);
     pthread_mutex_unlock(&p->mu);
     return NULL;
 }
@@ -1406,7 +1647,7 @@ void cd_player_video(cd_player *p, int on)
             case CD_ST_RECONNECTING: case CD_ST_SUSPENDED:
                 p->seek_target = clock_pos(p);
                 p->seek_resync = 1;
-                p->seek_gen++;
+                bump_gen_locked(p);
                 break;
             default: /* Seeking: the pending seek shows its frame; Ended/Error/Idle: nothing to show */
                 break;
@@ -1418,33 +1659,55 @@ void cd_player_video(cd_player *p, int on)
     pthread_mutex_unlock(&p->mu);
 }
 
-int cd_player_clock(cd_player *p, int64_t elapsed_ms, int64_t mono_ms, long long file_id)
+void cd_player_clock(cd_player *p, int64_t elapsed_ms, int64_t mono_ms, long long file_id, cd_clock_res *res)
 {
-    /* Audio master (ADR-0004, docs/PLAYER.md §5): the UI forwards MediaPlayer currentItemTime.
-     * With fileId the time is inside that ADTS file: media = file startMs + elapsed. A tick for a
-     * file that is gone (deleted on seek: an old MediaPlayer tick racing a seek) is ignored.
-     * Re-anchor when the extrapolated audio position drifts more than 120 ms from ours.
-     * monoMs must be CLOCK_MONOTONIC (ms) read when the tick was taken: a tick from the future
-     * (another clock, e.g. Date.now()) or older than CD_CLOCK_MAX_AGE_MS (another origin, or stuck
-     * in a queue) would move the master clock by an arbitrary amount, so it is ignored. */
-    int applied = 0;
-    int64_t now = cd_now_ms();
+    /* The player's own clock is the timeline; a MediaPlayer reading may only correct it within limits
+     * (docs/PLAYER.md §5). A stopped MediaPlayer keeps answering with the same currentItemTime: such
+     * a reading, stamped with a fresh monoMs, pulled the picture back once a second on the car (0.1.3).
+     * monoMs must be CLOCK_MONOTONIC (ms) at the moment elapsedMs was true. */
+    int64_t now, d = 0;
+    clkrec *c = NULL;
+    int why = -1, i;
+    memset(res, 0, sizeof *res);
     pthread_mutex_lock(&p->mu);
-    if (p->state == CD_ST_PLAYING && mono_ms <= now + CD_CLOCK_MAX_AHEAD_MS && now - mono_ms <= CD_CLOCK_MAX_AGE_MS) {
+    now = cd_now_ms();
+    if (p->state != CD_ST_PLAYING || p->abort) why = CK_STATE;
+    else if (mono_ms > now + CD_CLOCK_MAX_AHEAD_MS || now - mono_ms > CD_CLOCK_MAX_AGE_MS) why = CK_TIME;
+    else {
         int64_t base = 0;
-        int known = file_id < 0, i;
-        for (i = 0; !known && i < p->nafiles; i++)
-            if (p->afiles[i].id == file_id) { known = 1; base = p->afiles[i].start_ms; }
-        if (known) {
-            int64_t audio_pos = base + elapsed_ms + (now - mono_ms), d = audio_pos - clock_pos(p);
-            applied = 1;
-            p->clock_ticks++;
-            if (d > 120 || d < -120) { clock_set(p, audio_pos); pthread_cond_broadcast(&p->cv); }
+        if (file_id < 0) c = &p->clk_nofile;
+        for (i = 0; !c && i < p->nafiles; i++)
+            if (p->afiles[i].id == file_id && !p->afiles[i].stale) { c = &p->afiles[i].clk; base = p->afiles[i].start_ms; }
+        if (!c) why = CK_FILE;
+        else {
+            d = base + elapsed_ms + (now - mono_ms) - (p->clk_media + (now - p->clk_mono));
+            res->has_drift = 1;
+            res->drift_ms = d;
+            if (elapsed_ms <= c->last_elapsed) why = CK_REPEAT;
+            else {
+                c->last_elapsed = elapsed_ms;
+                if (d > CD_CLOCK_MAX_STEP_MS || d < -CD_CLOCK_MAX_STEP_MS) why = CK_FAR;
+                else if (d < -CD_CLOCK_DEAD_MS && c->back_ms - d > CD_CLOCK_MAX_BACK_MS) why = CK_BUDGET;
+                else if (d > CD_CLOCK_DEAD_MS && c->fwd_ms + d > CD_CLOCK_MAX_FWD_MS) why = CK_BUDGET;
+            }
         }
     }
-    if (!applied) p->clock_ignored++;
+    if (why >= 0) {
+        p->clock_ignored++;
+        p->clock_why[why]++;
+        res->why = CK_NAMES[why];
+    } else {
+        res->applied = 1;
+        p->clock_ticks++;
+        if (d > CD_CLOCK_DEAD_MS || d < -CD_CLOCK_DEAD_MS) {
+            if (d < 0) { c->back_ms -= d; p->clock_back_ms -= d; }
+            else c->fwd_ms += d;
+            p->clk_media += (now - p->clk_mono) + d;
+            p->clk_mono = now;
+            pthread_cond_broadcast(&p->cv);
+        }
+    }
     pthread_mutex_unlock(&p->mu);
-    return applied;
 }
 
 void cd_player_audio_player(cd_player *p, const char *state)
@@ -1473,7 +1736,9 @@ cd_state cd_player_state(cd_player *p)
 void cd_player_status(cd_player *p, char *out, size_t cap)
 {
     cd_jw w;
-    char tmp[256];
+    char tmp[384];
+    size_t fbytes = 0;
+    int i;
     pthread_mutex_lock(&p->mu);
     cd_jw_begin(&w, out, cap);
     cd_jw_str(&w, "state", cd_state_name(p->state));
@@ -1483,10 +1748,12 @@ void cd_player_status(cd_player *p, char *out, size_t cap)
     cd_jw_bool(&w, "videoOn", p->video_on);
     cd_jw_bool(&w, "intentPlay", p->intent_play);
     flags_json(p, &w);
-    snprintf(tmp, sizeof tmp, "{\"pkts\":%d,\"bytes\":%zu,\"ms\":%lld,\"eof\":%s}", p->qn, p->qbytes,
-             (long long)(p->qh ? p->q_last_end - p->qh->pts_ms : 0), p->eof ? "true" : "false");
+    snprintf(tmp, sizeof tmp, "{\"pkts\":%d,\"bytes\":%zu,\"ms\":%lld,\"eof\":%s,\"capBytes\":%zu}", p->qn, p->qbytes,
+             (long long)(p->qh ? p->q_last_end - p->qh->pts_ms : 0), p->eof ? "true" : "false", p->vq_cap);
     cd_jw_raw(&w, "queue", tmp);
-    snprintf(tmp, sizeof tmp, "{\"files\":%d,\"bytes\":%zu}", p->nafiles, p->abytes);
+    for (i = 0; i < p->nafiles; i++) fbytes += p->afiles[i].bytes;
+    snprintf(tmp, sizeof tmp, "{\"files\":%d,\"bytes\":%zu,\"storeMs\":%lld,\"storeBytes\":%zu,\"leadMs\":%lld}", p->nafiles,
+             fbytes, (long long)(p->ah ? p->at->end_ms - p->ah->ms : 0), p->abytes, (long long)audio_lead_ms(p));
     cd_jw_raw(&w, "audio", tmp);
     snprintf(tmp, sizeof tmp, "{\"decoded\":%llu,\"shown\":%llu,\"dropped\":%llu,\"decodeErrors\":%llu,\"lastShownMs\":%lld}",
              (unsigned long long)p->decoded, (unsigned long long)p->shown, (unsigned long long)p->dropped,
@@ -1498,8 +1765,13 @@ void cd_player_status(cd_player *p, char *out, size_t cap)
     if (p->degraded && p->degraded_reason) cd_jw_str(&w, "degradedReason", p->degraded_reason);
     else cd_jw_null(&w, "degradedReason");
     if (p->audio_player[0]) cd_jw_str(&w, "audioPlayer", p->audio_player); else cd_jw_null(&w, "audioPlayer");
-    snprintf(tmp, sizeof tmp, "{\"applied\":%llu,\"ignored\":%llu}", (unsigned long long)p->clock_ticks,
-             (unsigned long long)p->clock_ignored);
+    {
+        int n = snprintf(tmp, sizeof tmp, "{\"applied\":%llu,\"ignored\":%llu", (unsigned long long)p->clock_ticks,
+                         (unsigned long long)p->clock_ignored);
+        for (i = 0; i < CK__COUNT; i++)
+            n += snprintf(tmp + n, sizeof tmp - (size_t)n, ",\"%s\":%llu", CK_NAMES[i], (unsigned long long)p->clock_why[i]);
+        snprintf(tmp + n, sizeof tmp - (size_t)n, ",\"backMs\":%lld}", (long long)p->clock_back_ms);
+    }
     cd_jw_raw(&w, "clock", tmp);
     cd_jw_int(&w, "offsetMs", p->offset_ms);
     /* drop the trailing newline: the caller embeds this object */
@@ -1533,11 +1805,10 @@ static void progress_locked(cd_player *p)
             since = __atomic_load_n(&p->net.wait_since, __ATOMIC_RELAXED);
             waited = since ? now - since : 0;
         } else if (p->state == CD_ST_BUFFERING) {
-            int64_t need = p->cfg.start_ms;
-            if (need > p->cfg.vq_max_ms * 3 / 4) need = p->cfg.vq_max_ms * 3 / 4;
+            int64_t need = start_need_ms(p);
             stage = "buffering";
             waited = p->buffering_since ? now - p->buffering_since : 0;
-            pct = need > 0 ? (int)(buffered_ms(p) * 100 / need) : 99;
+            pct = need > 0 ? (int)(lead_ms(p) * 100 / need) : 99;
             if (pct > 99) pct = 99;
             if (pct < 0) pct = 0;
         }
@@ -1557,7 +1828,9 @@ static void progress_locked(cd_player *p)
 void cd_player_tick(cd_player *p, int suspend_timeout_ms)
 {
     int timeout = 0;
+    if (cd_player_state(p) != CD_ST_IDLE && cd_now_ms() - p->mem_checked >= 5000) check_memory(p);
     pthread_mutex_lock(&p->mu);
+    check_buffered(p); /* the soft start rule must also work while the demuxer waits for the network */
     progress_locked(p);
     if ((p->state == CD_ST_RESOLVING || p->state == CD_ST_CONNECTING) && !p->abort
         && cd_now_ms() - p->opened_at >= (int64_t)p->cfg.open_timeout_ms + 15000) {

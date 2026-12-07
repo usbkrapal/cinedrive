@@ -36,6 +36,8 @@ The 0.1.1 error path also lost the cause: `provider_errors.fromTransport` kept o
    name", the system resolver is tried once (1.5 s). TLS `servername` stays the URL host;
    `ecdhCurve: 'auto'` (Node 8 otherwise offers only P-256; tested on 8.9.4 and 8.16.2 in Docker).
 2. No fixed public resolver or DNS-over-HTTPS fallback (would be a preset host, ADR-0007 spirit).
+   Exception since [ADR-0031](0031-tmdb-official-host-and-dns.md): the TMDB hosts, when the user turns on
+   «Другой DNS для TMDB».
 3. Errors keep a plain cause code (`/^[A-Z0-9_]{1,40}$/`) plus `tls`/`dns` flags from transport to
    ProviderError to the contract: `settings.test` status `dns`, `cause`, `clockSuspect`; error code
    `dns`; `net.state` `reason/cause/cached/clockSuspect`; `diag.status.net` details; `diag.net`.

@@ -3,7 +3,8 @@
 // E2E only: starts the REAL Core (services/cinedrive-core/main.js, CINEDRIVE_PLATFORM=emu) and a player
 // (the REAL cinedrive-playerd binary when `playerBin` is given, else the FAKE dev/fake_player.js) as child
 // processes with sockets in `dir`. Core trusts the run's self-signed TMDB mock certificate through
-// NODE_EXTRA_CA_CERTS (a Node option; Core's code is unchanged). Logs go to <dir>/core.log, player.log.
+// NODE_EXTRA_CA_CERTS (a Node option; Core's code is unchanged). Core asks TMDB only at its official hosts
+// (ADR-0031), so Core starts with dev/tmdb_mock_preload.js, which sends those requests to the mock. Logs go to <dir>/core.log, player.log.
 const cp = require('child_process'), fs = require('fs'), path = require('path'), net = require('net');
 
 const ROOT = path.resolve(__dirname, '..', '..');
@@ -24,7 +25,7 @@ function waitSocket(p, ms) {
 }
 
 /**
- * @param {{dir: string, certFile: string, playerBin?: string, nodeBin?: string, hw?: string, shmDir?: string, tmdbKey?: string}} o
+ * @param {{dir: string, certFile: string, tmdbOrigin: string, playerBin?: string, nodeBin?: string, hw?: string, shmDir?: string, tmdbKey?: string}} o
  *   tmdbKey: the FIXTURE TMDB key handed to Core as CINEDRIVE_TMDB_KEY (stands in for the built-in key, ADR-0026)
  *   shmDir: where the FAKE player writes its MGVF file (the emulator reads <repo>/.dev/shm); default <dir>/shm
  * @returns {Promise<{paths: object, env: object, startCore: Function, stopCore: Function, stop: Function, kind: string}>}
@@ -61,11 +62,11 @@ async function startStack(o) {
     const coreEnv = Object.assign({}, process.env, {
         CINEDRIVE_PLATFORM: 'emu', CINEDRIVE_STATE_DIR: p.state, CINEDRIVE_CORE_SOCK: p.core,
         CINEDRIVE_PLAYER_CTL_SOCK: p.ctl, CINEDRIVE_LOG_LEVEL: 'DEBUG', NODE_EXTRA_CA_CERTS: o.certFile,
-        CINEDRIVE_TMDB_KEY: o.tmdbKey || ''
+        CINEDRIVE_TMDB_KEY: o.tmdbKey || '', CINEDRIVE_DEV_TMDB_MOCK: o.tmdbOrigin
     });
     async function startCore() {
         try { if (fs.lstatSync(p.core).isSocket()) fs.unlinkSync(p.core); } catch (e) { /* none */ }
-        kids.core = spawnLogged(node, [path.join(ROOT, 'services', 'cinedrive-core', 'main.js')], coreEnv, p.coreLog);
+        kids.core = spawnLogged(node, ['-r', path.join(ROOT, 'dev', 'tmdb_mock_preload.js'), path.join(ROOT, 'services', 'cinedrive-core', 'main.js')], coreEnv, p.coreLog);
         await waitSocket(p.core);
     }
     function stopCore() {

@@ -19,13 +19,17 @@ const T = require('./core_api_types');
 const S = require('./core_api_settings');
 
 const PROTO = 1;                    // major: a mismatch closes the connection (error "proto")
-const API_VERSION = '1.2.0';        // semver of this table; minor = additive (new methods/fields)
+const API_VERSION = '1.3.0';        // semver of this table; minor = additive (new methods/fields)
 // 1.1: settings.test status `dns` + cause/clockSuspect, error code `dns`, net.state cached/reason/
 // cause/clockSuspect, diag.status net details + runtime, diag.net (docs/CORE_API.md §2.1, §9)
 // 1.2: error reports (ADR-0028): report.preview / report.send / report.pending, event
 // report.changed, diag.status reportRelay / reportsPending (docs/CORE_API.md §9.2);
 // diag.status player version / hw / lastPrepare / lastPlayerError (docs/CORE_API.md §12)
-const CAPS = ['settings', 'catalog', 'image', 'sources', 'playback', 'library', 'diag', 'cancel', 'report', 'api/1.0', 'api/1.1', 'api/1.2'];
+// 1.3 (ADR-0031): settings tmdb.apiBase / tmdb.imageBase removed, tmdb.dns added; which DNS TMDB uses in
+// settings.test (dns), diag.status (net.tmdbDns) and diag.net (dns.source, dns.quad9Cause); library.continue.list up to 50
+// 1.3: catalog.discover genreMatch / yearFrom / yearTo / minVotes / originCountry / releasedOnly,
+// setting catalog.filter (section «Фильтр», docs/CORE_API.md §5)
+const CAPS = ['settings', 'catalog', 'image', 'sources', 'playback', 'library', 'diag', 'cancel', 'report', 'api/1.0', 'api/1.1', 'api/1.2', 'api/1.3'];
 
 const LIMITS = {
     maxLineBytes: 65536,            // ARCHITECTURE §4.1: a longer line closes the connection
@@ -79,6 +83,8 @@ const IMAGE_SIZES = ['w92', 'w154', 'w185', 'w300', 'w342', 'w500', 'w780', 'w12
 const NET_STATE = { type: 'enum', values: ['unknown', 'ok', 'offline', 'degraded'] };
 const TEST_STATUS = { type: 'enum', values: ['ok', 'auth', 'unreachable', 'timeout', 'tls', 'dns', 'rate_limited', 'bad_response', 'not_configured', 'not_found'] };
 const CAUSE = { type: 'string', max: 40, pattern: /^[A-Z0-9_]{1,40}$/ };     // ENOTFOUND, CERT_NOT_YET_VALID, ... never a URL
+const DNS_USED = ['lease', 'system', 'quad9_doh', 'quad9_plain'];
+const TMDB_DNS = obj({ mode: { type: 'enum', values: ['auto', 'quad9'] }, used: opt({ type: 'enum', values: DNS_USED }), cause: opt(CAUSE) });   // cause: why Quad9 failed
 const NET_REASON = { type: 'enum', values: ['dns', 'tls', 'unreachable', 'timeout', 'rate_limited', 'upstream'] };
 const RELAY_STATE = { type: 'enum', values: ['configured', 'none'] };
 const REPORT_ID = { type: 'string', max: 16, pattern: /^[0-9a-f]{16}$/ };
@@ -156,6 +162,7 @@ const METHODS = {
             version: opt(T.text(64)),          // e.g. TorrServer version string, parser flavour
             detail: opt(T.text(200)),          // never a URL, key or body; the cause code when nothing more specific
             cause: opt(CAUSE),                 // 1.1: low-level code of a failure (ENOTFOUND, EAI_AGAIN, CERT_HAS_EXPIRED, ...)
+            dns: opt(TMDB_DNS),                // 1.3, kind tmdb: which DNS was used
             clockSuspect: opt({ type: 'bool' }) // 1.1: a certificate date error while the clock is behind this build
         }),
         timeoutMs: 20000
@@ -212,13 +219,19 @@ const METHODS = {
         reply: obj({ tmdbType: T.MEDIA_TYPE, genres: arr(T.GENRE, 64) })
     },
     'catalog.discover': {
-        summary: 'filtered list (genres, year, rating, sort) – TMDB discover',
+        summary: 'filtered list (genres, years, rating, votes, country, language, sort) – TMDB discover',
         args: {
             tmdbType: T.MEDIA_TYPE, page: Object.assign({ default: 1 }, T.PAGE),
             genreIds: opt(arr({ type: 'int', min: 1, max: 2147483647 }, 8)),
             year: opt(T.YEAR), minRating: opt(T.RATING),
             sortBy: { type: 'enum', values: ['popularity', 'rating', 'release', 'votes'], default: 'popularity' },
-            originalLanguage: opt({ type: 'string', max: 8, pattern: /^[a-z]{2,3}$/ })
+            originalLanguage: opt({ type: 'string', max: 8, pattern: /^[a-z]{2,3}$/ }),
+            // 1.3 (all optional; combinations: discoverProblem)
+            genreMatch: opt({ type: 'enum', values: ['all', 'any'] }),          // absent = all
+            yearFrom: opt(T.YEAR), yearTo: opt(T.YEAR),                           // inclusive; not together with year
+            minVotes: opt({ type: 'int', min: 0, max: 100000 }),
+            originCountry: opt(T.COUNTRY),
+            releasedOnly: opt({ type: 'bool' })                                   // nothing dated after today
         },
         reply: T.PAGE_REPLY,
         timeoutMs: 15000
@@ -270,7 +283,8 @@ const METHODS = {
             item: T.ITEM,                                 // what is being played (progress/history key)
             title: opt(T.text(512)),                      // for the player's display/logs (no URL)
             startMs: opt(T.MS),                           // absent = Core's stored progress if player.resume
-            consentKeyedLink: { type: 'bool', default: false }
+            consentKeyedLink: { type: 'bool', default: false },
+            release: opt(T.RELEASE)                       // 0.1.5: from an earlier reply; with fileIndex it stands in for a sourceId Core no longer knows
         },
         reply: obj({
             status: { type: 'enum', values: ['ready', 'choose_file'] },
@@ -278,6 +292,8 @@ const METHODS = {
             expiresInMs: opt({ type: 'int', min: 0, max: 600000 }),
             startMs: opt(T.MS),
             file: opt(T.FILE),
+            release: opt(T.RELEASE),                      // 0.1.5, status ready: give it back to open the same file again
+            relayRun: opt(T.RUN_ID),                      // 0.1.5, status ready: the bytes come through Core's relay and end with this run of Core
             files: opt(arr(T.FILE, 500))                  // status choose_file
         }),
         events: ['playback.progress'],
@@ -326,8 +342,8 @@ const METHODS = {
     },
     'library.continue.list': {
         summary: 'history entries not finished (posMs ≥ 30 s and not watched), newest first',
-        args: { limit: { type: 'int', min: 1, max: 40, default: 20 } },
-        reply: obj({ items: arr(HISTORY_ENTRY, 40) })
+        args: { limit: { type: 'int', min: 1, max: 50, default: 20 } },
+        reply: obj({ items: arr(HISTORY_ENTRY, 50) })
     },
 
     // --- misc
@@ -336,6 +352,7 @@ const METHODS = {
         args: EMPTY,
         reply: obj({
             ok: { type: 'bool' }, version: T.text(64), proto: { type: 'int', min: 1, max: 1000 }, api: T.text(16),
+            runId: opt(T.RUN_ID),                          // 0.1.5
             uptimeS: { type: 'int', min: 0, max: 4294967295 }, platform: { type: 'enum', values: ['mgu', 'emu', 'fake'] },
             net: obj({
                 state: NET_STATE, tmdb: NET_STATE,
@@ -343,6 +360,7 @@ const METHODS = {
                 cached: opt({ type: 'bool' }), reason: opt(NET_REASON), cause: opt(CAUSE), clockSuspect: opt({ type: 'bool' }),
                 lease: opt({ type: 'bool' }), dnsServers: opt({ type: 'int', min: 0, max: 8 }),
                 dnsSource: opt({ type: 'enum', values: ['lease', 'system'] }), leaseUpdated: opt(T.text(40)),
+                tmdbDns: opt(TMDB_DNS),        // 1.3
                 dnsError: opt(obj({ cause: CAUSE, at: T.EPOCH_MS })),
                 errors: opt(obj({ tmdb: opt(SERVICE_ERROR), images: opt(SERVICE_ERROR), parser: opt(SERVICE_ERROR), torrserver: opt(SERVICE_ERROR) })),
                 clock: opt(T.text(40)), clockBehind: opt({ type: 'bool' }), buildFloor: opt(T.text(10))
@@ -360,12 +378,12 @@ const METHODS = {
         })
     },
     'diag.net': {
-        summary: '1.1: resolve the TMDB API host like every request (uplink lease or system) and make one HTTPS request without a key',
+        summary: '1.1: resolve the TMDB API host like every TMDB request (uplink lease, system or Quad9) and make one HTTPS request without a key',
         args: { target: { type: 'enum', values: ['tmdb'], default: 'tmdb' } },
         reply: obj({
             target: { type: 'enum', values: ['tmdb'] },
-            dns: obj({ ok: { type: 'bool' }, ms: { type: 'int', min: 0, max: 600000 }, source: { type: 'enum', values: ['lease', 'system', 'literal'] },
-                addresses: { type: 'int', min: 0, max: 64 }, cause: opt(CAUSE) }),
+            dns: obj({ ok: { type: 'bool' }, ms: { type: 'int', min: 0, max: 600000 }, source: { type: 'enum', values: DNS_USED.concat('literal') },
+                addresses: { type: 'int', min: 0, max: 64 }, cause: opt(CAUSE), quad9Cause: opt(CAUSE) }),
             https: obj({ ok: { type: 'bool' }, ms: { type: 'int', min: 0, max: 600000 }, status: opt({ type: 'int', min: 100, max: 599 }),
                 cause: opt(CAUSE), tls: opt({ type: 'bool' }) }),
             clockSuspect: opt({ type: 'bool' })
@@ -520,6 +538,16 @@ function fitsLine(o) {
     return Buffer.byteLength(JSON.stringify(o), 'utf8') + 1 <= LIMITS.maxLineBytes;
 }
 
+/**
+ * catalog.discover arguments that are fine one by one but not together (Core and the FAKE Core both ask).
+ * @returns {string} '' or the bad_args detail "field: reason"
+ */
+function discoverProblem(a) {
+    if (a.year !== undefined && (a.yearFrom !== undefined || a.yearTo !== undefined)) return 'year: not together with yearFrom / yearTo';
+    if (a.yearFrom !== undefined && a.yearTo !== undefined && a.yearFrom > a.yearTo) return 'yearFrom: after yearTo';
+    return '';
+}
+
 /** ipc_server command table skeleton: {name: {schema, timeoutMs}}; Core adds `handle`. */
 function serverSchemas() {
     const out = {};
@@ -539,5 +567,5 @@ module.exports = {
     IMAGE_SIZES: IMAGE_SIZES, CONSENT_VERSION: S.CONSENT_VERSION, SETTINGS: S.SETTINGS,
     settings: S, types: T,
     validateArgs: validateArgs, validateReply: validateReply, validateEvent: validateEvent,
-    strictify: strictify, fitsLine: fitsLine, serverSchemas: serverSchemas, clientTimeoutMs: clientTimeoutMs
+    strictify: strictify, fitsLine: fitsLine, discoverProblem: discoverProblem, serverSchemas: serverSchemas, clientTimeoutMs: clientTimeoutMs
 };

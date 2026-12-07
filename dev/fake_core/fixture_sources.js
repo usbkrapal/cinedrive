@@ -7,6 +7,7 @@
 
 const crypto = require('crypto');
 const { rng } = require('./fixture_catalog');
+const { detectDubbing } = require('../../packages/providers/common/dubbing');
 
 const VARIANTS = [
     { res: '1080p', src: 'WEB-DL', v: 'h264', a: ['aac'], ch: 2, hdr: null, gb: 2.1 },
@@ -22,7 +23,8 @@ const VARIANTS = [
     { res: null, src: null, v: null, a: [], ch: null, hdr: null, gb: null },
     { res: '1080p', src: 'WEB-DL', v: 'h264', a: ['aac'], ch: 6, hdr: null, gb: 3.0, keyed: true }
 ];
-const VOICES = ['Fake Dub Studio', 'Fixture Voices', 'Original'];
+// what the FIXTURE titles say about their sound, per variant (read by the real detector)
+const SOUND = ['Dub (Rus) + Original (Eng)', 'MVO (Rus)', 'Dub (Rus)', 'Dub (Rus)', '', 'Original (Eng) + Sub (Rus)', 'AVO (Rus)', 'DVO (Rus)', 'Original (Eng)', '', '', 'Dub (Ukr)'];
 
 function sid(parts) { return 'fk' + crypto.createHash('sha1').update(parts.join('|')).digest('hex').slice(0, 30); }
 
@@ -49,6 +51,7 @@ function verdict(s, prefs) {
     else if (s.seeders !== null && s.seeders < 3) add('low_seeders', 'minus', null, -20);
     if (s.size === null) add('size_unknown', 'info', null, 0);
     else if (s.size > 30 * 1073741824) { add('size_huge', 'minus', null, -20); worse('warn'); }
+    if (prefs.audioLang !== 'any' && s.dub) { const ok = prefs.audioLang === 'original' ? s.dub.original : s.dub.langs.indexOf(prefs.audioLang || 'ru') >= 0; add(ok ? 'lang_match' : s.dub.langs.length ? 'lang_other' : 'lang_unknown', ok ? 'plus' : 'info', null, ok ? 40 : 0); }
     if (s._keyed) add('keyed_link', 'info', null, 0);
     score += Math.min(50, Math.floor((s.seeders || 0) / 4));
     return { level: level, score: Math.max(-1000, Math.min(1000, score)), reasons: reasons.slice(0, 16) };
@@ -74,14 +77,15 @@ function sourcesFor(media, want, parsers, prefs) {
             const size = v.gb === null ? null : Math.round(v.gb * (pack ? 8 : 1) * 1073741824);
             const view = {
                 sourceId: sid([p.entryId, media.tmdbType, media.tmdbId, want.season || 0, want.episode || 0, vi]),
-                providerId: p.entryId, title: name, tracker: 'fixture-tracker-' + (1 + (vi + pi) % 3),
+                providerId: p.entryId, title: name + (SOUND[vi] ? ' | ' + SOUND[vi] : ''), tracker: 'fixture-tracker-' + (1 + (vi + pi) % 3),
                 size: size, sizeText: size === null ? undefined : (size / 1073741824).toFixed(1) + ' GB',
                 seeders: seeders, leechers: Math.floor(r() * 50), publishDate: (2015 + vi % 10) + '-0' + (1 + vi % 9) + '-12',
                 quality: { resolution: v.res, source: v.src, hdr: v.hdr, is3d: false },
-                vcodec: v.v, acodec: v.a.slice(), audioChannels: v.ch, languages: vi % 4 === 0 ? ['en'] : ['ru', 'en'],
-                voices: vi % 2 ? [VOICES[vi % VOICES.length]] : [], season: isTv ? [season] : [],
+                vcodec: v.v, acodec: v.a.slice(), audioChannels: v.ch, languages: [],
+                voices: [], season: isTv ? [season] : [],
                 episode: isTv && !pack ? String(want.episode || 1) : undefined, rank: 0
             };
+            view.dub = detectDubbing({ title: view.title });
             view._keyed = !!v.keyed;
             view.verdict = verdict(view, prefs);
             delete view._keyed;

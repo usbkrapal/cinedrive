@@ -28,7 +28,8 @@ describe('core: settings (unit)', () => {
         assert.deepStrictEqual(v['tmdb.key'], { set: false });
         assert.deepStrictEqual(v.parsers, []);
         assert.deepStrictEqual(v.torrservers, []);
-        assert.strictEqual(v['tmdb.apiBase'], '');
+        assert.ok(!('tmdb.apiBase' in v) && !('tmdb.imageBase' in v));
+        assert.strictEqual(v['tmdb.dns'], 'auto');
         assert.strictEqual(v['playback.drivingMode'], 'pause');
         assert.strictEqual(v['playback.vimArmed'], false);
         assert.ok(!('playback.vimConsent' in v));
@@ -197,6 +198,7 @@ describe('core: settings (unit)', () => {
         assert.throws(() => s.set(p('http://192.0.2.5:9117/#frag')), e => e.ipcCode === 'bad_args');
         assert.throws(() => s.set(p('http://user:pw@192.0.2.5/')), e => e.ipcCode === 'bad_args');
         assert.throws(() => s.set({ 'tmdb.apiBase': 'http://insecure.invalid/3' }), e => e.ipcCode === 'bad_args');
+        assert.throws(() => s.set({ 'tmdb.apiBase': 'https://secure.invalid/3' }), e => e.ipcCode === 'bad_args' && /unknown setting/.test(e.ipcDetail));
         assert.ok(JSON.stringify(s.publicView()).indexOf('FIXTURE_SECRET_123') < 0);
         s.set(p('http://192.0.2.5:9117/'));
         assert.strictEqual(s.parsers()[0].url, 'http://192.0.2.5:9117/');
@@ -439,7 +441,7 @@ describe('core: service over core.sock', () => {
         assert.strictEqual(h.ok, true);
         assert.strictEqual(h.version, '0.1.0-test');
         assert.strictEqual(h.proto, 1);
-        assert.strictEqual(h.api, '1.2.0');
+        assert.strictEqual(h.api, '1.3.0');
         assert.strictEqual(h.platform, 'emu');
         assert.strictEqual(h.net.tmdb, 'unknown');
         assert.strictEqual(h.net.cached, false);
@@ -451,6 +453,7 @@ describe('core: service over core.sock', () => {
         assert.strictEqual(h.runtime.node, process.version);
         assert.ok(client.hello.caps.indexOf('api/1.1') >= 0);
         assert.ok(client.hello.caps.indexOf('api/1.2') >= 0 && client.hello.caps.indexOf('report') >= 0);
+        assert.ok(client.hello.caps.indexOf('api/1.3') >= 0);
         assert.strictEqual(h.reportRelay, 'none');
         assert.strictEqual(h.reportsPending, 0);
         assert.strictEqual(h.player.ctl, 'down');

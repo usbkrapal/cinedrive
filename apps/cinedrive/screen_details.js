@@ -4,8 +4,7 @@
 //   Movie: backdrop, poster, meta, overview, Смотреть (from the start) / Продолжить (saved position) /
 //          Источники (the picker) / В закладки, cast row, similar row.
 //   Series: the same plus a season selector and the season's episodes (catalog.season, 40 at a time)
-//          with saved progress; an episode press starts it (best source, ADR: autoplay picks the first
-//          source the Source Selection Engine rates "ok", else the picker opens).
+//          with saved progress; an episode press opens its list of sources, and the episode goes on from its saved place.
 const ui = require('../../packages/ui');
 const kit = require('./screen_kit');
 const U = require('./screen_util');
@@ -24,7 +23,7 @@ function detailsScreen(app, args) {
                 m.season = d.lastEpisode ? d.lastEpisode.season : (regular[0] || d.seasons[0]).season;
                 loadSeason(0);
             }
-            if (args.autoWatch && !m.autoDone) { m.autoDone = true; app.timers.setTimeout(() => watch(false), 0); }
+            if (args.autoWatch && !m.autoDone) { m.autoDone = true; app.timers.setTimeout(() => watch(true), 0); }
         } });
     }
     function loadSeason(offset) {
@@ -55,6 +54,8 @@ function detailsScreen(app, args) {
     });
     U.listen(app, scr, 'core', s => { if (s === 'up' && m.d.status !== 'ok') load(); });
 
+    /** Watched for a while and not to the end: «Продолжить», and an episode picked in the list goes on there. */
+    const goesOn = p => !!p && p.posMs >= 30000 && !p.watched;
     function meta(d) {
         const a = [];
         if (d.year) a.push(String(d.year));
@@ -80,7 +81,9 @@ function detailsScreen(app, args) {
         const d = m.d.data;
         app.open('sources', { item: item, title: d.title, year: d.year, posterPath: posterOf(d), autoplay: autoplay, resume: resume, details: d });
     }
-    function watch(resume, ep) { const d = m.d.data; if (d) openSources(playItem(d, ep), true, !!resume); }
+    // Owner decision (0.1.4): Смотреть, Продолжить and an episode open the list of sources and start nothing,
+    // because the dubbing language of an automatic pick is unknown. Only the next episode starts by itself.
+    function watch(resume, ep) { const d = m.d.data; if (d) openSources(playItem(d, ep), false, !!resume); }
     scr.watch = watch;
 
     function toggleBookmark() {
@@ -124,7 +127,7 @@ function detailsScreen(app, args) {
         const btns = ui.Row({ key: 'det:buttons', gap: t.space(2), focusScope: 'det:buttons' });
         const prog = d.tmdbType === 'movie' ? d.progress : d.lastEpisode;
         btns.add(ui.Button({ key: 'det:watch', label: app.t('details.watch'), variant: 'primary', onPress: () => watch(false) }, t));
-        if (prog && prog.posMs >= 30000 && !prog.watched) {
+        if (goesOn(prog)) {
             const label = d.tmdbType === 'movie' ? app.t('details.continue', { time: app.fmt.time(prog.posMs) }) : app.t('details.continueEp', { s: prog.season, e: prog.episode });
             btns.add(ui.Button({ key: 'det:continue', label: label, variant: 'secondary', onPress: () => watch(true) }, t));
         }
@@ -148,7 +151,7 @@ function detailsScreen(app, args) {
         else if (m.eps.status === 'error') list.add(kit.choiceRow(ctx, 'det:eps:retry', kit.errorText(app, m.eps.error), app.t('common.retry'), () => loadSeason(0)));
         const barW = 240;
         m.eps.list.forEach(ep => {
-            const b = ui.Button({ key: 'det:ep' + ep.episode, variant: 'secondary', radius: t.radius.md, justify: 'spaceBetween', padding: [t.space(1), t.space(3)], gap: t.space(3), onPress: () => watch(false, ep) }, t);
+            const b = ui.Button({ key: 'det:ep' + ep.episode, variant: 'secondary', radius: t.radius.md, justify: 'spaceBetween', padding: [t.space(1), t.space(3)], gap: t.space(3), onPress: () => watch(goesOn(ep.progress), ep) }, t);
             const left = ui.Column({ key: 'det:ep' + ep.episode + ':l', gap: 2 });
             left.add(ui.Text({ key: 'det:ep' + ep.episode + ':name', text: app.t('details.episode', { n: ep.episode, name: ep.name }), style: t.type.body, color: t.colors.text, width: kit.mainWidth(ctx) - 2 * t.space(4) - barW - t.space(12) }));
             const info = [];
@@ -169,10 +172,12 @@ function detailsScreen(app, args) {
     scr.build = function (ctx) {
         const t = ctx.theme, st = m.d;
         if (!st.data) {
+            scr.initialFocus = st.status === 'error' ? 'det:retry' : 'det:watch';
             if (st.status === 'error') return kit.frame(ctx, kit.sectionOf(ctx, scr), kit.messageBox(ctx, 'det:msg', args.card ? args.card.title : app.t('home.rowError'), kit.errorText(app, st.error), [{ key: 'det:retry', label: app.t('common.retry'), onPress: () => load() }, { key: 'det:back', label: app.t('common.back'), onPress: () => app.host.back('button') }]));
             return kit.frame(ctx, kit.sectionOf(ctx, scr), kit.messageBox(ctx, 'det:msg', args.card ? args.card.title : app.t('common.loading'), app.t('common.loading'), [{ key: 'det:back', label: app.t('common.back'), onPress: () => app.host.back('button') }]));
         }
         const d = st.data;
+        scr.initialFocus = goesOn(d.tmdbType === 'movie' ? d.progress : d.lastEpisode) ? 'det:continue' : 'det:watch';
         const pg = kit.page(ctx, 'det:page', { gap: t.space(2) });
         pg.add(kit.header(ctx, 'det:hdr', null));
         pg.add(top(ctx, d));
@@ -201,9 +206,11 @@ function personScreen(app, args) {
         const t = ctx.theme, st = m.p;
         if (!st.data) {
             const err = st.status === 'error';
+            scr.initialFocus = err ? 'person:retry' : null;
             return kit.frame(ctx, kit.sectionOf(ctx, scr), kit.messageBox(ctx, 'person:msg', args.name || '', err ? kit.errorText(app, st.error) : app.t('common.loading'),
                 [err ? { key: 'person:retry', label: app.t('common.retry'), onPress: load } : null, { key: 'person:back', label: app.t('common.back'), onPress: () => app.host.back('button') }].filter(Boolean)));
         }
+        scr.initialFocus = null;
         const p = st.data, pg = kit.page(ctx, 'person:page', { gap: t.space(2) });
         pg.add(kit.header(ctx, 'person:hdr', null));
         const head = ui.Row({ key: 'person:head', gap: t.space(4), align: 'start' });

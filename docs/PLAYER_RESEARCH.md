@@ -125,7 +125,8 @@ native receiver that can also play film sound to a SmartX ALSA sink.
 Takeaways:
 
 1. An OAP app (no root) can own the AudioManager connection and drive the MediaPlayer itself.
-2. A growing ADTS file works with BMW's MediaPlayer, with a known periodic-reopen gap.
+2. A growing ADTS file works only up to the length it had when it was opened; it must be reopened before that end
+   (a short gap). 0.1.3 did not do that and froze on the car; since 0.1.4 we open finished files (ADR-0004 revision 2).
 3. h264bsd-in-WASM is only usable for Baseline, low resolution. It cannot play typical torrent H.264
    High profile (INFERRED: torrent encodes are overwhelmingly High profile; h264bsd has no CABAC/B-frame
    High-profile support per its "Baseline only" comment).

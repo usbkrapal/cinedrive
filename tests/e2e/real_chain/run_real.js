@@ -97,7 +97,7 @@ async function main() {
             if (!/^\/api\/v2\.0\/indexers\/[^/]+\/results$/.test(ctx.path)) return false;
             const key = ctx.query.apikey !== undefined ? ctx.query.apikey : ctx.query.passkey;
             if (key !== KEYS.jackett) { res.writeHead(401); res.end(); return true; }
-            // a parser takes a moment (and the run must be able to press «Выбрать вручную» before autoplay)
+            // a parser takes a moment
             setTimeout(() => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ Results: results, Indexers: [] })); }, 1200);
             return true;
         } });
@@ -131,15 +131,14 @@ async function main() {
         const coreSock = path.join(dir, 'core.sock');
         const coreLog = path.join(o.out, 'core.log');
         const out = fs.openSync(coreLog, 'a');
-        core = cp.spawn(o.nodeBin, [path.join(ROOT, 'services', 'cinedrive-core', 'main.js')], {
+        core = cp.spawn(o.nodeBin, ['-r', path.join(ROOT, 'dev', 'tmdb_mock_preload.js'), path.join(ROOT, 'services', 'cinedrive-core', 'main.js')], {
             env: Object.assign({}, process.env, { CINEDRIVE_PLATFORM: 'emu', CINEDRIVE_STATE_DIR: st, CINEDRIVE_CORE_SOCK: coreSock,
-                CINEDRIVE_PLAYER_CTL_SOCK: proxyPath, CINEDRIVE_LOG_LEVEL: 'DEBUG', NODE_EXTRA_CA_CERTS: caFile, CINEDRIVE_TMDB_KEY: KEYS.tmdb }),
+                CINEDRIVE_PLAYER_CTL_SOCK: proxyPath, CINEDRIVE_LOG_LEVEL: 'DEBUG', NODE_EXTRA_CA_CERTS: caFile, CINEDRIVE_TMDB_KEY: KEYS.tmdb, CINEDRIVE_DEV_TMDB_MOCK: servers.tmdbOrigin }),
             stdio: ['ignore', out, out]
         });
         fs.closeSync(out);
         await waitSocket(coreSock, 30000);
         admin = await connectCore({ path: coreSock, version: 'real-chain' });
-        await admin.call('settings.set', { values: { 'tmdb.apiBase': servers.tmdbApiBase, 'tmdb.imageBase': servers.tmdbImageBase } });
         if (o.phase !== 'full') {
             // the wizard is covered by the full phase; here only playback matters
             await admin.call('settings.set', { values: { 'ui.language': 'ru',
@@ -235,11 +234,24 @@ async function main() {
             const decode = { shownFps: rate('shown'), decodedFps: rate('decoded'), droppedPerS: rate('dropped'), frames: s2.frames, decoder: s2.decoder, bufferedMs: s2.bufferedMs, error: s2.error };
             return { pressToPlayingMs: t0 ? tPlaying - t0 : undefined, posFrom: p0, posNow: pl.model.posMs, durationMs: pl.model.durationMs, mgvf: fi, decode: decode };
         }
-        async function autoplay(label) {
+        /** Since 0.1.4 «Смотреть» / «Продолжить» only list the sources: wait for the list, check that nothing starts. */
+        async function listOnly(button) {
+            const n0 = prepares.length;
+            u.press(button);
+            await u.until(() => u.top().id === 'sources', 20000, 'sources');
+            assert.ok(!u.find('src:manual'), 'no «Выбрать вручную»: nothing is about to start by itself');
+            await u.until(() => u.top().model.status === 'done' && u.keys(/^src:\d+$/).length > 0, 30000, 'source rows');
+            await wait(1000); await u.settle(2);
+            assert.strictEqual(u.top().id, 'sources', 'still the list 1 s after the search');
+            assert.strictEqual(prepares.length, n0, 'no playback.prepare without a press');
+        }
+        /** «Смотреть», then the first source of the list, as a viewer. */
+        async function watchFirst(label) {
             await toDetails();
+            await listOnly('det:watch');
             const t0 = Date.now(), n0 = prepares.length;
-            u.press('det:watch');
-            await u.until(() => prepares.length > n0, 30000, 'autoplay started a playback.prepare');
+            u.press('src:0');
+            await u.until(() => prepares.length > n0, 30000, 'the press started a playback.prepare');
             const tp = await toPlayer(null);
             const tl = timeline();
             const file = prepares[prepares.length - 1].file;
@@ -252,10 +264,7 @@ async function main() {
         async function manual(label, relId, fileName, before) {
             await toDetails();
             const rel = manifest.releases.filter(r => r.id === relId)[0];
-            u.press('det:watch');
-            await u.until(() => u.top().id === 'sources' && u.find('src:manual'), 20000, 'sources with «Выбрать вручную»');
-            u.press('src:manual');
-            await u.until(() => u.top().id === 'sources' && u.top().model.status === 'done' && u.keys(/^src:\d+$/).length > 0, 30000, 'source rows');
+            await listOnly('det:watch');
             const top = u.top();
             const s = Array.from(top.model.byId.values()).filter(x => x.title === rel.title)[0];
             assert.ok(s, 'release ' + relId + ' in the list');
@@ -345,8 +354,8 @@ async function main() {
                 return { screen: u.top().id, title: u.find('det:title').props.text };
             });
             let first = null;
-            await step('«Смотреть» (autoplay): add -> metadata -> preload from the REAL swarm -> session.open -> Playing, frame, position', async () => {
-                first = await autoplay('autoplay_1');
+            await step('«Смотреть», the first source: add -> metadata -> preload from the REAL swarm -> session.open -> Playing, frame, position', async () => {
+                first = await watchFirst('first_1');
                 return first;
             });
             const pl = () => u.top();
@@ -385,8 +394,10 @@ async function main() {
             await step('resume from the saved position («Продолжить» on Details)', async () => {
                 await toDetails();
                 await u.until(() => u.find('det:continue'), 15000, '«Продолжить»');
-                const t0 = Date.now();
-                u.press('det:continue');
+                await listOnly('det:continue');
+                const t0 = Date.now(), n0 = prepares.length;
+                u.press('src:0');
+                await u.until(() => prepares.length > n0, 30000, 'the press started a playback.prepare');
                 const tp = await toPlayer(null);
                 const tl = timeline();
                 await u.until(() => tp.pl.model.state === 'Playing' && tp.pl.model.posMs > 0, 90000, 'Playing');
@@ -396,7 +407,7 @@ async function main() {
                 plays.push({ label: 'resume', timeline: tl, play: chk });
                 return { saved: saved, resumedAt: at, timeline: tl, play: chk };
             });
-            await step('seek near the end (MP4 with moov at the end if autoplay chose it) -> Ended', async () => {
+            await step('seek near the end (MP4 with moov at the end if the first source is A) -> Ended', async () => {
                 const p = pl(), dur = p.model.durationMs;
                 assert.ok(dur > 30000, 'duration ' + dur);
                 const at = await seekTo(p, dur - 12000);
@@ -405,12 +416,12 @@ async function main() {
             });
             await step('repeat open twice in a row («Смотреть», Back, «Смотреть», Back)', async () => {
                 await back();
-                const a = await autoplay('repeat_1'); await back();
-                const b = await autoplay('repeat_2'); await back();
+                const a = await watchFirst('repeat_1'); await back();
+                const b = await watchFirst('repeat_2'); await back();
                 return { first: a.timeline, second: b.timeline, firstPressToPlayingMs: a.play.pressToPlayingMs, secondPressToPlayingMs: b.play.pressToPlayingMs };
             });
             const doneRel = {};
-            await step('manual path: «Выбрать вручную» -> MKV release (B)', async () => { const r = await manual('manual_B_mkv', 'B'); doneRel.B = 1; await back(); return r; });
+            await step('«Смотреть» -> MKV release (B)', async () => { const r = await manual('manual_B_mkv', 'B'); doneRel.B = 1; await back(); return r; });
             await step('manual path: two-file release (C) -> file picker -> Part 2 (smaller than the preload size: no stall wait)', async () => {
                 const r = await manual('manual_C_part2', 'C', 'Part.2');
                 await back();
@@ -431,7 +442,7 @@ async function main() {
         if (o.phase === 'https') {
             const pl = () => u.top();
             await step('https TorrServer (address by IP, no login, like the car): «Смотреть» plays through Core\'s relay', async () => {
-                const r = await autoplay('https_autoplay');
+                const r = await watchFirst('https_first');
                 const d = await admin.call('diag.status', {});
                 assert.strictEqual(d.player.lastPrepare.code, 'ok');
                 assert.strictEqual(d.player.lastPrepare.relay, true, 'lastPrepare.relay');
@@ -511,7 +522,7 @@ async function main() {
         await step('quick re-open: Back from a playing session and «Смотреть» at once (stop + session.open race)', async () => {
             const a = await manual('quick_reopen_1', 'B');
             u.host.back('e2e'); u.host.back('e2e');               // player, sources: straight to Details, no settling
-            const b = await autoplay('quick_reopen_2');
+            const b = await watchFirst('quick_reopen_2');
             await back();
             return { first: a.timeline.sessionOpen, second: b.timeline, secondPressToPlayingMs: b.play.pressToPlayingMs };
         });
@@ -522,10 +533,7 @@ async function main() {
                 await toDetails();
                 const rel = manifest.releases.filter(r => r.id === 'A')[0];
                 if (!viaPrepare) { proxy.dropClient(); await wait(300); }
-                u.press('det:watch');
-                await u.until(() => u.top().id === 'sources' && u.find('src:manual'), 20000, 'sources');
-                u.press('src:manual');
-                await u.until(() => u.top().id === 'sources' && u.top().model.status === 'done' && u.keys(/^src:\d+$/).length > 0, 30000, 'rows');
+                await listOnly('det:watch');
                 if (viaPrepare) { proxy.dropClient(); await wait(300); }
                 proxy.state.delayOpenReplyMs = delay;
                 const top = u.top(), n0 = prepares.length;
@@ -550,7 +558,7 @@ async function main() {
         } else {
             await step('three «Смотреть» in a row on the slow player', async () => {
                 const r = [];
-                for (let i = 1; i <= 3; i++) { const x = await autoplay('slow_repeat_' + i); r.push({ timeline: x.timeline, pressToPlayingMs: x.play.pressToPlayingMs, meanY: x.play.mgvf.meanY }); await back(); }
+                for (let i = 1; i <= 3; i++) { const x = await watchFirst('slow_repeat_' + i); r.push({ timeline: x.timeline, pressToPlayingMs: x.play.pressToPlayingMs, meanY: x.play.mgvf.meanY }); await back(); }
                 return { runs: r };
             });
         }
@@ -590,5 +598,7 @@ async function main() {
     process.exitCode = failed ? 1 : 0;
     setTimeout(() => process.exit(process.exitCode), 500).unref();
 }
+
+module.exports = { parserResults: parserResults };      // car_film.js
 
 if (require.main === module) main().catch(e => { console.error(e); process.exit(1); });

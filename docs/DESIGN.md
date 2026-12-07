@@ -74,10 +74,11 @@ Medium constraints that shape every rule (MGU_COMPATIBILITY.md §4):
 
 - No text engine: text comes from Inter atlases baked at 24, 30, 40 and 56 px (`tools/bake_fonts.js`). Any
   character outside the baked set draws a box; `apps/cinedrive/test/glyph_coverage.test.js` fails then.
-- No icon font and no vector paths: icons would be pictures in the 24 MiB picture budget. The UI is text
-  first; marks such as «●/○» are baked glyphs, not an icon system.
-- Retained scene, one frame per change, no compositor effects (no blur, no shadows, no gradients). Depth is
-  done with surface steps and the scrim.
+- No icon font. The UI is text first; only the player has icons, drawn for this project with renderer ops (LINE,
+  ARC, QUAD, RRECT; `apps/cinedrive/player_icons.js`): no picture budget, no room in the shared glyph texture; marks such as «●/○» are baked glyphs, not an icon system.
+- Retained scene, one frame per change, no compositor effects (no blur, no shadows). Depth is done with
+  surface steps and the scrim; only the player, whose controls stand on the film, has two light gradients and dark
+  edges made of plain ops (§6).
 - 1920x720 screen; our layer is the app area the renderer reports (on the emulator 108,82 1790x638).
   Layout reads sizes from the viewport, never constants for 1920x720.
 
@@ -174,13 +175,41 @@ Any new character must be in `CHARSET` of `tools/bake_fonts.js` (re-bake, then t
   documented deviation from the 88 px brief; it is needed to show «Настройки» without scrolling. On a car it
   is **unverified** whether 77 px is comfortable with a gloved hand or on bumpy roads (a CAR_TEST_PLAN check
   is still to be added).
+- Player: back and next 88 px, seek buttons 128x88, play/pause 104 px; mode 3's off switch is drawn 56 px tall inside
+  an 88 px target. What the eye sees (icons, texts, the off switch, the podcast poster) lines up 40 px from the layer's
+  sides (`EDGE`); the hit boxes reach out to 16 px.
 - Keyboard keys: 88 px tall, ≥ 140 px wide.
 
 ## 6. Elevation and depth
 
-Flat. Four surface steps (bg → surface → surfaceRaised → surfaceHigh/outline) and one scrim. No shadows,
-blur or gradients (the renderer has none, and they cost frames). Dialogs: scrim over the screen + a surface
-panel with a 2 px outline border.
+Flat. Four surface steps (bg → surface → surfaceRaised → surfaceHigh/outline) and one scrim. No shadows or
+blur. Dialogs: scrim over the screen + a surface panel with a 2 px outline border.
+
+**The player is the exception** (owner's choice, variant «Float»: a bright film, hardly dimmed). Two gradients (CARD
+ops, black so that they do not show on the bars beside the film): 40 % at the bottom edge of the layer, running out
+36 px above the progress line, and 20 % at the top edge, running out 104 px below it. The middle of the film is not
+touched. Stops lie on whole px, otherwise the bands show a hairline.
+
+They do not make anything readable. That is the job of the **dark edge** every white or blue thing on the film brings
+along:
+
+| What | Edge | Beside it, on a white film |
+|---|---|---|
+| text | 8 black copies of its glyphs on a 2 px circle (40 % each) and 8 on a 4 px circle (11 %) | 95 % of the pixels ≥ 6.8:1, the worst one 3.4:1 |
+| icons, the white button | the same shapes 1.5, 3 and 4.5 px wider (50, 30, 14 %) | 8:1 |
+| progress line | the same shape 1.5 and 3 px wider (60, 18 %) | played part 3.4:1 |
+| focus | a plate 10 and 12 px larger than the button (65, 18 %), under the blue pill and its ring | 4.0:1 |
+
+Contrast rule here: **against the edge, over a pure white picture, without counting the gradients**; text and icons
+4.5:1, the played part and the ring 3:1. Before 0.1.4's last redesign it was counted against a scrim of at least 69 %,
+which dimmed a third of the film. This is weaker than WCAG's idea of a background: the edge is 2-4 px wide, not the
+whole surface around a letter, so it only holds for big bold type (24 px bold and up; the player has no regular weight on
+the film). `player_osd.test.js` draws the letters from the real atlases and checks the pixels beside them: 95 % at 4.5:1,
+every one (tips, corners) at 3:1. Reading it in sunlight is **unverified on car**.
+
+Cost: one GLYPHS op per circle; with every control shown about 1200 small quads instead of 120 and 37 KB per UI frame
+instead of 4 (four a second while the panels are shown, nothing while hidden). The renderer draws them in the same batch
+as the rest of the UI; its time on the car is **not measured**. The podcast view has no film and no edges.
 
 ## 7. Components and states
 
@@ -194,7 +223,7 @@ choiceRow, chipRows, buttonRow, messageBox, dialog).
 | focused | **focus ring**: 4 px accentHi, 4 px outside the target (on poster cards: around the poster only, U-18); fill lightens (primary → accentHi, secondary → outline, rail → surfaceHigh) | always ring + fill change; focus never acts |
 | selected | chips / seasons: accent fill with bg text; radio rows: accent fill with a drawn radio (`kit.radio`: ring, ring with dot); rail section and settings category: `kit.SELECTED` fill (≥ 3:1), bold white label | selection is never colour alone: fill + weight or the radio mark |
 | disabled | `kit.button({disabled})`: no fill, 2 px outline border, textDisabled label; not focusable | must not look like an enabled button |
-| pressed | the action runs on release; screens change in the next frame | no press animation (frame budget, restraint) |
+| pressed | the action runs on release; screens change in the next frame | no press animation (frame budget, restraint); the player's bare buttons get a grey fill while the finger is down |
 | disabled | `disabled: true`: not focusable, label and value textDim | file picker non-video files; settings while moving show a note instead; rail sections locked while moving: label textDisabled, still focusable, a press shows «Во время движения недоступно» |
 | loading | Skeleton boxes in the final layout (rows, hero, episodes), «Загрузка…» message on whole-screen loads, Sources «Ищем…» with the count | no spinners (no animation) |
 | error | danger text with words + «Повторить» per row or screen; offline rows keep the last page with a warning badge «Нет связи: показаны сохранённые данные» | Core down: message box with retry; never a blank screen |
@@ -208,10 +237,35 @@ Component notes:
   secrets; textDim when disabled), 88 px.
 - **Badge / chip**: status only, not focusable; provider chips wrap into rows inside the column
   (`kit.chipRows`), a label wider than a row is ellipsized.
+- **Player OSD** («Float»): title at the top; a thin line with the position on the left and the duration on the
+  right; under it back at the far left, «◂◂ 30», «◂ 10», a white round play/pause, «10 ▸», «30 ▸▸» in the middle and
+  subtitles, next episode, audio track at the right. No boxes. Blue means two things: the played part and the focus.
+  Focus = a solid accentHi pill with dark content and the ring 4 px outside it, so shape and polarity change, not only
+  colour. While the player is used by touch the focus is not drawn (it stays where it is; `quietTouch`), the next knob
+  input shows it. A long title or track name is cut, the episode and the track's number are not. ±30 stay as buttons:
+  the knob's long press is Back, and one press is one seek. The played part ends in a white 18 px dot, because played and
+  buffered differ little in brightness. Mode 3's off switch is a quiet icon and text while parked and an outlined pill
+  while moving. In an error or a stall the line stands beside back, clear of the card. Panels cut in
+  and out (§8). Waiting messages sit in a pill in the middle, errors and stalls in a dialog-like card;
+  a toast goes above the controls, or under that card.
+- **Player audio list**: 640 px panel (surface, 2 px outline, radius lg) 16 px from the right, as high as its content, cut inside
+  a row when it scrolls, «Найти другую озвучку» fixed below the list; under the off switch in mode 3. Rows 88 px: radio mark, language (body), details (secondary). Unplayable: no fill, no mark, textDim.
+- **Sources dubbing badge**: first in the row; accent when it is the wanted language, else `text` (textDim when not stated)
+  on a `bg` plate, because a neutral badge vanishes on the row. Its text is at most 520 px. Seeders are text in the last line.
+- **Player progress line**: 6 px thin inside an 88 px touch band that ends 4 px above play/pause. Focus: the ring and its
+  dark plate around the whole line. Choosing a place: the white dot grows from 18 to 30 px and stands at the target
+  while the blue part stays at the film; a 200x56 bubble above it has the time (by touch dark with white digits, by knob
+  accentHi with dark ones). In the knob's seek mode a line of text replaces the buttons.
 - **Rail**: see §4/§5; the rail highlights the section the screen was opened from (Details from Search →
   «Поиск»; `app.open` records it on the screen as `fromSection`, so it survives a full stack that dropped the
   section screen); pressing that section again returns to the section screen with its state. While moving,
-  Поиск and Настройки (ADR-0020) are drawn in textDisabled.
+  Поиск, Фильтр and Настройки (ADR-0020) are drawn in textDisabled.
+- **Filter cell** («Фильтр»): name (secondary) over value (secondaryStrong), 88 px, radius md, widths by the room the
+  values need (every value fits, tested). Narrowed: accentTint fill, value accentHi; fixed by the type: outline only, not
+  focusable.
+- **Side list** («Фильтр»): 800 px at the right edge on surface, full height, options in 2 columns (years 5), chosen =
+  accent fill and bold. A switch above the list (all / any genres) has the `kit.SELECTED` fill. Its scrim is lighter than a
+  dialog's (#080A0E at 60 %), because the posters behind it show what a choice does.
 - **Sources «Порядок»**: pressing it keeps focus on it even when the first results arrive afterwards (the
   host only moves an automatic focus pick to `src:0`).
 - **Focus entry**: a screen's initial focus is in its content (first source, first video file, «Смотреть»),
@@ -229,7 +283,7 @@ position only, and never on focus.
 Do:
 
 - Use theme tokens; the only literal colours allowed are the badge tone backgrounds, the banner backdrop
-  (#3A3017, = warn tone) and the TMDB brand colour on «О программе».
+  (#3A3017, = warn tone), the side list's scrim (§7), the TMDB brand colour on «О программе» and the player's shades, edges and track (§6).
 - Keep every target ≥ 88 px (rail: §5), every text ≥ 24 px, body 30 px.
 - Pair every status colour with words (verdict badge text, error sentence).
 - Put new characters into the baked CHARSET (glyph coverage test).

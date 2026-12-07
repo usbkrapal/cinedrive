@@ -115,7 +115,7 @@ function createJackettAdapter(cfg, deps) {
             title: it.Title, tracker: it.Tracker, size: it.Size, seeders: it.Seeders,
             leechers: it.Peers, // Jackett already subtracts seeders (§2.1)
             publishDate: it.PublishDate, infohash: it.InfoHash, magnet: it.MagnetUri, torrentUrl: it.Link,
-            detailsUrl: it.Details, categories: it.Category, languages: it.Languages,
+            detailsUrl: it.Details, categories: it.Category, categoryNames: [it.CategoryDesc], languages: it.Languages,
             isSerial: q.isSerial === true,
             extra: { kind: 'jackett', trackerId: cleanText(it.TrackerId).slice(0, 64) || null,
                 trackerType: cleanText(it.TrackerType).slice(0, 32) || null,
@@ -143,7 +143,7 @@ function createJackettAdapter(cfg, deps) {
             providerId: providerId, rank: rank, now: t,
             title: it.Title, tracker: it.Tracker, size: it.Size, seeders: it.Seeders, leechers: it.Peers,
             publishDate: it.PublishDate, infohash: it.InfoHash, magnet: it.MagnetUri, torrentUrl: it.Link,
-            detailsUrl: it.Details, categories: it.Category,
+            detailsUrl: it.Details, categories: it.Category, categoryNames: [it.CategoryDesc],
             languages: langs.concat(probe.languages.filter(l => langs.indexOf(l) < 0)),
             voices: info.voices, provided: provided, isSerial: q.isSerial === true,
             extra: { kind: 'jacred', videotype: cleanText(info.videotype).slice(0, 16) || null,

@@ -45,11 +45,11 @@ contents (URL, credentials). Test knobs: hold the player's reply N ms, drop Core
 
 Phase **full** (player unlimited): wizard on first run (Jackett MOCK and the REAL TorrServer address, login,
 password typed on the on-screen keyboard) → `settings.test` (TorrServer answers `MatriX.152`) → Home → search
-→ Details → «Смотреть» autoplay (add → metadata → preload from the swarm → `opening` → `session.open` →
+→ Details → «Смотреть» (only lists the sources: nothing starts within 1 s) → the first source (add → metadata → preload from the swarm → `opening` → `session.open` →
 Playing, MGVF frame non-black, position advancing, decode fps from the player's counters) → pause/resume →
-seek +30/−30 → stop at ~40 s (progress saved) → «Продолжить» resumes at the saved position → seek near the end →
-Ended → open twice in a row → manual path MKV (B) → manual path two-file release (C) → file picker → Part 2 →
-manual MP4 with moov at the end (A), seek near the end → Ended → ctl connection made by the sources-screen
+seek +30/−30 → stop at ~40 s (progress saved) → «Продолжить», the first source resumes at the saved position → seek near the end →
+Ended → open twice in a row → the MKV (B) from the list → the two-file release (C) → file picker → Part 2 →
+the MP4 with moov at the end (A), seek near the end → Ended → ctl connection made by the sources-screen
 warmup (Core's 1.5 s budget) → ctl connection made by `playback.prepare` (3 s budget) → control-loop pings
 while playing → Back + «Смотреть» at once → ARTIFICIAL reply delays (1.2/2.0 s on the warmup connection,
 2.0/3.5 s on the prepare connection) → no secrets in the Core log → no UI error.
@@ -62,6 +62,30 @@ a throw-away one that Core trusts). «Смотреть» plays through Core's lo
 the same bytes for Range reads through the relay and directly, seek ±30 s and near the end → Ended, the MP4 with
 moov at the end. Negative check: no `session.open` ever carried an https URL or credentials. The app container
 shares the player's network namespace, so both have one loopback, as on the car.
+
+## Phase car: a 75-minute film over a bad mobile link (optional)
+
+```sh
+CINEDRIVE_RC_PHASES=car CINEDRIVE_RC_FILM=DIR [CINEDRIVE_RC_CASES=REGEX] [CINEDRIVE_RC_ROOT=SNAPSHOT] sh tests/e2e/real_chain/run_real_chain.sh
+```
+
+`DIR` is made by `tests/e2e/audio_rig/carfilm.py` from your own clips and stays outside the repository. All cases:
+about an hour. `CINEDRIVE_RC_ROOT` tests the code and `dist/` player of another checkout. Files: `run_car_film.sh`,
+`car_film.js` (cases), `car_film_measure.js`, `link_agent.sh`; extra image `cinedrive-realchain-net` (alpine + iproute2).
+
+REAL: TorrServer MatriX.152 over https, the torrent (1 MiB pieces), Core with its relay, UI, audio bridge and adapter,
+player. FAKE: the car's AudioManager and MediaPlayer (audio rig, variant `normal`). The app's clock runs in real time.
+TorrServer's cache is emptied before each case, so every jump goes to a part that is not downloaded.
+
+- Link: the seeder and TorrServer -> car both send at 20, 6 or 2.5 Mbit/s (`tc netem`); the round trip car <-> TorrServer
+  gets 60, 120 or 250 ms more. No jitter, no random loss.
+- Tunnel: every packet of the car is dropped both ways, with no error to the programs.
+- TorrServer restart: SIGKILL, 8 s down, same address. Its `trackers.txt` names the FAKE tracker, in place of DHT.
+- Jumps: `direct` is one `seek` command; `press` is the 30 s button every 180 ms, as a viewer does it.
+- `report.json`, per step: `pictureS` / `soundS` (first steady second of picture, first film sound), `pictureStoodS`,
+  `soundMissingS`, `stoodNoTextMaxS` (picture stands and the screen says nothing), `soundMinusPictureMs`, `screen` (texts
+  with their times). `<case>.csv`: the samples. Limits: 10/20/40 s for a jump at 20/6/2.5 Mbit/s, 30 s after the link is
+  back, 45 s after a restart, 3 s of standing picture or silence without a text.
 
 ## Results after the 0.1.3 integration (2026-12-06, same setup; not a car)
 

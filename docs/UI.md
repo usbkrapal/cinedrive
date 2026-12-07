@@ -23,6 +23,9 @@ ADR-0021 + [CORE_API.md](CORE_API.md) (Core contract), [PLAYER_CLIENT.md](PLAYER
 | `settings_model.js` | settings helpers (URL checks, cycles, entry ids, consent version) |
 | `cd_strings.js` | RU (default) / EN strings, time and size formats |
 | `screen_kit.js`, `screen_util.js` | shared building blocks: frame with rail, poster card, card row with skeleton / error / offline, message box, toast |
+| `player_osd.js`, `player_icons.js` | the player's panels: auto-hide, layout, dark edges; its own icons drawn with renderer ops |
+| `player_seek.js` | seeking: absolute targets that add up, the progress line by touch and knob |
+| `full_screen.js` | the film over the whole display (ADR-0030) |
 | `screens.js` | registry; screens navigate by name (`app.open(name, args)`), never require each other |
 | `screen_*.js` | the screens of §2 |
 | `packages/ui/osk.js` | on-screen keyboard model (RU / EN / digits / symbols, URL and secret modes) |
@@ -43,43 +46,130 @@ ADR-0021 + [CORE_API.md](CORE_API.md) (Core contract), [PLAYER_CLIENT.md](PLAYER
   («Продолжить» with progress, bookmarks, history) are hidden when empty. Answers from an older load
   (e.g. before a language change) are dropped. Library changes (progress is saved every 10 s during
   playback) reload Home and Details only while they are on top; a covered screen reloads once when
-  shown again. A library row Home does not have yet (the first «Продолжить» after the first watch, the
+  shown again. Without a title for the hero its box says why (loading, no TMDB key, no answer) with «Повторить». A library row Home does not have yet (the first «Продолжить» after the first watch, the
   first bookmark) is added by asking `catalog.home` again and inserting the new row where Core lists it;
   if Core is down then, Home asks again when Core is back (found by the desk E2E run, tests/e2e;
   `home_library_rows.test.js`).
-- **Фильмы / Сериалы / Мультфильмы / Аниме**: `catalog.discover` grid with genre chips and a sort
-  mode; cartoons = movie + animation genre, anime = TV + animation + original language `ja`. Browse
+- **Rows of 50** (`card_pager.js`; Home rows, the section grids and the posters of «Фильтр»): TMDB pages hold 20 cards. After the first pages
+  of all rows are there, a list on screen (or half a screen away) whose end is less than 1.5 views away gets its
+  next page, one page at a time in the whole app, up to 50 different titles; «Ещё» after the last card adds
+  more (rows: 5 pages at most). New cards are put into the row on screen without a rebuild. A later page that
+  fails shows nothing; it is asked again when the user scrolls the list or the connection state changes.
+  Posters load for cards on screen; the next two per side are fetched ahead (one grid line in a section).
+- **Фильмы / Сериалы / Мультфильмы**: `catalog.discover` grid with genre chips and a sort
+  mode; cartoons = movie + animation genre. Browse
   and Search grids stop at 10 pages (200 cards, `kit.MAX_GRID_PAGES`) with a "narrow the filter" note.
+- **Фильтр** (`screen_filter.js`, `filter_model.js`, `filter.test.js`; in place of «Аниме»). Always on top: a cell per
+  choice (type, genres, years, rating, country, language, order; a narrowed one is tinted) and «Найдено: N». Below,
+  scrolling: presets (Новинки года, Высокий рейтинг, Семейное, Аниме-сериалы), «Сбросить», the grid. A cell opens its list
+  at the right, over the posters. One-of lists close with the choice; genres and the own year range (−10 −1 +1 +10)
+  stay open. «Готово», Back, tilt left or a tap beside the list closes it and focus returns to the cell. Posters
+  follow 0.3 s after the last choice; the old ones stay until then.
+  Types: films and series, each plain, animated or anime (animation + original language `ja`; the language is then
+  fixed). Genres: all of them or any of them; animated types always "all", because TMDB cannot mix both. Genres the
+  other kind does not have are dropped when the type changes. Only released titles. By rating at least 200 votes
+  (TV 100), with a country or language chosen 50 (20), newest first 10 (5). «Аниме-сериалы» is the old section:
+  two presses from anywhere. Nothing found: up to four buttons that each give up one condition. The choices are kept
+  in Core (`catalog.filter`), saved 1.5 s after the last one or on leaving.
 - **Search**: field opens the keyboard, kind chips (all / movies / series / people), results grid,
   history (newest first, 10 entries, in memory only: see §7).
 - **Details**: backdrop, poster (TMDB TV details may lack one: the poster/backdrop of the card it was opened
   from, else the title on a placeholder), meta, overview (2 lines), «Смотреть» / «Продолжить с …» /
-  «В закладки» (since 0.1.3 «Смотреть» is the only way to the sources), cast (opens a person), similar. Series: season chips, episodes with saved progress
-  (paged by 40 as Core limits).
+  «В закладки» (focus starts on «Продолжить» when it is there; since 0.1.3 «Смотреть» is the only way to the sources), cast (opens a person), similar. Series: season chips, episodes with saved progress
+  (paged by 40 as Core limits); one watched for 30 s or more and not to the end goes on from there.
 - **Sources**: `sources.find` with streamed `sources.partial`; rows with quality / codec / size /
   seeders badges, the engine verdict (ok / warn / unsupported / unknown) and its main reason; sort
   modes rank → seeders → size → quality; keyed tracker links ask for consent (ADR-0016); a release with
   several videos opens the file picker (videos first in natural order, «S01E02» before «S01E10», names
-  without the release folder, «Назад»); autoplay picks the best "ok" source. Provider chips sit on their
+  without the release folder, «Назад»); autoplay (next episode): see «Dubbing in Sources». Provider chips sit on their
   own line below the buttons, wrapped to the column (`kit.chipRows`). Focus starts on the first source (the
   sort button until one is listed), never on the rail. A failed start keeps the note «Не удалось запустить: …»
   above the list with «Сообщить разработчику» beside the buttons (see «Отчёт разработчику»).
+  When the prepare or consent dialog closes and after the film the focus is on the row that was pressed, found by its
+  source, not its place. The source opened last is marked «Сейчас смотрели». After the film the next pick goes on from
+  where it stood, and the note says so (with «Продолжать с места остановки» off: from the start).
+  A search already possible from Details stays possible in motion here («Повторить»); only the player's
+  «Найти другую озвучку» is locked. Whether this one should be too is an open owner decision (STATUS).
 - **Player**: Core prepares the session (`playback.prepare`), the UI opens it on `player.sock` with the
   one-use token. The picture is op 19 (VIDEO / DROP_VIDEO, MGVF path from the player) drawn only while
-  `drive.decision().video` is true; OSD drawn after op 19: title, status (buffering, reconnecting,
-  errors, driving message), progress and times, −30/−10/+10/+30 s (`player.seekStepS`), play/pause,
-  audio track (only with > 1 track), subtitles (only when the player reports any), next episode
+  `drive.decision().video` is true; OSD drawn after op 19: the title, a message in the middle of the picture
+  (buffering, reconnecting, errors), a thin progress line with the buffered part, position and duration, back,
+  −30/−10/play-pause/+10/+30 s (`player.seekStepS`), the audio list («RUS 1/2»; from the first `info`, also with one track or none), subtitles (only when the player reports any), next episode
   (auto-next by setting). Without a picture: the podcast view (poster, title, controls). Progress is
   saved every 10 s, on pause, end and leaving. Error state: «Повторить» and «Сообщить разработчику» (while
-  parked). In the error and stall states the row is short: «Назад», «Повторить» (focused), the report button or
-  play/pause, then another track and the next episode while they fit; no seek buttons. While «Повторить» prepares a
+  parked). In the error and stall states a card in the middle has the message and a short row: «Повторить»
+  (focused), the report button or play/pause, then another track and the next episode while they fit; no seek buttons. While «Повторить» prepares a
   new session the status counts («Открываем снова… N с») and the button is disabled; leaving cancels it. In
-  mode 3 «Выключить видео в движении» sits in the top bar, so no set of buttons pushes it off the layer.
-  `player_trouble.test.js` checks every control against the 1790 px layer.
+  mode 3 the off button sits at the top right, so no set of buttons pushes it off the layer.
+  `player_trouble.test.js` checks every control against the 1790 px layer. Trouble with the car's sound is one
+  status line, not an error: «Восстанавливаем звук…», then «Без звука: плеер автомобиля не отвечает»; shown only
+  without an error, waiting or driving text, and in the podcast view. The film goes on (ADR-0004 revision 2).
+  `app.soundStats` keeps the facts of this and the previous session; a report carries them as its last UI lines
+  (`player_sound.test.js`).
+  Full screen (`full_screen.js`, ADR-0030): with the controls hidden the film covers the whole display, with them
+  shown it is cut to the app area and BMW's strip and column are visible.
+- **Outages** (`player_outage.js`, `player_outage.test.js`): while the film plays from its buffer (or is paused) a
+  reconnect in the background shows nothing: no message, no card, the panels hide, the progress line works. Only when less
+  than 15 s are left one toast says «Нет связи с TorrServer, в запасе N с фильма». The seconds of a wait count from where
+  the film stopped and do not start again within one wait (a jump, a reconnect in it). After 45 s the card «TorrServer не
+  отдаёт данные N с» comes with «Повторить»; if the link had already been away for 45 s when the film stopped, the card
+  with «Повторить» is there at once. After a Core restart an https film goes on by itself: the same release and file, at
+  the current position (ADR-0029); a paused film stays paused, and one stopped by the driving rules, also in an error, waits for «Пуск» or «Повторить». If
+  the release is gone, «Повторить» opens the sources and nothing starts by itself; the source picked goes on from the
+  same position. In motion this follows `drive.restricted()`, like «Найти другую озвучку».
+- **Audio list** (`player_tracks.js`, `audio_tracks.js`, `player_tracks.test.js`): the audio button opens a panel at the
+  right, the film plays on. A row per track: language, the track's title if the player sends one (since 0.1.5;
+  one line, a long one ends in «…»), number, codec, channels; the sounding one is marked. Tracks other than AAC are greyed («пока не
+  поддерживается»); a press says so. Choosing one re-opens the file at the same position. Back, a long press, a tilt to
+  the left, the cross and a tap outside close it. It is a focus trap: the panels do not hide, the next episode waits. In
+  motion it works where the audio button did; in mode 3 the off switch is inside the trap, above the panel, acts on the
+  first touch and is one tilt up. «Найти другую озвучку» stands under the list, always in sight; a list that scrolls ends
+  inside a row. It goes back to the film's sources, the next pick goes on from here (after the end: from the start); in motion only when `drive.restricted()` is false (looking for sources counts as a search).
+  A 0.1.5 player (cap `audio_langs`) gets the language of «Язык озвучки» with `open` and picks the track itself, so the file
+  is opened once. It never takes a commentary by itself: if nothing else can be played, the list opens and says so.
+  With an older player, after the first `info`, once the player has accepted the file (Buffering or later; a refused video codec comes before
+  that): a playable track in the language of «Язык озвучки» replaces the player's own pick (a second `playback.prepare`;
+  if it fails the film goes on). A language **chosen in the list** goes along to the next episode that starts by itself;
+  one that only played because the wanted track could not does not, nor does any after a source picked by hand. A track
+  the player refuses goes back to the one before it, once. A re-opened film stays paused if it was paused. If the file's default track or every
+  track cannot be played, a message says so and the list opens; while moving only a toast, and once per series.
+- **Dubbing in Sources** (`dub_text.js`, `sources_dubbing.test.js`): the first badge of every source is its dubbing
+  («Русский · Дубляж», «Оригинал · Английский», «Озвучка не указана»; SELECTION.md §5), then the sound format when the
+  title states it. «Русские: N» hides sources without stated Russian sound (kept until the app restarts); the status
+  line (up to 3 lines) always says how many are hidden, also beyond 120 rows. Badges that do not fit go to a second line, a
+  long studio name is cut; the seeders stand in the last line. The next episode starts by itself only from the same
+  torrent, the same release (an episode's name does not matter), or an "ok" source with the same language and kind, and
+  the same studio when both name one (`pickLike`); else the list stays open. The file just watched never starts again.
 - **Library**: tabs Продолжить / Закладки / История (remove per entry).
-- **Settings** (two columns): profile/language, TMDB (built-in key note, bases, «Проверить»; no key entry, ADR-0026), parsers
+- **Player panels, auto-hide** (`player_osd.js`, `player_osd.test.js`): both panels go 4 s after the last input, or
+  after playback (re)started, only while Playing with a picture. They never hide while paused, waiting, in an error or
+  stall, at the end, with a dialog open or in the podcast view; such a state brings hidden panels back. A new status
+  text during playback that is no wait or error (`notice`, for example trouble with the car's sound) shows them for 4
+  s. So does coming back to the app or from another screen; off the screen no time runs. A finger or the knob held
+  down keeps them. The input that finds them hidden (touch, turn, tilt, short press) only shows them, focus on
+  play/pause; the next one acts. HMI Back and the long press leave at once. A tap on the empty picture hides them.
+  Hidden panels draw nothing, take no hits and no focus, and time updates do not touch them. Mode 3 **while moving**:
+  «Выключить видео» stays on screen when the rest is hidden and acts on the first touch; with the knob tilt up shows
+  the panels with focus on it. A finger may slip inside it (`holdTap`), and the tap also counts when the car starts or
+  stops under the finger; sliding off it shows the panels. Parked it hides too («Не показывать в пути»). The offline
+  banner is not shown over the picture. Play/pause shows the wish (`wantPlay`), so a seek or a re-open does not flip
+  it; a seek back from the end goes on playing (the next episode is not started); a buffering message appears after 1
+  s.
+- **Seeking** (`player_seek.js`, `player_seek.test.js`). Every seek goes to the player as an absolute `seek {ms}`. Until
+  the player has arrived the screen keeps the target and the next −10 / +10 counts from it, so quick presses add up; a
+  refused seek goes back to the film's place. While a session opens (start, another audio track) the player takes no
+  seek: the target waits until it does. At the end of an episode the next one waits while a place is chosen.
+  The last place a seek reaches is 5 s before the end. Together with the sound: `player_combined.test.js`.
+  Touch: the progress line has an 88 px band. Tap or drag: the knob grows, a bubble shows the target, the film plays on;
+  lifting sends one seek; 120 px away from the line gives up. Knob: the line is a focus stop; a press starts the seek
+  mode (blue bubble, a hint in place of the buttons); turning moves the target 10 s per step, and 30 s, 1, 2, 5 min when
+  turned quickly or for long (never more than 1/24 of the film; a pause of 0.5 s or the other direction starts at 10 s
+  again); a press goes there. Back, a long press, a tilt, a touch or 8 s without input give up. No known duration, an
+  error or a stall: the line takes no input. In motion it works where the −10 / +10 buttons do. In mode 3 while moving a
+  tilt up from the buttons goes past the line straight to «Выключить видео».
+- **Settings** (two columns): profile/language, TMDB (built-in key note, «Проверить», «Другой DNS для TMDB»; no key or address entry, ADR-0026, ADR-0031), parsers
   (list, add/edit/delete, enable, priority, test), TorrServers (list, primary, test), player (resume,
-  auto-next, seek step, audio language, max resolution, HEVC, **«Воспроизведение в движении»**), network,
+  auto-next, seek step, «Язык озвучки» (Русский / Любой / Оригинал; English interface: English first), max resolution, HEVC, **«Воспроизведение в движении»**), network,
   cache (clear), diagnostics, about (versions, TMDB notice in RU and EN, no-content notice).
 - **Consent page** (ADR-0020): opens only while parked, closes when the car moves; «Принимаю» only
   after scrolling to the end; saves `playback.vimConsent {version}` and the mode in one `settings.set`.
@@ -91,6 +181,10 @@ ADR-0021 + [CORE_API.md](CORE_API.md) (Core contract), [PLAYER_CLIENT.md](PLAYER
   the build date only when behind, Node/OpenSSL of the service, the last error per service (kind unless the
   cause code says it, cause code, time; the date only when not today by Core's clock; «снова OK» time). «Проверить связь с TMDB» runs `diag.net` (DNS, then one HTTPS
   request without a key; HTTPS OK 401 is the good result); a 1.0 Core says it cannot.
+- **«Другой DNS для TMDB»** (ADR-0031): a switch with a short text. When TMDB fails for a reason it may fix
+  (`settings_model.dnsMayHelp`) and it is off, the TMDB row and Home (no TMDB row loaded, also after the wizard)
+  show «Попробовать другой DNS», which turns it on and tries again. It never switches by itself. The test row and
+  Diagnostics name the DNS used and, when Quad9 failed, the code.
 - **Settings tests** («Проверить»): the result is on its own line under the row (2 lines max), with the cause
   in words (DNS, TLS, refused, reset, no route, certificate expired / not yet valid) and «код ENOTFOUND»;
   a certificate date error adds «проверьте дату и время в машине» (`settings_model.testResult`).
@@ -127,6 +221,10 @@ ADR-0021 + [CORE_API.md](CORE_API.md) (Core contract), [PLAYER_CLIENT.md](PLAYER
 
 - Touch, iDrive controller (turn = next/previous focusable, tilt = spatial move, press = activate,
   long press / tilt left at the left edge = Back) and the HMI bar buttons BTN_BACK / BTN_HOME.
+- The rail is a side column (`focusSide`): only a tilt left or right enters it, never up or down, and focus does not
+  start there while the content has anything to focus. A section opened from the rail focuses its content; pressing
+  the section on screen scrolls it to the top. The root scope is no group for tilts: from a control above a grid the way down
+  leads through the grid. After a search the focus goes to the first result (`review_015.test.js`).
 - **Focus never triggers an action** (tested by turning and tilting over every focusable of Home).
 - Back restores the focus and scroll of the screen below (NavStack keeps them per entry).
 - Nested screens (Details, Person, Sources, the file picker, the Settings editors, Diagnostics, the report
@@ -150,11 +248,13 @@ ADR-0021 + [CORE_API.md](CORE_API.md) (Core contract), [PLAYER_CLIENT.md](PLAYER
 - The rail highlights the section the screen was opened from (`kit.sectionOf`: Details from Search keeps
   «Поиск»; `app.open` records it as `fromSection`, so a full stack that dropped the section screen keeps it);
   pressing that section returns to the section screen with its state. While moving, the sections locked by
-  ADR-0020 (Поиск, Настройки) are drawn in `textDisabled`; a press shows the "moving" toast. Since ADR-0020
+  ADR-0020 (Поиск, Фильтр, Настройки) are drawn in `textDisabled`; a press shows the "moving" toast. Since ADR-0020
   revision 4 they are open in motion when mode 3 is armed with a valid agreement (`drive.restricted()`).
 - Every screen's initial focus is in its content (Sources: first source; file picker: first video), never
   the rail. Only an automatic pick moves: once «Порядок» on Sources is pressed, focus stays on it when the
   first results arrive.
+- A node with `onDrag` owns the finger that goes down on it (`ui_host.js`; the player's line): no tap, no scrolling, also
+  across a rebuild; a dialog, another screen, CLOSED, the camera or a hidden app cancel it.
 - Every character in the UI strings, keyboard layouts and string literals is in the baked atlases
   (`glyph_coverage.test.js`); new characters go into `CHARSET` of `tools/bake_fonts.js`.
 - Without the renderer's controller gate, a BTN_* click within 400 ms of a FrontCCU press is the same
@@ -173,8 +273,8 @@ ADR-0021 + [CORE_API.md](CORE_API.md) (Core contract), [PLAYER_CLIENT.md](PLAYER
 
 Rules while moving (all tested by pressing the real buttons, `test/drive_moving.test.js`):
 
-- **Off works at once, also while moving.** In mode 3 the player OSD shows «Выключить видео в
-  движении» (`pl:vimOff`): the UI switches to «Пауза» itself at once (`app.driveOff`, also without Core), op 19 goes
+- **Off works at once, also while moving.** In mode 3 the player shows «Выключить видео»
+  (`pl:vimOff`; always on screen while moving, parked «Не показывать в пути» with the panels): the UI switches to «Пауза» itself at once (`app.driveOff`, also without Core), op 19 goes
   in the next frame and the sound pauses; `playback.drivingMode = pause` is saved then, and again when Core is
   back if that failed (toast «Выключено. Сохранится, когда сервис ответит»). Mode 3 in Core's old values counts
   as «Пауза» until the user accepts the agreement again. The off survives a UI restart: the app's data keeps whether mode 3 is allowed (`driveVideo`, ADR-0020 rev 4); without it (wiped data)
@@ -199,6 +299,9 @@ Rules while moving (all tested by pressing the real buttons, `test/drive_moving.
   and so do «Проверить», opening Diagnostics and the Diagnostics buttons. Categories still switch, so «Пауза» stays reachable.
 - **Search left open when the car starts** (same condition): field, chips, history, «Повторить» and «Показать ещё»
   refuse with a toast and a note is shown; a card already listed still opens, like browsing from Home.
+- **Фильтр** follows Search exactly: locked on the rail in motion unless `restricted()` is false; left open when the car
+  starts, its list closes, cells, presets, «Сбросить», «Повторить» and «Показать ещё» refuse with a toast, and nothing is
+  searched by itself either (a choice made just before the start is searched for after the stop).
 - **A keyboard covered by another screen** (the wizard on top) leaves the stack when the car starts and
   the keyboard is blocked (`NavStack.remove`, `UiHost.close`); it also asks the live gate when it comes on
   top (`onShow`, before any frame) and on every key press. The agreement page closes itself, not the
@@ -256,16 +359,14 @@ text pairs), `glyph_coverage.test.js` (no unbaked glyph in any UI string).
   restarts: Core's mode 3 applies again. After an unexpected app exit (the unit wipes the app's data) or a
   damaged settings file mode 3 is off until the agreement is accepted again while parked. The safety fuzz does
   not cover UI restarts.
-- Player (§2): after a Core restart «Повторить» on an https or plain film searches the sources again from the
-  current position (autoplay may pick another release; the audio track is not carried over). A late error of the
-  old session can show briefly between the `open` reply and `Resolving`.
+- Player (§2): a late error of the old session can show briefly between the `open` reply and `Resolving`.
 - The prepare dialog closes only when the cancelled `playback.prepare` settles; with a hung Core it stays up to the
   request timeout (suggested fix: clear `m.prep` right after `cancel()` in `screen_sources.js`).
 - Settings parser and TorrServer row handlers capture their list: a tap across a rebuild that changed the list
   would write the older one.
-- Old screenshots of the mode-3 player are out of date (the off button moved to the top bar).
+- Old screenshots of the player (07) are out of date: they show the 0.1.x text buttons.
 - Subtitles: the button appears only when the player reports tracks; the PoC player reports none.
-- Car audio through MediaPlayer (`packages/platform` MediaAudio) is wired but **unverified on car**.
+- Car audio: 0.1.3 froze on the car after 2 s of film (ADR-0004 revision 2); the 0.1.4 sound path is **unverified on car**.
 - Playback through the real release player (sessions on `player-ctl.sock`) runs in the Docker E2E
   (`tests/e2e/run_docker.sh`); on the car it is unverified.
 - A stream without a container duration plays with position but no progress bar and no saved

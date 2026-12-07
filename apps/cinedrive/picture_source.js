@@ -92,8 +92,14 @@ function createPictureSource(opts) {
         fetch(key, req);
         return PENDING;
     }
+    /** Fetches a picture ahead and keeps its bytes here (bounded by maxBytes) until it is drawn. */
+    function prefetch(key) {
+        const req = parseKey(key), after = backoff.get(key);
+        if (req && !ready.has(key) && !inflight.has(key) && !(after && now() < after)) fetch(key, req);
+    }
     return {
         loader: loader,
+        prefetch: prefetch,
         key: pictureKey,
         stats: stats,
         get inflight() { return inflight.size; },

@@ -83,6 +83,7 @@ function createProwlarrAdapter(cfg, deps) {
                 // magnetUrl is normally a proxy URL (§3.1); accept it only when it is a real magnet
                 magnet: typeof it.magnetUrl === 'string' && /^magnet:\?/i.test(it.magnetUrl) ? it.magnetUrl : null,
                 torrentUrl: it.downloadUrl, detailsUrl: it.infoUrl || it.commentUrl, categories: cats,
+                categoryNames: Array.isArray(it.categories) ? it.categories.map(c => c && typeof c === 'object' ? c.name : null) : [],
                 isSerial: !!(q && q.isSerial === true),
                 extra: { kind: 'prowlarr', indexerId: Number.isInteger(it.indexerId) ? it.indexerId : null,
                     grabs: typeof it.grabs === 'number' ? it.grabs : null, files: typeof it.files === 'number' ? it.files : null,

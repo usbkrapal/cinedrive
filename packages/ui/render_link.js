@@ -6,7 +6,7 @@
 //   - our own glyph atlases (ATLAS with our ids) and native pictures (IMAGE 10 / DROP_IMAGE 11),
 //     tracked per connection: the renderer drops them on a new connection or a new size;
 //   - the app area from X_READY (the kit reads only its caps word);
-//   - FPS (12);
+//   - FPS (12); 'renderError' when the renderer answers ERROR (103);
 //   - VIDEO (13) / DROP_VIDEO (14), sent again after every PLACE (a new size drops the videos, PROTOCOL.md
 //     "Video"); op 19 itself is a draw op (op_writer.video).
 // packages/ code must not require the kit (ADR-0010), so apps/cinedrive/main.js passes the class in.
@@ -72,7 +72,10 @@ function createRenderLinkClass(RenderClient) {
         }
         _data(d) {
             try {
-                proto.parse(this._scan, d).forEach(m => { if (m.type === proto.T.X_READY) this.xready = proto.decodeXReady(m.payload); });
+                proto.parse(this._scan, d).forEach(m => {
+                    if (m.type === proto.T.X_READY) this.xready = proto.decodeXReady(m.payload);
+                    else if (m.type === proto.T.ERROR) this.emit('renderError');       // the kit client only logs it
+                });
             } catch (e) { this.log.warn('renderd: X_READY scan: ' + e.message); }   // (state.broken: no more scanning on this connection)
             return super._data(d);
         }

@@ -9,6 +9,8 @@
 //   - Scopes: a node with props.focusScope groups the focusables below it (props.focusDefault: the key
 //     entered first when the scope remembers nothing); props.focusTrap keeps focus
 //     inside the last shown trap (a dialog).
+//   - props.focusSide on a scope (the rail): a column beside the content. Only a tilt left or right enters it, and focus
+//     never starts there while anything else can take it; contentKey remembers the last node outside it.
 //   - Scroll-into-view: focusing a node inside scroll views scrolls them so it shows (with a margin).
 //     restore() (a rebuilt or returning screen) leaves the views the finger scrolled last (state.touched)
 //     where they are; the next real focus move inside them scrolls as usual.
@@ -29,6 +31,7 @@ class FocusEngine {
         this.currentKey = null;
         /** @type {Map<string, string>} scope key -> last focused node key */
         this.memory = new Map();
+        this.contentKey = null;     // the last focused node outside a focusSide scope
         this.listeners = [];
         this._all = null;           // focusables, cached for one operation (_op)
         this._restoring = false;    // inside restore(): no snap back to the focused node after a touch scroll
@@ -66,6 +69,8 @@ class FocusEngine {
         const s = node.parent ? node.parent.closest(n => !!n.props.focusScope) : null;
         return s ? s.key : ROOT_SCOPE;
     }
+    /** The node is in a column beside the content (props.focusSide). */
+    isSide(node) { return !!node.closest(n => !!n.props.focusSide); }
     /** Focusables of one scope in knob order. */
     scopeList(scopeKey, all) {
         const list = (all || this.focusables()).filter(n => this.scopeOf(n) === scopeKey);
@@ -89,6 +94,7 @@ class FocusEngine {
         this.currentKey = node.key;
         this.lastReason = reason || 'api';
         this.memory.set(this.scopeOf(node), node.key);
+        if (!this.isSide(node)) this.contentKey = node.key;
         this.scrollIntoView(node);
         this.scene.setFocusTarget(node);
         this._all = null;           // listeners may change the tree
@@ -105,7 +111,15 @@ class FocusEngine {
         const pref = preferredKey && this.scene.find(preferredKey);
         if (pref && all.indexOf(pref) >= 0) return this.focus(pref, 'restore');
         const auto = all.filter(n => n.props.autofocus)[0];
-        return this.focus(auto || all[0], 'ensure');
+        return this.focus(auto || all.filter(n => !this.isSide(n))[0] || all[0], 'ensure');
+    }
+    /** From the side column into the content: where the focus was there, else the preferred node or the first one. */
+    toContent(preferredKey) {
+        const cur = this.current();
+        if (cur && !this.isSide(cur)) return true;
+        const all = this.focusables().filter(n => !this.isSide(n)), keys = [this.contentKey, preferredKey];
+        for (const k of keys) { const n = k && all.filter(x => x.key === k)[0]; if (n) return this.focus(n, 'restore'); }
+        return !!all.length && this.focus(all.filter(n => n.props.autofocus)[0] || all[0], 'ensure');
     }
 
     /** Spatial move; false when nothing lies that way (the caller may treat left as "back"). */
@@ -118,10 +132,11 @@ class FocusEngine {
     _move(d) {
         const cur = this.current();
         if (!cur) return this.ensure();
-        const all = this.focusables(), scope = this.scopeOf(cur);
+        const scope = this.scopeOf(cur), all = d[0] || this.isSide(cur) ? this.focusables() : this.focusables().filter(n => !this.isSide(n));
         const scored = all.filter(n => n !== cur).map(n => ({ n: n, s: score(cur.frame, n.frame, d) })).filter(x => x.s < Infinity);
         if (!scored.length) return false;
-        const same = scored.filter(x => this.scopeOf(x.n) === scope);
+        // the root is no group: from a control above a grid the way down leads through the grid, not to the next root control
+        const same = scope === ROOT_SCOPE && d[1] ? [] : scored.filter(x => this.scopeOf(x.n) === scope);
         const pick = list => list.reduce((a, b) => (b.s < a.s ? b : a));
         if (same.length) return this.focus(pick(same).n, 'move');
         const best = pick(scored).n, target = this.scopeOf(best);
@@ -183,11 +198,12 @@ class FocusEngine {
     snapshot() {
         const mem = {};
         this.memory.forEach((v, k) => { mem[k] = v; });
-        return { key: this.currentKey, memory: mem };
+        return { key: this.currentKey, memory: mem, content: this.contentKey, auto: this.lastReason === 'ensure' };
     }
     restore(snap) {
         this.memory = new Map();
         this.currentKey = null;
+        this.contentKey = (snap && snap.content) || null;
         if (snap) Object.keys(snap.memory || {}).forEach(k => this.memory.set(k, snap.memory[k]));
         this._restoring = true;
         try { return this.ensure(snap && snap.key); } finally { this._restoring = false; }
@@ -197,7 +213,8 @@ class FocusEngine {
 /**
  * Cost of moving from rect a to rect b in direction d; Infinity when b is not that way.
  * Distance along the direction (edge to edge, centre as tie-break) plus the sideways offset counted
- * three times, nothing for rects that overlap sideways. Left / right only reach rects that overlap the current
+ * three times, nothing for rects that overlap sideways. Up / down into a wide rect right below (or above) the current
+ * one: where its centre lies does not matter. Left / right only reach rects that overlap the current
  * one vertically (its beam); up / down may go diagonally (the next row's nearest item).
  */
 function score(a, b, d) {
@@ -211,7 +228,7 @@ function score(a, b, d) {
     const sideGap = horizontal ? Math.max(0, Math.max(a.y, b.y) - Math.min(a.y + a.h, b.y + b.h)) : Math.max(0, Math.max(a.x, b.x) - Math.min(a.x + a.w, b.x + b.w));
     // left / right stay in the beam (rows side by side): no diagonal jumps into another row
     if (horizontal && sideGap > 0) return Infinity;
-    const sideCentre = horizontal ? Math.abs(bcy - acy) : Math.abs(bcx - acx);
+    const sideCentre = horizontal ? Math.abs(bcy - acy) : b.x <= acx && b.x + b.w >= acx ? 0 : Math.abs(bcx - acx);
     return Math.max(0, edge) + ahead * 0.01 + sideGap * 3 + sideCentre * 0.5;
 }
 

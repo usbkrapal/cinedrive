@@ -27,6 +27,8 @@
 // any secret, every aside copy is deleted so an old key/password does not outlive its rotation.
 // A file that exists but cannot be read is NOT moved aside: defaults are served and set() refuses
 // with 'read_only' until a restart can read it.
+// ADR-0031: `tmdb.apiBase` / `tmdb.imageBase` of versions up to 0.1.4 are no settings any more: never served,
+// and the file is rewritten without them on load (a newer-schema file is left alone, as above).
 // Logs carry key names only, never values.
 // ADR-0026 (built-in TMDB key): opts.builtinTmdbKey is the build's own key (packages/core/
 // builtin_tmdb_key.js). tmdbKey() returns it when present; a stored `tmdb.key` (an earlier 0.1.0
@@ -64,6 +66,7 @@ function originOf(u) {
 }
 function sameOrigin(a, b) { const x = originOf(a); return x !== null && x === originOf(b); }
 const NOT_EXPORTED = ['playback.vimConsent', 'playback.vimArmed'];
+const REMOVED_KEYS = ['tmdb.apiBase', 'tmdb.imageBase'];
 const DRIVING_KEYS = ['playback.drivingMode', 'playback.vimConsent', 'playback.vimArmed'];
 
 function own(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
@@ -83,7 +86,7 @@ function storedSpec(key) {
  */
 function migrateV1(old) {
     const out = {};
-    const copy = ['ui.language', 'tmdb.key', 'tmdb.apiBase', 'tmdb.imageBase', 'tmdb.language', 'parser.timeoutS', 'torrserver.saveToDb'];
+    const copy = ['ui.language', 'tmdb.key', 'tmdb.language', 'parser.timeoutS', 'torrserver.saveToDb'];
     copy.forEach(k => { if (own(old, k)) out[k] = old[k]; });
     if (own(old, 'playback.resume')) out['player.resume'] = old['playback.resume'];
     const parsers = [];
@@ -161,12 +164,14 @@ class Settings {
                 if (r.ok) this.values[k] = r.value;
                 else this.log.warn('setting dropped: invalid stored value', { setting: k });
             });
+            const removed = REMOVED_KEYS.filter(k => own(doc.values, k));
+            if (removed.length) this.log.warn('setting removed: TMDB is asked only at its official hosts', { count: removed.length });
             const reinstalled = this._dropForeignConsent();
             this._repair();                    // memory only; a newer file is never rewritten
             A.ensurePrivate(this.file);
-            if (reinstalled && !this.status.readOnly) {
+            if ((reinstalled || removed.length) && !this.status.readOnly) {
                 try { this._write(this.values); } catch (e) {
-                    this.log.warn('consent drop not written; kept in memory', { code: String(e.code || 'error').slice(0, 20) });
+                    this.log.warn(reinstalled ? 'consent drop not written; kept in memory' : 'removed setting still in the file; not used', { code: String(e.code || 'error').slice(0, 20) });
                 }
             }
             if (this.status.migratedFrom) {

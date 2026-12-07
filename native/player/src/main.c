@@ -313,7 +313,7 @@ static void caps_json(const app_t *a, char *buf, size_t cap)
     hw = k->hw_ok && (k->h264 == CD_DEC_HW || k->hevc == CD_DEC_HW);
     /* hw.openTimeouts: hardware probes/opens that hit the 10 s watchdog in this process (> 0: software only) */
     snprintf(buf, cap,
-             "\"caps\":[\"sw\",\"mp_audio\",\"sessions\"%s%s],"
+             "\"caps\":[\"sw\",\"mp_audio\",\"sessions\",\"audio_cut\",\"audio_langs\"%s%s],"
              "\"codecs\":{\"h264\":\"%s\",\"hevc\":\"%s\"},"
              "\"hw\":{\"ok\":%s,\"reason\":\"%s\",\"api\":\"%d.%d\",\"openTimeouts\":%d}",
              hw ? ",\"msdk\"" : "", k->hevc != CD_DEC_NONE ? ",\"hevc\"" : "",
@@ -439,7 +439,7 @@ static void ui_open(app_t *a, conn_t *c, const cd_jobj *o, const cd_jmember *id)
     long long start = 0, track = -1;
     int autoplay = 1, r;
     const char *tok = NULL, *s = NULL;
-    const cd_jmember *at = cd_json_get(o, "audioTrack");
+    const cd_jmember *at = cd_json_get(o, "audioTrack"), *al = cd_json_get(o, "audioLangs");
     sess_t *e;
     /* No URL on this socket: the UI never sees it (ADR-0023, ADR-0017 §3 completed). */
     if (cd_json_get(o, "url")) { reply(c, id, "bad_request", "url", NULL); return; }
@@ -448,6 +448,12 @@ static void ui_open(app_t *a, conn_t *c, const cd_jobj *o, const cd_jmember *id)
     if (want_bool(o, "autoplay", 0, &autoplay) < 0) { reply(c, id, "bad_request", "autoplay", NULL); return; }
     if (at && !(at->type == CD_J_STR && strcmp(at->str, "auto") == 0)) {
         if (want_int(o, "audioTrack", 0, 63, 1, &track) < 0) { reply(c, id, "bad_request", "audioTrack", NULL); return; }
+    }
+    memset(&oa, 0, sizeof oa);
+    oa.nlangs = -1;
+    if (al && (al->type != CD_J_ARR || (oa.nlangs = cd_langs_parse(al->raw, al->rawlen, oa.langs)) < 0)) {
+        reply(c, id, "bad_request", "audioLangs", NULL);
+        return;
     }
     if (want_str(o, "title", 512, 0, &s) < 0) { reply(c, id, "bad_request", "title", NULL); return; }
     s = NULL;
@@ -502,14 +508,48 @@ static void handle_ui(app_t *a, conn_t *c, const cd_jobj *o, const cd_jmember *i
     }
     if (strcmp(cmd, "clock") == 0) {
         long long el = 0, mono = 0, fid = -1;
-        int applied;
+        cd_clock_res res;
+        char data[96], drift[40] = "";
         if (want_int(o, "elapsedMs", 0, MAX_MS, 1, &el) < 0 || want_int(o, "monoMs", 0, 9007199254740991LL, 1, &mono) < 0) {
             reply(c, id, "bad_request", "elapsedMs|monoMs", NULL);
             return;
         }
         if (want_int(o, "fileId", 0, 4294967295LL, 0, &fid) < 0) { reply(c, id, "bad_request", "fileId", NULL); return; }
-        applied = cd_player_clock(p, el, mono, fid);
-        reply(c, id, NULL, NULL, applied ? "{\"applied\":true}" : "{\"applied\":false}");
+        cd_player_clock(p, el, mono, fid, &res);
+        if (res.has_drift) snprintf(drift, sizeof drift, ",\"driftMs\":%lld", (long long)res.drift_ms);
+        if (res.applied) snprintf(data, sizeof data, "{\"applied\":true%s}", drift);
+        else snprintf(data, sizeof data, "{\"applied\":false,\"why\":\"%s\"%s}", res.why, drift);
+        reply(c, id, NULL, NULL, data);
+        return;
+    }
+    if (strcmp(cmd, "audioCut") == 0) {
+        long long ahead = 200, min = 3000;
+        const char *err, *detail = NULL;
+        cd_cut cut;
+        char data[4096 + 512]; /* path <= 639 bytes, each at most 6 when escaped */
+        cd_jw w;
+        if (want_int(o, "aheadMs", 0, 5000, 0, &ahead) < 0) { reply(c, id, "bad_request", "aheadMs", NULL); return; }
+        if (want_int(o, "minMs", 0, 60000, 0, &min) < 0) { reply(c, id, "bad_request", "minMs", NULL); return; }
+        err = cd_player_audio_cut(p, (int)ahead, (int)min, &cut, &detail);
+        if (err) { reply(c, id, err, detail, NULL); return; }
+        cd_jw_begin(&w, data, sizeof data);
+        cd_jw_int(&w, "fileId", cut.id);
+        cd_jw_str(&w, "path", cut.path);
+        cd_jw_int(&w, "startMs", cut.start_ms);
+        cd_jw_int(&w, "untilMs", cut.until_ms);
+        cd_jw_int(&w, "dueMonoMs", cut.due_mono_ms);
+        cd_jw_int(&w, "posMs", cut.pos_ms);
+        cd_jw_int(&w, "bytes", (long long)cut.bytes);
+        cd_jw_bool(&w, "final", cut.final);
+        if (cd_jw_end(&w) < 0) { reply(c, id, "internal", "audio_file", NULL); return; }
+        data[w.len - 1] = '\0'; /* the newline */
+        reply(c, id, NULL, NULL, data);
+        return;
+    }
+    if (strcmp(cmd, "rebuffer") == 0) {
+        int applied;
+        const char *err = cd_player_rebuffer(p, &applied);
+        reply(c, id, err, NULL, err ? NULL : applied ? "{\"applied\":true}" : "{\"applied\":false}");
         return;
     }
     if (strcmp(cmd, "audioPlayer") == 0) {
@@ -696,7 +736,10 @@ static void usage(void)
             "  --allow-local-files    sessions may name an absolute file path (tests, emulator)\n"
             "  --dns-lease PATH       mgu-uplink lease whose dns[] servers resolve host names\n"
             "                         (default " CD_DNS_DEFAULT_LEASE "; \"\" = system resolver only)\n"
-            "  --vq-max-ms N --vq-max-bytes N --buffer-ms N --audio-chunk-ms N --audio-max-bytes N\n"
+            "  --vq-max-ms N --vq-max-bytes N --buffer-ms N --audio-max-bytes N\n"
+            "  --buffer-soft-wait-ms N --buffer-soft-ms N   after N ms of Buffering less picture is enough (8000, 5000)\n"
+            "  --low-mem-mb N         MemAvailable below N MB: 16 MiB video queue (default 600, 0 = off)\n"
+            "  --meminfo PATH         tests only (default /proc/meminfo)\n"
             "  --net-retry-ms N --suspend-timeout-ms N --orphan-ms N --threads N --idle-close-ms N\n"
             "  --open-timeout-ms N    Resolving + Connecting cap (default 120000)\n"
             "  --http-connect-ms N --http-header-ms N --http-idle-ms N   HTTP timeouts (5000, 60000, 15000)\n"
@@ -730,6 +773,7 @@ int main(int argc, char **argv)
         STRARG("--ctl-socket", ctl_path)
         STRARG("--mgvf", cfg.mgvf_path)
         STRARG("--media-dir", cfg.media_dir)
+        STRARG("--meminfo", cfg.meminfo_path)
         STRARG("--mfx-lib", cfg.vdec.mfx_lib)
         STRARG("--va-lib", cfg.vdec.va_lib)
         STRARG("--va-drm-lib", cfg.vdec.va_drm_lib)
@@ -756,10 +800,12 @@ int main(int argc, char **argv)
         }
         NUMARG("--peer-uid", peer_uid, 0, 2147483646L)
         NUMARG("--ctl-peer-uid", ctl_peer_uid, 0, 2147483646L)
-        NUMARG("--vq-max-ms", cfg.vq_max_ms, 500, 60000)
+        NUMARG("--vq-max-ms", cfg.vq_max_ms, 500, 600000)
         NUMARG("--vq-max-bytes", cfg.vq_max_bytes, 65536, 256L * 1024 * 1024)
         NUMARG("--buffer-ms", cfg.start_ms, 0, 60000)
-        NUMARG("--audio-chunk-ms", cfg.audio_chunk_ms, 1000, 600000)
+        NUMARG("--buffer-soft-wait-ms", cfg.start_soft_wait_ms, 0, 600000)
+        NUMARG("--buffer-soft-ms", cfg.start_soft_ms, 0, 60000)
+        NUMARG("--low-mem-mb", cfg.low_mem_mb, 0, 65536)
         NUMARG("--audio-max-bytes", cfg.audio_max_bytes, 65536, 512L * 1024 * 1024)
         NUMARG("--net-retry-ms", cfg.net_retry_ms, 0, 3600000)
         NUMARG("--suspend-timeout-ms", suspend_timeout, 0, 86400000L)
@@ -778,7 +824,7 @@ int main(int argc, char **argv)
 #undef STRARG
     }
     if (cfg.max_w < 16 || cfg.max_h < 16 || cfg.max_w > 2048 || cfg.max_h > 2048 || cfg.vq_max_ms < 500
-        || cfg.vq_max_bytes < 65536 || cfg.start_ms < 0 || cfg.audio_chunk_ms < 1000 || cfg.net_retry_ms < 0
+        || cfg.vq_max_bytes < 65536 || cfg.start_ms < 0 || cfg.net_retry_ms < 0
         || cfg.dec_threads < 1 || cfg.dec_threads > 8 || strcmp(sock_path, ctl_path) == 0) {
         usage();
         return 2;

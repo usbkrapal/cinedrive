@@ -3,9 +3,10 @@
 // image.get (docs/CORE_API.md §5, ARCHITECTURE §6.4, ADR-0025): fetch a TMDB image, decode
 // (JPEG baseline / PNG, pure JS, size-capped), scale, premultiply, write <imgDir>/<key>.rgba.
 //
-//   const svc = createImageService({ store, http, imageBase: () => '' | a user-set https base URL, log });
+//   const svc = createImageService({ store, http, log });
 //   await svc.get({path, size, w?, h?, fit}, signal) -> {key, file, w, h, stride, bytes, format, premultiplied}
-// - URL: <imageBase or https://image.tmdb.org/t/p>/<size><path>. Image requests carry no key.
+// - URL: https://image.tmdb.org/t/p/<size><path>, only that host, no redirects (tmdb_hosts.js,
+//   ADR-0031). Image requests carry no key.
 // - Input ≤ 2 MiB (maxInputBytes), 15 s timeout; same (path,size,w,h,fit) in flight -> one fetch.
 // - Shared work is bounded (a slow or hostile image host must not pile work up in Core): at most
 //   `maxFetches` (4) fetches at a time, at most `maxJobs` (16) distinct images in flight (more: ipc
@@ -17,6 +18,10 @@
 //   Size caps: ≤ 8192 px per side; JPEG ≤ 9 Mpx, PNG ≤ 4 Mpx (maxPngPixels).
 // - Errors (ipc codes): not_found (404 / bad path), tls, dns, unreachable, timeout, canceled, upstream (other
 //   statuses, not an image, progressive JPEG or other unsupported format, too big).
+// - A picture in a format we cannot decode (progressive JPEG, too many pixels) is remembered for
+//   BAD_MS, so the UI's retry every 15 s does not download it again. Measured 2026-12-06 from a desk:
+//   image.tmdb.org serves some sizes of some pictures (often cast photos) as progressive JPEG.
+// - The reason behind `upstream` is logged (WARN, the same reason at most once a minute).
 // Logs: host only, never the path's query (there is none) or headers.
 
 const crypto = require('crypto');
@@ -26,19 +31,20 @@ const { decodePng, MAX_PIXELS: PNG_MAX_PIXELS } = require('./png_decoder');
 const R = require('./image_resize');
 const { runSliced } = require('./slice_runner');
 const { createCancelSource } = require('../networking/cancel_token');
+const { onlyHost, IMAGE_HOST, OFFICIAL_IMAGE_BASE } = require('../providers/tmdb/tmdb_hosts');
 const logSilent = require('../log/log').silent;
 
-const OFFICIAL_IMAGE_BASE = 'https://image.tmdb.org/t/p';
+const BAD_MS = 3600000, BAD_MAX = 500, NOTE_MS = 60000;
 const PATH_RE = /^\/[A-Za-z0-9._-]{1,200}$/;
 
-/** File key of a request; `base` (the image base URL in use) is part of it, so a switch of
- *  tmdb.imageBase never serves pictures fetched from the previous server. */
-function keyOf(a, base) {
-    return 'img_' + crypto.createHash('sha1').update([a.path, a.size, a.w || 0, a.h || 0, a.fit || 'cover', base || OFFICIAL_IMAGE_BASE].join('|')).digest('hex').slice(0, 40);
+/** File key of a request. The image base is part of it: pictures an older version fetched from a
+ *  user-set address (ADR-0031) have other keys and are never served. */
+function keyOf(a) {
+    return 'img_' + crypto.createHash('sha1').update([a.path, a.size, a.w || 0, a.h || 0, a.fit || 'cover', OFFICIAL_IMAGE_BASE].join('|')).digest('hex').slice(0, 40);
 }
 
 function createImageService(opts) {
-    const store = opts.store, http = opts.http;
+    const store = opts.store, http = onlyHost(opts.http, IMAGE_HOST);
     const log = opts.log || logSilent;
     const maxInput = opts.maxInputBytes || 2 * 1024 * 1024;
     const timeoutMs = opts.timeoutMs || 15000;
@@ -48,6 +54,17 @@ function createImageService(opts) {
     const decodeCaps = { maxSide: opts.maxSide || 8192, maxPixels: opts.maxPixels || 9000000 };
     const pngCaps = { maxSide: decodeCaps.maxSide, maxPixels: Math.min(decodeCaps.maxPixels, opts.maxPngPixels || PNG_MAX_PIXELS) };
     const inflight = new Map();         // key -> {p, waiters, cancel}
+    const bad = new Map();              // key -> {what, at}: undecodable pictures, oldest first
+    const noted = new Map();            // reason -> time of its last log line
+    const clock = typeof opts.clock === 'function' ? opts.clock : Date.now;
+    /** @param {string} why a fixed text, a status or a decoder message (no path, no URL) */
+    function note(why) {
+        const now = clock(), last = noted.get(why);
+        if (last !== undefined && now >= last && now - last < NOTE_MS) return;
+        if (noted.size >= 50) noted.clear();
+        noted.set(why, now);
+        log.warn('picture not usable', { why: why });
+    }
     const stats = { fetched: 0, decoded: 0, failed: 0, aborted: 0, busy: 0 };
 
     /** Counting semaphore whose waiters leave the queue when their token aborts. */
@@ -71,13 +88,8 @@ function createImageService(opts) {
     }
     const decodes = semaphore(maxDecodes), fetches = semaphore(maxFetches);
 
-    function baseUrl() {
-        const b = typeof opts.imageBase === 'function' ? opts.imageBase() : '';
-        return (b || OFFICIAL_IMAGE_BASE).replace(/\/+$/, '');
-    }
-
     async function fetchImage(a, signal) {
-        const url = baseUrl() + '/' + a.size + a.path;
+        const url = OFFICIAL_IMAGE_BASE + '/' + a.size + a.path;
         let res;
         try {
             res = await http.request({ method: 'GET', url: url, headers: { Accept: 'image/jpeg, image/png', 'User-Agent': 'CINEDRIVE' }, timeoutMs: timeoutMs, maxBytes: maxInput, signal: signal });
@@ -85,6 +97,7 @@ function createImageService(opts) {
             const code = e && e.code;
             if (code === 'ECANCELED') throw ipcError('canceled');
             if (code === 'ETIMEDOUT') throw ipcError('timeout', 'images');
+            if (code === 'ETOOBIG') note('larger than 2 MiB');
             if (code === 'ETOOBIG') throw ipcError('upstream', 'image larger than 2 MiB');
             if (e && e.tls) throw ipcError('tls', 'images');
             // same split as core_errors.networkKind (contract 1.1): the name did not resolve -> dns
@@ -93,7 +106,7 @@ function createImageService(opts) {
         }
         stats.fetched++;
         if (res.status === 404) throw ipcError('not_found', 'image');
-        if (res.status !== 200) throw ipcError('upstream', 'images HTTP ' + res.status);
+        if (res.status !== 200) { note('HTTP ' + (res.status | 0)); throw ipcError('upstream', 'images HTTP ' + res.status); }
         return Buffer.isBuffer(res.body) ? res.body : Buffer.from(res.body || '');
     }
 
@@ -126,7 +139,13 @@ function createImageService(opts) {
             if (e && e.code === 'ECANCELED') throw ipcError('canceled');
             stats.failed++;
             const what = e && /UNSUPPORTED/.test(e.code) ? 'unsupported image format' : e && /TOO_LARGE/.test(e.code) ? 'image too large' : 'bad image data';
-            log.debug('image decode failed', { code: String(e && e.code || 'error').slice(0, 24) });
+            note(String(e && e.message || 'error').slice(0, 60));
+            // the same bytes would come again; bad data may be a broken transfer and is asked again
+            if (what !== 'bad image data') {
+                bad.delete(key);
+                if (bad.size >= BAD_MAX) bad.delete(bad.keys().next().value);
+                bad.set(key, { what: what, at: clock() });
+            }
             throw ipcError('upstream', what);
         } finally { decodes.release(); }
     }
@@ -137,10 +156,12 @@ function createImageService(opts) {
 
     async function get(a, signal) {
         if (!PATH_RE.test(a.path || '')) throw ipcError('not_found', 'image path');
-        const key = keyOf(a, baseUrl());
+        const key = keyOf(a);
         const hit = store.get(key);
         if (hit) return reply(hit);
         if (signal && signal.aborted) throw ipcError('canceled');
+        const known = bad.get(key), age = known ? clock() - known.at : 0;
+        if (known && age >= 0 && age < BAD_MS) throw ipcError('upstream', known.what);
         let job = inflight.get(key);
         if (!job) {
             if (inflight.size >= maxJobs) { stats.busy++; throw ipcError('busy', 'images'); }

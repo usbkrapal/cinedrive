@@ -12,7 +12,7 @@ const TABS = ['continue', 'bookmarks', 'history'];
 function libraryScreen(app) {
     const m = { tab: 'continue', slots: { continue: { status: 'idle' }, bookmarks: { status: 'idle' }, history: { status: 'idle' } } };
     const scr = { id: 'library', section: 'library', initialFocus: 'lib:tab:continue', model: m };
-    const calls = { continue: ['library.continue.list', { limit: 40 }], bookmarks: ['library.bookmark.list', { limit: 100, offset: 0 }], history: ['library.history.list', { limit: 100, offset: 0 }] };
+    const calls = { continue: ['library.continue.list', { limit: 50 }], bookmarks: ['library.bookmark.list', { limit: 100, offset: 0 }], history: ['library.history.list', { limit: 100, offset: 0 }] };
     function load(tab) { const c = calls[tab]; return U.load(app, scr, m.slots[tab], c[0], c[1], { keep: true }); }
     scr.load = load;
     scr.onShow = () => { if (m.slots[m.tab].status === 'idle') load(m.tab); };

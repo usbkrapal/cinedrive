@@ -47,15 +47,20 @@ hidden credentials in the app**. A Telegram bot token inside the package would b
 5. **Redaction (Core).** Every string goes through `packages/core/report_compose.js` `scrubber`:
    literal masking of every secret setting value and login and of the built-in TMDB key in every form
    it can take in a line (as is, JSON-escaped once and twice, `\uXXXX`-escaped, percent-encoded in
-   either case and with strict encoding, form-encoded with `+`); logins of 2 characters as whole words
-   only (1-character values are not masked); the log redactor again; magnets (also percent-encoded),
+   either case and with strict encoding, form-encoded with `+`; also `login:password`, plain and
+   base64). Revised in 0.1.4: values shorter than 8 characters without unusual symbols are masked only
+   where they can be the credential (whole words in free text; next to `user`/`login`/`password` or in
+   `user:pass@` when the value is also a word of our own log texts), never inside JSON keys, fixed codes
+   or the sound summary. Before that, a short login that was part of common words cut up field names in
+   the first car report and could be guessed from what was left. One-label host names (`nas`) follow the
+   same rule; 1-character values are not masked. Then the log redactor again; magnets (also percent-encoded),
    `urn:btih:` / `urn:btmh:` masked; URLs reduced to `scheme://[lan|ip|name][:port]/…` (official TMDB
    hosts keep host and path); configured host names, bare IPv4 and IPv6 addresses (also bracketed with
    a port) and host names the text marks as hosts (DNS errors, `host`/`hostname` fields, redirects,
    `name:port`) replaced by their kind; 64/40-hex and 32-base32 info-hashes in any case, also glued to
    `_` or letters, masked; control characters removed. Proven with FIXTURE secrets in `packages/core/test/report.test.js`.
 6. **Size.** Body ≤ 48 KiB (the relay accepts 64 KiB): the oldest Core log lines go first (down to the
-   newest 50), then UI lines (down to 20), then the rest; the preview reply (the body as a JSON string)
+   newest 50), then UI lines (down to 20, or to the sound summary at the end when it is longer), then the rest; the preview reply (the body as a JSON string)
    stays under the 64 KiB IPC line. `truncated: true` marks a cut report.
 7. **Offline.** Network failures, timeouts, 408, 429 and 5xx keep the report in
    `<state>/reports/<reportId>.json` (0600, at most 5, oldest dropped, 30 days max). Re-sent on Core

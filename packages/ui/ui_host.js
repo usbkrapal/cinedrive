@@ -5,6 +5,14 @@
 //     inside the safe area: X_READY's app area (mgu-render/1), else the screen minus the HMI's back
 //     column (x 0..84, ARCHITECTURE §6.6). Outside it the frame stays see-through (CLEAR 0), so the HMI's
 //     status strip and back arrow show; touch is claimed for the safe area only.
+//   - Full screen (ADR-0030): a screen whose root has props.claim (touch rects) paints outside the safe area.
+//     The claim goes out before the first such frame and the safe area's claim after the first frame without
+//     it, so what we cover is always ours and no other screen keeps it. areaHooks: {cover(on), back(why), error()}.
+//   - X_STATE ('state'): offScreen = the renderer took us off the screen (camera, a popup it saw itself). Frames go
+//     on (it holds the newest one for our return); back('state') is called when we leave and when we return.
+//   - Coming back, the current frame goes out before SHOW 1: the renderer shows its last frame at once.
+//   - A frame that cannot be drawn (scene.render throws) is replaced by an empty one: the old frame, perhaps with a
+//     picture the park gate took away, is not repeated. Silence would not do: the grab messages keep us shown.
 //   - Frames: sent only when the scene is dirty (paced by the renderer's TICK), plus the last frame again
 //     after 1 s of quiet (the renderer hides an app silent for 3 s, PROTOCOL.md "Video").
 //   - Resources: glyph atlases and pictures a frame uses are uploaded before it, once per connection.
@@ -17,6 +25,17 @@
 //   - refresh(screen): a screen's data changed: its tree is built again (focus and scroll positions kept);
 //     a covered screen is rebuilt when it comes back on top. A touch in progress goes on in the new tree
 //     (_keepFinger); a list the finger scrolled does not jump back to the focused row.
+//   - screen.onInput(ev) sees every input first: {rotate} | {tilt} | {press} and, for touch, {touch: 'down', node, y}
+//     and {touch: 'up', tap, empty, missed, y} (empty: nothing pressable was under the finger; missed: it left a
+//     holdTap button without pressing it). true = taken: a controller event does nothing else, a 'down' drops the
+//     whole gesture. screen.onVisible(): the surface is up again; screen.onRefreshed(): after its refresh().
+//   - screen.quietTouch: while the last input was a touch the focus of this screen is not drawn (scene.setQuiet). It
+//     stays where it is; the next controller input draws it again. A dialog always shows its focus.
+//   - A button with props.holdTap (the player's off switch) takes a finger that slips: lifted anywhere in the box
+//     it went down on, also after a rebuild that changed the label.
+//   - A node with props.onDrag({phase: 'down' | 'move' | 'up' | 'cancel', x, y}) (the player's progress line) owns the
+//     finger that goes down on it: no tap, no scrolling, also across a rebuild that keeps its key. Returning false lets
+//     go of it. 'cancel': a dialog or another screen came up, the surface went away, the node is gone.
 //   - Back: screen.onBack(source) may take it first (a dialog closes); else the stack pops.
 //   - A screen whose build throws draws its buildError(ctx, e) frame, else the host's error frame
 //     («Ошибка экрана: …» + Назад; texts in host.errorStrings); a push that still fails is undone by the
@@ -49,6 +68,19 @@ function viewportFor(screen, xready) {
     return { w: w, h: h, safe: { x: left, y: 0, w: w - left, h: h }, source: 'fallback' };
 }
 
+/**
+ * Full screen on this renderer: what it paints and which touch it claims, or null (today's area only).
+ * iDrive 7 only (1920x720), a native renderer with touch, video and the front gate, and a known app area.
+ * The claim leaves out the HMI's back column (x 0..84) on every renderer: BMW's buttons there stay usable.
+ * @returns {null|{film:{x:number,y:number,w:number,h:number}, claim:{x:number,y:number,w:number,h:number}}}
+ */
+function fullAreaFor(view, xready, native) {
+    const c = xready && xready.caps;
+    if (!view || view.w !== 1920 || view.h !== 720 || view.source !== 'x-ready' || native === false) return null;
+    if (!c || !c.touch || !c.video || !c.frontGate || view.safe.x < HMI_BACK_COLUMN) return null;
+    return { film: { x: 0, y: 0, w: view.w, h: view.h }, claim: { x: HMI_BACK_COLUMN, y: 0, w: view.w - HMI_BACK_COLUMN, h: view.h } };
+}
+
 class UiHost {
     /**
      * @param {{link: object, theme: object, text: object, images?: object, log?: object,
@@ -72,6 +104,11 @@ class UiHost {
         this.visible = false;            // the app wants the surface (MAIN up and in front)
         this.hmiHidden = false;          // the renderer hid us (CLOSED) and we have not shown again yet
         this.view = null;
+        this.claimed = null;             // the claim of this connection (JSON)
+        this.covering = false;           // the last frame sent paints outside the safe area (full screen)
+        this.onScreen = null;            // X_STATE on this connection (null: not told)
+        this.offScreen = false;          // we were on the screen and the renderer took us off
+        this.areaHooks = { cover() {}, back() {}, error() {} };
         this.lastWords = null;
         this.lastSent = 0;
         this.pending = null;
@@ -102,6 +139,7 @@ class UiHost {
         on('ccu', guard('ccu', v => this.controller(v)));
         on('close', guard('close', () => { this.lastWords = null; this.wantFrame = false; this.drops = []; }));
         on('closed', guard('closed', () => this._closed()));
+        on('state', guard('state', s => this._state(s.onScreen)));
         this.keepTimer = this.timers.setInterval(guard('keepalive', () => this._keepAlive()), 500);
         if (this.keepTimer && this.keepTimer.unref) this.keepTimer.unref();
         return this;
@@ -128,17 +166,41 @@ class UiHost {
         this.view = view;
         this.log.info('ui: renderer ready ' + view.w + 'x' + view.h + ', safe area ' + JSON.stringify(view.safe) + ' (' + view.source + ')');
         this.link.place({ x: 0, y: 0, w: view.w, h: view.h, scale: 1, ox: 0, oy: 0 });
-        this.link.claim([view.safe]);
+        this.claimed = this.onScreen = null;
+        this.offScreen = false;
+        this._cover(null);
+        this._claim([view.safe]);
         this.scene.ctx.pictures = this.link.native !== false;    // upstream dialect: placeholders only
         if (!this.scene.ctx.pictures) this.log.warn('ui: renderer without mgu-render/1: pictures drawn as placeholders');
         this.scene.setViewport(view.w, view.h);
         if ((changed || !this.scene.root) && this.nav.depth) this.nav.rebuild();
         this.hmiHidden = false;                                   // a new connection: the renderer shows what we ask
         if (this.closedTimer) { this.timers.clearTimeout(this.closedTimer); this.closedTimer = null; }
-        if (this.visible) { this.link.show(true); this.link.grab(true); }
+        if (this.visible) { this._hook('back', 'connect'); this.link.show(true); this.link.grab(true); }
         this.lastWords = null;
         this.invalidate();
     }
+    _claim(rects) {
+        const key = JSON.stringify(rects);
+        if (key === this.claimed) return;
+        this.link.claim(rects);
+        this.claimed = key;
+    }
+    _cover(claim) {
+        if (this.covering === !!claim) return;
+        this.covering = !!claim;
+        this._hook('cover', this.covering);
+    }
+    /** X_STATE. Also the answer to our own SHOW 0/1: then the hook finds nothing left to do. */
+    _state(on) {
+        const left = this.onScreen === true && !on, returned = this.offScreen && on;
+        this.onScreen = on;
+        if (!left && !returned) return;
+        if (left) this._drag('cancel');
+        this.offScreen = left;
+        if (this.visible) this._hook('back', 'state');
+    }
+    _hook(name, arg) { try { this.areaHooks[name](arg); } catch (e) { this.log.error('area ' + name + ': ' + (e && e.stack || e)); } }
 
     _mount(entry) {
         if (!this.view) return;               // built when the renderer has told the viewport (_ready)
@@ -186,8 +248,9 @@ class UiHost {
         this._keepFinger(old);
         // focus picked automatically (the wanted node was not built yet): the screen's initial focus once it exists
         const want = (auto || !snap || !snap.key) && screen.initialFocus && this.scene.find(screen.initialFocus) ? screen.initialFocus : snap && snap.key;
-        this.focus.restore({ key: want || screen.initialFocus || null, memory: snap ? snap.memory : {} });
+        this.focus.restore({ key: want || screen.initialFocus || null, memory: snap ? snap.memory : {}, content: snap && snap.content });
         if (auto && snap && want === snap.key) this.focus.lastReason = 'ensure';   // still the automatic pick
+        this._tell('onRefreshed');
         this.invalidate();
         return true;
     }
@@ -208,14 +271,26 @@ class UiHost {
         this.visible = on;
         this.hmiHidden = false;
         if (this.closedTimer) { this.timers.clearTimeout(this.closedTimer); this.closedTimer = null; }
-        this._surface(on);
+        this._surface(on, 'visible');
     }
-    _surface(on) {
+    _surface(on, why) {
         this.rotary.reset();
+        this._drag('cancel');
         this.finger = null;
         if (this.longTimer) { this.timers.clearInterval(this.longTimer); this.longTimer = null; }
+        if (on) {
+            this._tell('onVisible');
+            this._hook('back', why);           // after a popup, a call, CLOSED: the screen may choose its area anew
+            this.lastWords = null;
+            try { this.flush(true); } catch (e) { this.log.error('frame: ' + (e && e.stack || e)); }   // before SHOW 1
+        }
         if (this.link.ready) { this.link.show(on); this.link.grab(on); }
-        if (on) { this.lastWords = null; this.invalidate(); }
+        if (on) this.invalidate();
+    }
+    /** Calls an optional hook of the screen on top; its error is only logged. */
+    _tell(hook) {
+        const s = this.topScreen();
+        if (s && s[hook]) try { s[hook](); } catch (e) { this.log.error(hook + ' ' + s.id + ': ' + (e && e.stack || e)); }
     }
     /** CLOSED: the renderer hid us (the HMI was touched outside our claims). */
     _closed() {
@@ -223,6 +298,7 @@ class UiHost {
         if (!this.visible) return;
         this.hmiHidden = true;
         this.rotary.reset();
+        this._drag('cancel');
         this.finger = null;
         this.link.grab(false);                                    // the knob goes back to the HMI
         if (this.closedTimer) this.timers.clearTimeout(this.closedTimer);
@@ -231,7 +307,7 @@ class UiHost {
             if (!this.visible || !this.hmiHidden) return;         // MAIN closed or covered meanwhile: setVisible decides
             this.hmiHidden = false;
             this.log.info('ui: showing again after CLOSED');
-            try { this._surface(true); } catch (e) { this.log.error('closed: ' + (e && e.stack || e)); }
+            try { this._surface(true, 'closed'); } catch (e) { this.log.error('closed: ' + (e && e.stack || e)); }
         }, CLOSED_RESYNC_MS);
     }
 
@@ -265,12 +341,12 @@ class UiHost {
         return this.timers.setTimeout(() => { try { fn(); } catch (e) { this.log.error('timer: ' + (e && e.stack || e)); } this.invalidate(); }, ms);
     }
 
-    /** Sends a frame if the scene is dirty and the renderer can take it. @returns {boolean} sent */
-    flush() {
+    /** Sends a frame if the scene is dirty and the renderer can take it (now: without waiting for its TICK). @returns {boolean} sent */
+    flush(now) {
         const L = this.link;
         if (!L.ready || !L.placement || !this.shown || !this.scene.root) return false;
         if (!this.scene.dirty && this.lastWords && !this.drops.length) return false;   // (drops pending: redraw without them first)
-        if (L.waiting && this.now() - this.lastSent < TICK_WAIT_MS) {
+        if (!now && L.waiting && this.now() - this.lastSent < TICK_WAIT_MS) {
             this.wantFrame = true;
             if (!this.tickTimer) {
                 this.tickTimer = this.timers.setTimeout(() => {
@@ -281,17 +357,34 @@ class UiHost {
             return false;
         }
         this.wantFrame = false;
-        const r = this.scene.render();
+        this._byTouch();
+        let r;
+        try { r = this.scene.render(); } catch (e) { this._sendEmpty(e); return false; }
         this.stats.recorded += r.recorded;
+        this._tell('onDrawn');              // laid out and drawn: lists look where the user is (card_pager.js)
         const words = new Uint32Array(r.words);
         if (this.lastWords && sameWords(words, this.lastWords) && this.now() - this.lastSent < KEEPALIVE_MS) { this.stats.skipped++; this._sendDrops(); return false; }
         this._upload(r);
+        const claim = this.scene.root.props.claim || null;
+        if (claim) this._claim(claim);
         L.sendFrame(words);
+        if (!claim) this._claim([this.view.safe]);
+        this._cover(claim);
         this.lastWords = words;
         this.lastSent = this.now();
         this.stats.frames++;
         this._sendDrops();                  // after the FRAME that no longer uses them
         return true;
+    }
+    /** The scene cannot be drawn: an empty frame (no picture, nothing covered) and the safe area's claim. */
+    _sendEmpty(e) {
+        this.log.error('frame: ' + (e && e.stack || e));
+        this.lastWords = new Uint32Array(this.scene.out.reset().clear(0).words());
+        this.link.sendFrame(this.lastWords);
+        this.lastSent = this.now();
+        this._claim([this.view.safe]);
+        this._cover(null);
+        this._hook('error');
     }
     _sendDrops() {
         if (!this.drops.length) return;
@@ -335,10 +428,20 @@ class UiHost {
             }, 100);
         }
     }
+    /** What the last input was; a screen with quietTouch draws its focus only for the controller. */
+    _byTouch(on) { if (on !== undefined) this.byTouch = on; const t = this.topScreen(); this.scene.setQuiet(!!(this.byTouch && t && t.quietTouch && !this.scene.activeTrap())); }
+    /** The screen on top takes this input itself (screen.onInput); an error there never blocks the input. */
+    _taken(ev) {
+        const s = this.topScreen();
+        if (!s || !s.onInput) return false;
+        try { return s.onInput(ev) === true; } catch (e) { this.log.error('onInput ' + s.id + ': ' + (e && e.stack || e)); return false; }
+    }
     /** A decoded controller event: {rotate} | {tilt} | {press: 'short'|'long'}. */
     input(ev) {
         try {
-            if (ev.rotate) this.focus.rotate(ev.rotate);
+            this._byTouch(false);
+            if (this._taken(ev)) { /* nothing else */ }
+            else if (ev.rotate) this.focus.rotate(ev.rotate);
             else if (ev.tilt) { if (!this.focus.move(ev.tilt) && ev.tilt === 'left') this.back('tilt'); }
             else if (ev.press === 'short') this.focus.activate();
             else if (ev.press === 'long') this.back('long-press');
@@ -356,14 +459,35 @@ class UiHost {
         const f = this.finger, s = this.scene;
         if (!f || f.root !== oldRoot) return;       // (a finger from another screen: touch() drops it)
         f.root = s.root;
+        if (f.grab) { const g = s.find(f.grab.key); if (g && g.props.onDrag && g.isShown()) f.grab = g; else this._drag('cancel'); }
         if (f.scroll) { const sv = s.find(f.scroll.key); f.scroll = sv && sv.kind === 'scroll' ? sv : null; }
         const was = f.node;
         if (!was) return;
         const now = f.drag ? null : s.find(was.key);
-        f.node = now && pressSignature(now) === pressSignature(was) ? now : null;
+        f.node = now && ((f.hold && now.props.holdTap) || pressSignature(now) === pressSignature(was)) ? now : null;
         if (!f.node) return;
         f.onPress = f.onPress || was.props.onPress;
         now.pressed = was.pressed;
+    }
+
+    /** Tells the node that owns the finger (props.onDrag). */
+    _drag(phase, x, y) {
+        const f = this.finger, g = f && f.grab;
+        if (!g) return;
+        const last = phase === 'up' || phase === 'cancel';
+        if (last) f.grab = null;
+        let keep = false;
+        try { keep = g.props.onDrag({ phase: phase, x: x, y: y }) !== false; } catch (e) { this.log.error('onDrag ' + g.key + ': ' + (e && e.stack || e)); }
+        if (!keep) f.grab = null;
+    }
+
+    /** The finger goes up at (x, y): does it press its button? */
+    _pressed(f, x, y) {
+        const s = this.scene, n = f.node, h = f.hold;
+        if (f.drag || !n) return false;
+        const trap = s.activeTrap(), held = h && n.isShown() && x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h && (!trap || !!n.closest(p => p === trap));
+        // after a rebuild the button must also be reachable: not under a dialog that came up meanwhile
+        return (held || s.hitTest(x, y) === n) && (!f.onPress || !n.props.focusable || this.focus.focusables().indexOf(n) >= 0);
     }
 
     /** TOUCH: phase 1 down, 2 move, 3 up; logical px. */
@@ -374,16 +498,25 @@ class UiHost {
         if (this.finger && this.finger.root !== s.root) {     // another screen came up under the finger
             const n = this.finger.node;
             if (n) { n.pressed = false; n.markPaintDirty(); }
+            this._drag('cancel');
             this.finger = null;
         }
         if (phase === 1) {
-            const node = s.hitTest(x, y);
-            // scroll: chosen when a drag starts; onPress: set by _keepFinger
-            this.finger = { x: x, y: y, lx: x, ly: y, root: s.root, node: node, scroll: null, drag: false, onPress: null };
+            this._byTouch(true);
+            this._drag('cancel');                   // (the last finger's 'up' was lost)
+            let node = s.hitTest(x, y);
+            const root = s.root;
+            if (this._taken({ touch: 'down', node: node, y: y })) { this.finger = null; this.invalidate(); return; }
+            if (s.root !== root) { s.layout(); node = s.hitTest(x, y); }        // onInput rebuilt the screen
+            const grab = node && node.props.onDrag ? node : null;
+            if (grab) node = null;
+            // scroll: chosen when a drag starts; onPress: set by _keepFinger; hold: the box of a holdTap button
+            this.finger = { x: x, y: y, lx: x, ly: y, root: s.root, node: node, grab: grab, empty: !node && !grab, scroll: null, drag: !!grab, onPress: null, hold: node && node.props.holdTap ? node.frame : null };
             if (node) { node.pressed = true; node.markPaintDirty(); }
+            this._drag('down', x, y);
         } else if (this.finger) {
             const f = this.finger;
-            if (!f.drag && (Math.abs(x - f.x) > DRAG_PX || Math.abs(y - f.y) > DRAG_PX)) {
+            if (!f.drag && !f.hold && (Math.abs(x - f.x) > DRAG_PX || Math.abs(y - f.y) > DRAG_PX)) {
                 f.drag = true;
                 f.scroll = dragTarget(s.scrollAt(f.x, f.y), Math.abs(x - f.x), Math.abs(y - f.y));
                 if (f.node) { f.node.pressed = false; f.node.markPaintDirty(); }
@@ -396,12 +529,17 @@ class UiHost {
                 f.scroll.state.touched = true;      // the user's position: a rebuild keeps it (focus.restore)
                 scrollBy(f.scroll, f.scroll.props.direction === 'y' ? f.ly - y : f.lx - x);
             }
+            if (f.grab) {
+                const trap = s.activeTrap();
+                this._drag(trap && !f.grab.closest(n => n === trap) ? 'cancel' : phase === 3 ? 'up' : 'move', x, y);
+            }
             f.lx = x; f.ly = y;
             if (phase === 3) {
+                const press = this._pressed(f, x, y);
                 this.finger = null;
+                this._taken({ touch: 'up', tap: !f.drag, empty: f.empty && !s.hitTest(x, y), missed: !!f.hold && !press, y: y });
                 if (f.node) { f.node.pressed = false; f.node.markPaintDirty(); }
-                // after a rebuild the button must also be reachable: not under a dialog that came up meanwhile
-                if (!f.drag && f.node && s.hitTest(x, y) === f.node && (!f.onPress || this.focus.focusables().indexOf(f.node) >= 0)) {
+                if (press) {
                     if (f.node.props.focusable) this.focus.focus(f.node, 'touch');
                     this.focus.activate(f.node, f.onPress);
                 }
@@ -457,4 +595,4 @@ function sameWords(a, b) {
     return true;
 }
 
-module.exports = { UiHost: UiHost, viewportFor: viewportFor, HMI_BACK_COLUMN: HMI_BACK_COLUMN, KEEPALIVE_MS: KEEPALIVE_MS, CLOSED_RESYNC_MS: CLOSED_RESYNC_MS };
+module.exports = { UiHost: UiHost, viewportFor: viewportFor, fullAreaFor: fullAreaFor, HMI_BACK_COLUMN: HMI_BACK_COLUMN, KEEPALIVE_MS: KEEPALIVE_MS, CLOSED_RESYNC_MS: CLOSED_RESYNC_MS };

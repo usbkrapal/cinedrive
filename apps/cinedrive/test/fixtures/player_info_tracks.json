@@ -1,0 +1,80 @@
+{
+ "seq": 6,
+ "ev": "info",
+ "durationMs": 4026,
+ "container": "matroska",
+ "video": {
+  "codec": "h264",
+  "profile": "Constrained Baseline",
+  "w": 640,
+  "h": 360,
+  "fps": 30.0,
+  "decoder": "sw",
+  "pixfmt": "yuv420p"
+ },
+ "audio": [
+  {
+   "index": 1,
+   "codec": "aac",
+   "channels": 2,
+   "default": false,
+   "selected": true,
+   "lang": "eng",
+   "title": "Original"
+  },
+  {
+   "index": 2,
+   "codec": "ac3",
+   "channels": 6,
+   "default": true,
+   "selected": false,
+   "lang": "rus",
+   "title": "Дубляж 5.1"
+  },
+  {
+   "index": 3,
+   "codec": "aac",
+   "channels": 2,
+   "default": false,
+   "selected": false,
+   "lang": "rus",
+   "title": "Комментарии режиссёра"
+  },
+  {
+   "index": 4,
+   "codec": "aac",
+   "channels": 2,
+   "default": false,
+   "selected": false,
+   "lang": "rus",
+   "title": "Профессиональный многоголосый закадровый перевод студии FIXTURE, по"
+  },
+  {
+   "index": 5,
+   "codec": "aac",
+   "channels": 2,
+   "default": false,
+   "selected": false,
+   "lang": "rus",
+   "title": "Дубляж [FIXTURE]"
+  },
+  {
+   "index": 6,
+   "codec": "aac",
+   "channels": 2,
+   "default": false,
+   "selected": false,
+   "lang": "ger"
+  },
+  {
+   "index": 7,
+   "codec": "aac",
+   "channels": 2,
+   "default": false,
+   "selected": false,
+   "lang": "",
+   "title": "Без языка"
+  }
+ ],
+ "subs": []
+}

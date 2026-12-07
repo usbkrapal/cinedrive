@@ -176,6 +176,13 @@ function parseEpisode(text) {
     return null;
 }
 
+/** "[Group] Name - 01 [720p]", "- 01-12": how fan groups number episodes. Only for a series request. @returns {string|null} */
+function parseGroupEpisode(text) {
+    const m = /^\s*\[[^\]]{1,60}\].*?\s[-\u2013]\s?(\d{1,4})(?:v\d)?(?:\s?-\s?(\d{1,4}))?(?:\s+END)?\s*(?=[[(]|$|\.[a-z0-9]{2,4}$)/i.exec(text);
+    if (!m || isYear(Number(m[1])) || (m[2] && Number(m[2]) < Number(m[1]))) return null;
+    return m[2] && Number(m[2]) !== Number(m[1]) ? Number(m[1]) + '-' + Number(m[2]) : String(Number(m[1]));
+}
+
 /** @returns {number|null} the first plausible year 1900..2099 in brackets or between separators */
 function parseYear(text) {
     const m = /(?:^|[^0-9])((?:19|20)\d{2})(?![0-9])/.exec(text);
@@ -212,4 +219,4 @@ function parseReleaseTitle(title) {
     };
 }
 
-module.exports = { parseReleaseTitle: parseReleaseTitle, parseSeasons: parseSeasons, parseEpisode: parseEpisode, parseYear: parseYear };
+module.exports = { parseReleaseTitle: parseReleaseTitle, parseSeasons: parseSeasons, parseEpisode: parseEpisode, parseGroupEpisode: parseGroupEpisode, parseYear: parseYear };

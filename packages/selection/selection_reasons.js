@@ -45,6 +45,7 @@ const TEXT = {
     season_mismatch: ['Другой сезон ({d})', 'A different season ({d})'],
     lang_match: ['Есть звук на нужном языке', 'Audio in your language'],
     lang_unknown: ['Язык озвучки не указан', 'Audio language not stated'],
+    lang_other: ['Озвучка на другом языке', 'Audio in another language'],
     keyed_link: ['Ссылка содержит ключ индексатора: нужно ваше согласие', 'The link contains the indexer key: needs your consent']
 };
 const DETAIL_WORDS = {

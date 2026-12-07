@@ -18,6 +18,8 @@
 #      CINEDRIVE_RC_SLOW_CPUS  player --cpus in the slow phase (default 0.3)
 #      CINEDRIVE_RC_SLOW_APP_CPUS  app (Core+UI) --cpus in the slow phase (default: unlimited)
 #      CINEDRIVE_RC_KEEP=1  keep the containers/network/volume for a look afterwards
+#      Phase "car" (optional, not in the default list): a 75-minute film over a bad mobile link, run_car_film.sh;
+#      needs CINEDRIVE_RC_FILM=DIR (tests/e2e/audio_rig/carfilm.py)
 # Images needed once (internet only for these pulls/builds): ghcr.io/yourok/torrserver:MatriX.152,
 # node:8.16.2-slim, ubuntu:18.04, alpine:3.20 (seeder build), cinedrive-player-dev (media).
 set -eu
@@ -29,6 +31,11 @@ SEEDER_IMAGE=cinedrive-realchain-seeder
 NODE_IMAGE=node:8.16.2-slim
 BASE_IMAGE=ubuntu:18.04
 PHASES=${CINEDRIVE_RC_PHASES:-full slow https}
+case " $PHASES " in *" car "*)
+    CRC=0; sh "$HERE/run_car_film.sh" || CRC=1
+    PHASES=$(echo " $PHASES " | sed 's/ car / /;s/^ *//;s/ *$//')
+    [ -n "$PHASES" ] || exit "$CRC" ;;
+esac
 SLOW_CPUS=${CINEDRIVE_RC_SLOW_CPUS:-0.3}
 SLOW_APP_CPUS=${CINEDRIVE_RC_SLOW_APP_CPUS:-}
 BIN="$ROOT/dist/cinedrive-playerd-x86_64"
@@ -130,7 +137,7 @@ start_ts() {
     return 0
 }
 
-RC=0
+RC=${CRC:-0}
 for PHASE in $PHASES; do
     CPUS=''; APPCPUS=''
     [ "$PHASE" = slow ] && CPUS="--cpus $SLOW_CPUS"

@@ -75,14 +75,46 @@ describe('selection/engine verdicts', () => {
         assert.ok(codes(ev(src('Fixture.Show.S01E05.720p.x264.AAC-FXG'), { want: tv })).indexOf('episode_mismatch') >= 0);
         assert.ok(codes(ev(src('Fixture.Show.S02.720p.x264.AAC-FXG'), { want: tv })).indexOf('season_mismatch') >= 0);
         assert.ok(codes(ev(src('Fixture.Show.S01.720p.x264.AAC-FXG'), { want: tv })).indexOf('season_pack') >= 0);
+        // a fan group's numbering, only when a series was asked for
+        const fan = (t, serial) => src(t, { isSerial: serial }).episode;
+        assert.ok(codes(ev(src('[FixtureGroup] Star Harbor - 01 [720p] x264 AAC', { isSerial: true }), { want: tv })).indexOf('episode_mismatch') >= 0);
+        assert.deepStrictEqual([fan('[FixtureGroup] Star Harbor - 02v2 [720p]', true), fan('[FixtureGroup] Star Harbor - 01-12 [720p]', true), fan('[FixtureGroup] Star Harbor - 2021 [720p]', true), fan('[FixtureGroup] Star Harbor [720p]', true), fan('[FixtureGroup] Star Harbor - 02 [720p]', false), fan('Star - 11 (2021)', true)], ['2', '1-12', null, null, null, null]);
     });
     it('language match from title or provider languages; keyed torrent links flagged', () => {
-        assert.ok(codes(ev(src('Фикстура / Fixture.Movie.2020.720p.x264.AAC'))).indexOf('lang_match') >= 0);
+        // owner's decision (0.1.5): a title written in Russian says nothing about the sound
+        assert.ok(codes(ev(src('Фикстура / Fixture.Movie.2020.720p.x264.AAC'))).indexOf('lang_unknown') >= 0);
+        assert.ok(codes(ev(src('Фикстура / Fixture.Movie.2020.720p.x264.AAC | D'))).indexOf('lang_match') >= 0);
+        assert.ok(codes(ev(src('Fixture.Movie.2020.720p.x264.AAC-FXG', { languages: ['rus'] }))).indexOf('lang_match') >= 0);
+        assert.ok(codes(ev(src('Fixture.Movie.2020.720p.ENG.x264.AAC-FXG'))).indexOf('lang_other') >= 0);
         assert.ok(codes(ev(src('Fixture.Movie.2020.720p.x264.AAC-FXG', { languages: ['eng'] }), { prefs: { audioLang: 'en' } })).indexOf('lang_match') >= 0);
         const keyed = makeSourceResult({ providerId: 'jackett:fx', title: 'Fixture.Movie.720p.x264.AAC', torrentUrl: 'http://192.0.2.1/dl/?jackett_apikey=FIXTURE-key&path=x' });
         assert.ok(E.needsKeyedConsent(keyed));
         assert.ok(codes(ev(keyed)).indexOf('keyed_link') >= 0);
         assert.ok(!E.needsKeyedConsent(src('Fixture.Movie.720p')));
+    });
+    it('the wanted dubbing with playable sound comes first, whatever the score; then the rest', () => {
+        const T2 = { dub: 'Фикстура (2020) 480p x264 AAC | D', quiet: 'Фикстура (2020) 1080p x264 | MVO', none: 'Fixture.Movie.2020.720p.WEB-DL.x264.AAC-FXG', eng: 'Fixture.Movie.2020.720p.ENG.x264.AAC-FXG',
+            orig: 'Фикстура / Fixture (2020) 720p x264 AAC Original Eng + Sub Rus', ac3: 'Фикстура (2020) 720p x264 AC3 | D', dead: 'Фикстура (2020) 720p x264 AAC | D ', hevc: 'Фикстура (2020) 720p HEVC AAC | D' };
+        const order = audioLang => Object.keys(T2).map(k => {
+            const r = src(T2[k], { seeders: k === 'dead' ? 0 : 50 }), v = ev(r, { prefs: { maxResolution: '1080p', audioLang: audioLang, uiLanguage: 'ru' } });
+            assert.ok(checkValue(T.VERDICT, v).ok);
+            return { k: k, rank: E.rankOf(v, r, 'auto') };
+        }).sort((a, b) => a.rank - b.rank).map(x => x.k);
+        const ru = order('auto');
+        assert.deepStrictEqual(ru.slice(0, 2).sort(), ['dub', 'quiet'], ru.join(' '));
+        assert.ok(ru.indexOf('none') < ru.indexOf('eng'), 'not stated before another language: ' + ru.join(' '));
+        assert.strictEqual(ru[7], 'hevc', 'unsupported video stays last');
+        assert.strictEqual(order('original')[0], 'orig');
+        assert.ok(order('any').slice(0, 5).indexOf('ac3') < 0 && order('any').slice(0, 5).indexOf('dead') < 0, 'any language: playable sound first');
+    });
+    it('the wanted dubbing does not lift a poor copy over a good one: few seeders, a huge remux, CAM, TS', () => {
+        const rank = (t, o) => { const r = src(t, o), v = ev(r); return E.rankOf(v, r, 'auto'); };
+        const web = rank('Фикстура (2020) WEB-DL 720p x264 AAC', { seeders: 900 }), good = rank('Фикстура (2020) WEB-DL 720p x264 AAC | D', { seeders: 20 });
+        assert.ok(good < web);
+        [rank('Фикстура (2020) 720p x264 AAC | D', { seeders: 1 }), rank('Фикстура (2020) 1080p REMUX x264 | D', { size: 64 * GiB }), rank('Фикстура (2020) CAMRip | D'), rank('Фикстура (2020) HDTS 720p x264 AAC | D'), rank('Фикстура (2020) экранка 720p x264 AAC | D')]
+            .forEach((x, i) => assert.ok(web < x, i + ': ' + web + ' < ' + x));
+        // what nobody lifted stays in its place: another language with the same seeders is still behind
+        assert.ok(rank('Фикстура (2020) 720p x264 AAC | D', { seeders: 3 }) < rank('Fixture 2020 720p x264 AAC ENG', { seeders: 3 }));
     });
     it('rank: playable before unsupported, better score first, stable across batches; manual = by seeders, never picks', () => {
         const good = src('Fixture.Movie.2020.720p.x264.AAC-FXG', { seeders: 3 });

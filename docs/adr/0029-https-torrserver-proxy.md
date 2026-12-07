@@ -103,12 +103,31 @@ change than relaying the bytes in Core, which already has TLS, trust rules and D
   (23, macOS) the relay reached about 1000 MiB/s at about 1.1 ms per MiB. A 20 Mbit/s stream is
   2.4 MiB/s, which is about 7 ms of CPU per second at the desk figure. CPU cost on the Apollo Lake
   is **UNKNOWN** until it is measured on the car.
-- **Known limit: a Core restart ends an https film.** The relay's port and tokens live only in Core's
-  memory, so they are gone when Core crashes or the supervisor restarts it. The player then retries a
-  port that does not come back (up to 120 s, «Переподключение») and reports `network`. The old `sourceId`
-  is gone too: `playback.prepare` answers `expired`, and the sources must be searched again. A plain-http
-  film does not depend on Core for its bytes. This comes from reading the code; no restart during
-  playback was run. Tokens and credentials are not written to disk to work around it.
+- **A Core restart ends the relay, not the film (0.1.5).** The relay's port and tokens live only in Core's
+  memory, so they are gone when Core crashes or the supervisor restarts it. Tokens and credentials are not
+  written to disk to work around it. Instead the UI opens the same release again; see «Core restart during a
+  film» below. A plain-http film does not depend on Core for its bytes.
+
+### Core restart during a film (0.1.5)
+
+- A `ready` reply of `playback.prepare` carries `release {infohash, title, keyed?}` and, when the relay is used,
+  `relayRun`: a random id of this run of Core, also in `diag.status` as `runId`. None of them is a secret of the relay
+  or the TorrServer. The infohash is not logged.
+- When Core is back and its `runId` differs from the film's `relayRun`, the UI (`player_outage.js`) calls
+  `playback.prepare` with the old `sourceId`, `fileIndex` and `release`, and opens the session at the place the film has
+  reached. The film plays from the player's buffer meanwhile, and nothing is shown. The switch itself is a new session:
+  the picture stands until the player has data again. A failure is tried again after 2, 4, 8, then every 15 s (40 tries).
+- Not done: for a plain-http film; when Core only lost the UI's connection; when the film is buffered to its end; while
+  the driving rules hold the film (ADR-0020), also after the stop until «Пуск». A film that was paused, by the user or by
+  a call, is opened paused.
+- Core, when it does not know the `sourceId`: it uses that torrent only. If TorrServer no longer has it, it is added by
+  its infohash, except when it came through a keyed tracker link (`keyed`): a private torrent is never announced by its
+  bare hash. No preload, because the player is already playing. `expired` means the release is gone (also when its file
+  list does not come within 40 s).
+- «Повторить» and another audio track send `release` too. On `expired` the sources of the film open with nothing started
+  by itself; the source the user picks goes on from the same position.
+- Alternative rejected: keeping the relay's port and token on disk, so that the player reconnects unnoticed. It would
+  put a working capability URL on disk.
 
 ### Loopback TCP from the player uid to Core's uid on the car
 

@@ -12,13 +12,12 @@
 // moving; consent and arming are sent by the UI only while its gate says parked (ADR-0020).
 
 const URL = require('url').URL;
-const isIP = require('net').isIP;
 const api = require('../core_api/schemas');
 const S = require('../core_api/core_api_settings');
 const { ipcError } = require('../ipc/ipc_server');
 const { toIpcError, isNetworkFailure, networkKind, causeOf } = require('./core_errors');
 const { clockBehind, clockSuspect, BUILD_FLOOR } = require('./clock_floor');
-const { OFFICIAL_API_BASE } = require('../providers/tmdb/tmdb_client');
+const { onlyHost, API_HOST, OFFICIAL_API_BASE } = require('../providers/tmdb/tmdb_hosts');
 const { timeoutSource, anySignal } = require('../networking/cancel_token');
 const M = require('../catalog/catalog_map');
 const L = require('./library');
@@ -47,6 +46,7 @@ function buildCommands(d) {
         if (r.changed.length) {
             d.broadcast('settings.changed', { keys: r.changed, values: r.values });
             if (r.changed.some(k => /^tmdb\./.test(k))) d.catalog.reset();
+            if (r.changed.indexOf('tmdb.dns') >= 0) d.tmdbDns.changed();
             if (r.changed.indexOf('cache.maxMB') >= 0) d.applyCacheBudget();
         }
         return r;
@@ -74,6 +74,7 @@ function buildCommands(d) {
             testFailure(out, e, a.kind);
             log.info('settings.test failed', { kind: a.kind, status: out.status, cause: out.cause || null });
         }
+        if (a.kind === 'tmdb') tmdbDnsTo(out, 'dns');
         return out;
     };
 
@@ -97,6 +98,12 @@ function buildCommands(d) {
         else if (code === 'HTTP' && typeof e.status === 'number') out.detail = 'HTTP ' + e.status + (out.cause && out.cause !== 'EHTTP' ? ' ' + out.cause : '');
         else if (out.cause) out.detail = out.cause;
         if (out.cause && clockSuspect(out.cause, clock())) out.clockSuspect = true;
+    }
+
+    /** 1.3: which DNS the TMDB requests use and why Quad9 failed; left out before the first lookup in auto mode. */
+    function tmdbDnsTo(out, key) {
+        const st = d.tmdbDns.status();
+        if (st.used || st.mode !== 'auto') out[key] = st;
     }
 
     // --- catalog
@@ -152,7 +159,11 @@ function buildCommands(d) {
     H['library.progress.get'] = a => d.library.progressGet(a);
     H['library.history.list'] = a => d.library.historyList(a);
     H['library.history.remove'] = a => d.library.historyRemove(a);
-    H['library.continue.list'] = a => d.library.continueList(a);
+    H['library.continue.list'] = a => {
+        const r = d.library.continueList(a);
+        while (r.items.length > 1 && Buffer.byteLength(JSON.stringify(r), 'utf8') > api.LIMITS.replyBudgetBytes) r.items.pop();      // 50 very long titles
+        return r;
+    };
 
     // --- misc
     H['diag.status'] = () => {
@@ -167,6 +178,7 @@ function buildCommands(d) {
             // 1.2 (CORE_API §12): + version, hw, lastPrepare, lastPlayerError when the playback module has them
             player: typeof d.playback.diag === 'function' ? d.playback.diag() : { ctl: d.playback.ctlState() }
         };
+        if (d.playback.runId) out.runId = d.playback.runId;
         out.runtime = { node: M.text(process.version, 32), openssl: M.text((process.versions && process.versions.openssl) || '', 32) };
         if (st.error) out.settings.error = st.error;
         if (d.settings.tmdbKeyError && d.settings.tmdbKeyError()) out.settings.tmdbKeyError = d.settings.tmdbKeyError();
@@ -217,6 +229,7 @@ function buildCommands(d) {
             if (ds.updated) o.leaseUpdated = M.text(ds.updated, 40);
             if (ds.lastError && /^[A-Z0-9_]{1,40}$/.test(String(ds.lastError.code))) o.dnsError = { cause: ds.lastError.code, at: ds.lastError.at };
         }
+        tmdbDnsTo(o, 'tmdbDns');
         const errs = d.net.errors ? d.net.errors() : {};
         o.errors = {};
         Object.keys(errs).forEach(k => {
@@ -232,7 +245,7 @@ function buildCommands(d) {
         return o;
     }
 
-    // diag.net: resolve the TMDB API host the way every request does (uplink lease or system) and
+    // diag.net: resolve the TMDB API host the way every TMDB request does (uplink lease, system or Quad9) and
     // make one HTTPS request without a key: any HTTP answer (401 expected) proves DNS, routing and
     // TLS. Never sends the key, never returns the host or a URL.
     // Time budget: the whole method stays under its 20 s contract timeout so the UI always gets the
@@ -241,38 +254,32 @@ function buildCommands(d) {
     H['diag.net'] = async (a, ctx) => {
         const ms = Object.assign({ dns: DIAG_DNS_MS, https: DIAG_HTTPS_MS, total: DIAG_BUDGET_MS }, d.diagNetMs || {});
         const budgetEnd = Date.now() + ms.total;
-        const base = d.settings.value('tmdb.apiBase') || OFFICIAL_API_BASE;
-        let u;
-        try { u = new URL(String(base).replace(/\/+$/, '') + '/configuration'); } catch (e) { throw ipcError('bad_state', 'tmdb.apiBase'); }
+        const u = new URL(OFFICIAL_API_BASE + '/configuration');
         const out = { target: a.target, dns: { ok: false, ms: 0, source: 'system', addresses: 0 }, https: { ok: false, ms: 0 } };
-        const host = u.hostname.replace(/^\[|\]$/g, '');
-        const lookup = typeof d.lookup === 'function' ? d.lookup : require('../networking/http').lookup;   // lazy: tests inject theirs
-        let ds = null;
-        try { ds = typeof d.dnsStatus === 'function' ? d.dnsStatus() : null; } catch (e) { ds = null; }
         let t0 = clock();
-        if (isIP(host)) { out.dns = { ok: true, ms: 0, source: 'literal', addresses: 1 }; } else {
-            out.dns.source = ds && ds.source === 'lease' ? 'lease' : 'system';
-            await new Promise(resolve => {
-                let done = false;
-                const end = (err, list) => {
-                    if (done) return;
-                    done = true;
-                    clearTimeout(timer);
-                    out.dns.ms = Math.max(0, Math.min(600000, clock() - t0));
-                    if (err) { out.dns.cause = /^[A-Z0-9_]{1,40}$/.test(String(err.code)) ? String(err.code) : 'EAI_FAIL'; }
-                    else { out.dns.ok = true; out.dns.addresses = Math.min(64, Array.isArray(list) ? list.length : 1); }
-                    resolve();
-                };
-                const timer = setTimeout(() => end({ code: 'ETIMEOUT' }), ms.dns);
-                try { lookup(host, { all: true }, end); } catch (e) { end(e); }
-            });
-        }
+        await new Promise(resolve => {
+            let done = false;
+            const end = (err, list) => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                out.dns.ms = Math.max(0, Math.min(600000, clock() - t0));
+                if (err) { out.dns.cause = /^[A-Z0-9_]{1,40}$/.test(String(err.code)) ? String(err.code) : 'EAI_FAIL'; }
+                else { out.dns.ok = true; out.dns.addresses = Math.min(64, Array.isArray(list) ? list.length : 1); }
+                resolve();
+            };
+            const timer = setTimeout(() => end({ code: 'ETIMEOUT' }), ms.dns);
+            try { d.tmdbDns.lookup(u.hostname, { all: true }, end); } catch (e) { end(e); }
+        });
+        const ds = d.tmdbDns.status();
+        if (ds.used) out.dns.source = ds.used;
+        if (ds.cause) out.dns.quad9Cause = ds.cause;
         if (!out.dns.ok) return out;
         t0 = clock();
         const left = Math.max(Math.min(500, ms.https), Math.min(ms.https, budgetEnd - Date.now()));
         const budget = timeoutSource(left + 250);
         try {
-            const r = await d.http.request({ method: 'GET', url: u.href, headers: { Accept: 'application/json', 'User-Agent': 'CINEDRIVE' }, timeoutMs: left, maxBytes: 65536, followRedirects: false, retry: false,
+            const r = await onlyHost(d.tmdbHttp, API_HOST).request({ method: 'GET', url: u.href, headers: { Accept: 'application/json', 'User-Agent': 'CINEDRIVE' }, timeoutMs: left, maxBytes: 65536, retry: false,
                 signal: anySignal([ctx.signal, budget.token]) });
             out.https = { ok: true, ms: Math.max(0, Math.min(600000, clock() - t0)), status: Math.max(100, Math.min(599, r.status | 0)) };
         } catch (e) {

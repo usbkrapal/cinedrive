@@ -2,14 +2,14 @@
 'use strict';
 // TMDB catalogue for Core (docs/CORE_API.md §5; ARCHITECTURE §5.1; ADR-0008; FEATURE_PARITY §2).
 //
-//   const cat = createCatalog({ settings, http, cache, net, log });
+//   const cat = createCatalog({ settings, http, cache, net, log, clock });
 //   cat.home({hasContinue, hasBookmarks, hasHistory})   descriptors only (no network): every row
 //                                                        is fetched on its own with cat.row(), so
 //                                                        one failing row never blocks the others
 //   cat.row(rowId, page, signal) / search / details / season / person / genres / discover
-//   cat.titleInfo(tmdbType, tmdbId, signal) -> {title, originalTitle, year}   (for sources.find)
-// - The build's built-in key, else a stored `tmdb.key` (settings.tmdbKey(), ADR-0026); official hosts
-//   unless the user set `tmdb.apiBase`; no key -> not_configured "tmdb".
+//   cat.titleInfo(tmdbType, tmdbId, signal) -> {title, originalTitle, originalLanguage, year}   (for sources.find)
+// - The build's built-in key, else a stored `tmdb.key` (settings.tmdbKey(), ADR-0026); official
+//   hosts only (ADR-0031); no key -> not_configured "tmdb".
 // - Rate limiting: the TMDB client's limiter (≈20 req/s, ≤ 6 concurrent, 429 -> pause + retry).
 // - Cache: mapped answers (not raw TMDB JSON) in a disk cache, fresh for 1 h (search) / 6 h (lists)
 //   / 3 days (details, seasons, persons, genres), kept ≤ 7 days. When TMDB cannot be reached (network,
@@ -22,6 +22,8 @@ const { createTmdbClient } = require('../providers/tmdb/tmdb_client');
 const { ProviderError } = require('../providers/common/provider_errors');
 const { ipcError } = require('../ipc/ipc_server');
 const { toIpcError, isNetworkFailure } = require('../core/core_errors');
+const { BUILD_FLOOR } = require('../core/clock_floor');
+const { discoverProblem } = require('../core_api/schemas');
 const M = require('./catalog_map');
 const logSilent = require('../log/log').silent;
 
@@ -46,16 +48,11 @@ const SORT = {
     tv: { popularity: 'popularity.desc', rating: 'vote_average.desc', release: 'first_air_date.desc', votes: 'vote_count.desc' }
 };
 
-/** '' for the official base (keeps keys short), else 8 hex chars of sha1(base). */
-function baseTag(base) {
-    const b = String(base || '').replace(/\/+$/, '');
-    return b ? crypto.createHash('sha1').update(b).digest('hex').slice(0, 8) : '';
-}
-
 function createCatalog(opts) {
     const settings = opts.settings, cache = opts.cache, net = opts.net;
     const log = opts.log || logSilent;
     const http = opts.http;
+    const clock = opts.clock || Date.now;
     let client = null, clientSig = null;
 
     const lang = () => settings.value('tmdb.language') || 'ru-RU';
@@ -64,10 +61,10 @@ function createCatalog(opts) {
     function getClient() {
         const key = settings.tmdbKey();
         if (!key) throw ipcError('not_configured', 'tmdb');
-        const sig = JSON.stringify([key.length, crypto.createHash('sha1').update(key).digest('hex'), settings.value('tmdb.apiBase'), settings.value('tmdb.imageBase')]);
+        const sig = JSON.stringify([key.length, crypto.createHash('sha1').update(key).digest('hex')]);
         if (client && clientSig === sig) return client;
         try {
-            client = createTmdbClient({ credential: key, apiBaseUrl: settings.value('tmdb.apiBase') || undefined, imageBaseUrl: settings.value('tmdb.imageBase') || undefined, language: 'en-US' },
+            client = createTmdbClient({ credential: key, language: 'en-US' },
                 { http: http, log: (lvl, msg, f) => { const fn = log[lvl] || log.debug; fn.call(log, msg, f); } });
         } catch (e) {
             client = null;
@@ -85,9 +82,9 @@ function createCatalog(opts) {
      */
     async function cached(name, args, ttl, call, map, signal, language) {
         const lg = language || lang();
-        // the configured API base is part of the key (as a short hash, not the URL): answers from one
-        // server are never served after the user switches to another
-        const key = baseTag(settings.value('tmdb.apiBase')) + '|' + lg + '|' + name + '|' + JSON.stringify(args);
+        // versions before ADR-0031 put a hash of a user-set API address before the first '|': answers from
+        // such a server are never served
+        const key = '|' + lg + '|' + name + '|' + JSON.stringify(args);
         const hit = cache ? cache.get(key) : null;
         if (hit && hit.fresh(ttl)) return hit.value;
         const c = getClient();
@@ -174,13 +171,28 @@ function createCatalog(opts) {
         return cached('genres', [type], TTL.genres, (c, o) => c.genres(type, o), g => ({ tmdbType: type, genres: M.genres(g) }), signal);
     }
 
+    /** Today as YYYY-MM-DD; a clock behind this build (a car without time) counts as the build's date. */
+    function today() { return new Date(Math.max(clock(), Date.parse(BUILD_FLOOR))).toISOString().slice(0, 10); }
+
     function discover(a, signal) {
+        const problem = discoverProblem(a);
+        if (problem) return Promise.reject(ipcError('bad_args', problem));
         const f = { page: a.page, sort_by: SORT[a.tmdbType][a.sortBy] || 'popularity.desc' };
-        if (a.genreIds && a.genreIds.length) f.with_genres = a.genreIds.join(',');
+        // TMDB: a comma means all of them, a pipe any of them
+        if (a.genreIds && a.genreIds.length) f.with_genres = a.genreIds.join(a.genreMatch === 'any' ? '|' : ',');
         if (a.year !== undefined) f[a.tmdbType === 'movie' ? 'primary_release_year' : 'first_air_date_year'] = a.year;
         if (a.minRating !== undefined) f['vote_average.gte'] = a.minRating;
         if (a.originalLanguage) f.with_original_language = a.originalLanguage;
-        return cached('discover', [a.tmdbType, f], TTL.list, (c, o) => c.discover(a.tmdbType, f, o), d => M.page(d, a.page, a.tmdbType), signal);
+        if (a.originCountry) f.with_origin_country = a.originCountry;
+        if (a.minVotes) f['vote_count.gte'] = a.minVotes;
+        const date = a.tmdbType === 'movie' ? 'primary_release_date' : 'first_air_date';
+        if (a.yearFrom !== undefined) f[date + '.gte'] = a.yearFrom + '-01-01';
+        if (a.yearTo !== undefined) f[date + '.lte'] = a.yearTo + '-12-31';
+        // the cache key says "released", not today's date: yesterday's answer still helps when offline
+        const key = a.releasedOnly ? [a.tmdbType, f, 'released'] : [a.tmdbType, f];
+        const q = Object.assign({}, f);
+        if (a.releasedOnly && !(q[date + '.lte'] < today())) q[date + '.lte'] = today();
+        return cached('discover', key, TTL.list, (c, o) => c.discover(a.tmdbType, q, o), d => M.page(d, a.page, a.tmdbType), signal);
     }
 
     async function titleInfo(type, id, signal) {
@@ -193,7 +205,7 @@ function createCatalog(opts) {
                 if (en.title && en.title !== d.title) original = en.title;
             } catch (e) { /* not needed */ }
         }
-        return { title: d.title, originalTitle: original, year: d.year };
+        return { title: d.title, originalTitle: original, originalLanguage: d.originalLanguage, year: d.year };
     }
 
     return {

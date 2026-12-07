@@ -19,7 +19,7 @@ const { checkValue } = require('../../ipc/ipc_schema');
 const KEY = 'FIXTURE0fake0tmdb0key0catalog';
 
 function fakeSettings(values) {
-    const v = Object.assign({ 'tmdb.key': KEY, 'tmdb.apiBase': 'https://tmdb.fixture.invalid/3', 'tmdb.imageBase': '', 'tmdb.language': 'ru-RU', 'ui.language': 'ru' }, values || {});
+    const v = Object.assign({ 'tmdb.key': KEY, 'tmdb.language': 'ru-RU', 'ui.language': 'ru' }, values || {});
     return { value: k => v[k], tmdbKey: () => v['tmdb.key'], set: (k, x) => { v[k] = x; } };
 }
 
@@ -87,7 +87,7 @@ describe('catalog/catalog_service against the TMDB mock', () => {
     before(async () => {
         dir = tmp.mkdtemp('cd-cat-');
         tmdb = await startMock('tmdb', { apiKey: KEY });
-        adapter = createNodeHttpAdapter({ map: { 'https://tmdb.fixture.invalid': tmdb.origin } });
+        adapter = createNodeHttpAdapter({ map: { 'https://api.themoviedb.org': tmdb.origin } });
     });
     after(async () => { await tmdb.close(); tmp.rmrf(dir); });
 
@@ -96,7 +96,7 @@ describe('catalog/catalog_service against the TMDB mock', () => {
         cache.open();
         const states = [];
         const net = createNetState({ clock: () => now, onChange: v => states.push(v.tmdb) });
-        return { cat: createCatalog({ settings: settings || fakeSettings(), http: adapter, cache: cache, net: net }), states: states, net: net };
+        return { cache: cache, cat: createCatalog({ settings: settings || fakeSettings(), http: adapter, cache: cache, net: net }), states: states, net: net };
     }
 
     it('home: descriptors only (no request); rows load independently: one failing row does not stop the others', async () => {
@@ -115,18 +115,16 @@ describe('catalog/catalog_service against the TMDB mock', () => {
         assert.strictEqual(make(fakeSettings({ 'tmdb.key': '' })).cat.home({}).rows.length, 0, 'no key: no TMDB rows');
     });
 
-    it('switching tmdb.apiBase never serves answers cached from the previous server', async () => {
-        const st = fakeSettings();
+    it('ADR-0031: a tmdb.apiBase in the settings object is never read; answers an older version cached from it are never served', async () => {
+        const st = fakeSettings({ 'tmdb.apiBase': 'https://tmdb-other.fixture.invalid/3' });
         const x = make(st);
-        const first = await x.cat.row('popular_movie', 1);
-        assert.ok(first.items.length > 0);
-        st.set('tmdb.apiBase', 'https://tmdb-other.fixture.invalid/3');           // not mapped: unreachable
-        const e = await x.cat.row('popular_movie', 1).then(() => null, err => err);
-        assert.ok(e && e.ipcCode, 'no cached answer from the old base');
-        st.set('tmdb.apiBase', 'https://tmdb.fixture.invalid/3');
+        const tag = require('crypto').createHash('sha1').update('https://tmdb-other.fixture.invalid/3').digest('hex').slice(0, 8);
+        x.cache.put(tag + '|ru-RU|row|["upcoming",1]', { page: 1, totalPages: 1, totalResults: 1, items: [{ tmdbType: 'movie', tmdbId: 1, title: 'FIXTURE old server' }] });
         const n = tmdb.requests.length;
-        assert.deepStrictEqual(await x.cat.row('popular_movie', 1), first);
-        assert.strictEqual(tmdb.requests.length, n, 'back on the first base: its cache entry is still used');
+        const r = await x.cat.row('upcoming', 1);
+        assert.strictEqual(tmdb.requests.length, n + 1, 'asked at the official host');
+        assert.ok(r.items.every(c => c.title !== 'FIXTURE old server'));
+        assert.ok(adapter.seen.every(q => q.url.indexOf('https://api.themoviedb.org/3/') === 0));
     });
 
     it('offline: a stale cached answer is served and net.state says offline; fresh again when back', async () => {
@@ -164,6 +162,60 @@ describe('catalog/catalog_service against the TMDB mock', () => {
         assert.ok(langs.indexOf('ru-RU') >= 0 && langs.indexOf('en-US') >= 0);
         const files = fs.readdirSync(path.join(dir, 'cache')).map(n => fs.readFileSync(path.join(dir, 'cache', n), 'utf8')).join('\n');
         assert.ok(files.indexOf(KEY) < 0, 'the key is not in the cache');
+    });
+
+    describe('discover for the section «Фильтр» (API 1.3)', () => {
+        const DAY = Date.parse('2027-03-05T10:00:00Z');
+        const at = t => { const x = make(); return createCatalog({ settings: fakeSettings(), http: adapter, net: x.net, clock: () => t }); };
+        const query = async (a, t) => {
+            const n = tmdb.requests.length;
+            await at(t || DAY).discover(Object.assign({ page: 1, sortBy: 'popularity' }, a));
+            assert.strictEqual(tmdb.requests.length, n + 1);
+            const q = Object.assign({}, tmdb.requests[n].query);
+            ['api_key', 'language', 'include_adult', 'page'].forEach(k => { delete q[k]; });
+            return [tmdb.requests[n].path, q];
+        };
+        it('movie: TMDB parameters of every choice', async () => {
+            assert.deepStrictEqual(await query({ tmdbType: 'movie', genreIds: [35, 27], genreMatch: 'all', yearFrom: 2010, yearTo: 2019, minRating: 7, minVotes: 200, originCountry: 'FR', originalLanguage: 'fr', sortBy: 'rating', releasedOnly: true }),
+                ['/3/discover/movie', { with_genres: '35,27', 'primary_release_date.gte': '2010-01-01', 'primary_release_date.lte': '2019-12-31', 'vote_average.gte': '7', 'vote_count.gte': '200',
+                    with_origin_country: 'FR', with_original_language: 'fr', sort_by: 'vote_average.desc' }]);
+        });
+        it('tv: its own date names; any of the genres is a pipe; this year ends today', async () => {
+            assert.deepStrictEqual(await query({ tmdbType: 'tv', genreIds: [18, 80], genreMatch: 'any', yearFrom: 2027, yearTo: 2027, sortBy: 'release', releasedOnly: true }),
+                ['/3/discover/tv', { with_genres: '18|80', 'first_air_date.gte': '2027-01-01', 'first_air_date.lte': '2027-03-05', sort_by: 'first_air_date.desc' }]);
+        });
+        it('released only without years: up to today; a clock behind the build counts as the build date; off: no date', async () => {
+            assert.strictEqual((await query({ tmdbType: 'movie', releasedOnly: true }))[1]['primary_release_date.lte'], '2027-03-05');
+            assert.strictEqual((await query({ tmdbType: 'movie', releasedOnly: true }, 1000))[1]['primary_release_date.lte'], require('../../core/clock_floor').BUILD_FLOOR.slice(0, 10));
+            assert.deepStrictEqual(await query({ tmdbType: 'movie' }), ['/3/discover/movie', { sort_by: 'popularity.desc' }]);
+        });
+        it('arguments that contradict each other are refused without a request', async () => {
+            const n = tmdb.requests.length;
+            for (const a of [{ yearFrom: 2001, yearTo: 2000 }, { year: 2000, yearFrom: 2000 }, { year: 2000, yearTo: 2000 }]) {
+                const e = await at(DAY).discover(Object.assign({ tmdbType: 'movie', page: 1, sortBy: 'votes' }, a)).then(() => null, err => err);
+                assert.ok(e && e.ipcCode === 'bad_args', JSON.stringify(a));
+            }
+            assert.strictEqual(tmdb.requests.length, n);
+        });
+        it('cached per filter; the next day offline the saved answer is served', async () => {
+            let t = DAY;
+            const cache = createJsonCache({ dir: path.join(dir, 'filter'), clock: () => t });
+            cache.open();
+            const cat = createCatalog({ settings: fakeSettings(), http: adapter, cache: cache, clock: () => t });
+            const a = { tmdbType: 'movie', page: 1, sortBy: 'popularity', releasedOnly: true, genreIds: [1, 2], genreMatch: 'all' };
+            const n = tmdb.requests.length;
+            const first = await cat.discover(a);
+            await cat.discover(a);
+            assert.strictEqual(tmdb.requests.length, n + 1, 'the same filter: from the cache');
+            await cat.discover(Object.assign({}, a, { genreMatch: 'any' }));
+            await cat.discover(Object.assign({}, a, { originCountry: 'GE' }));
+            await cat.discover(Object.assign({}, a, { releasedOnly: false }));
+            assert.strictEqual(tmdb.requests.length, n + 4, 'another filter: asked again');
+            t += 24 * 3600 * 1000;
+            tmdb.override({ match: /discover/, status: 503, body: '{}', times: 1 });
+            assert.deepStrictEqual(await cat.discover(a), first);
+            tmdb.clearOverrides();
+        });
     });
 
     it('attribution text (TMDB terms wording)', () => {

@@ -67,7 +67,7 @@ that names things differently from ARCHITECTURE §4.3 and §11, and some details
    (`write_failed`) until reopened.
    Settings: a `config.json` that is corrupt or too big is kept aside; one that exists but cannot be
    read (EACCES, EIO) is left alone and `settings.set` replies `read_only` until a restart.
-   Base URL settings (`jackett/jacred/prowlarr/torrserver.url`, `tmdb.apiBase/imageBase`) refuse a
+   Base URL settings (`jackett/jacred/prowlarr/torrserver.url`; the TMDB ones were removed by ADR-0031) refuse a
    query or fragment: keys belong in the secret `*.key` fields (ARCHITECTURE §9.2).
 7. **Peer check fails closed**: without an SO_PEERCRED helper (`peer_uid.node`) the IPC server
    refuses all peers; `main.js` refuses to start on `mgu` without it or without

@@ -17,7 +17,7 @@ const SKIP = ['node_modules', 'kit', 'oap-sdk'];
 
 // Hosts head-unit code may name. Extend only with a reason (and a doc reference).
 const ALLOWED_HOSTS = {
-    'api.themoviedb.org': 'TMDB official API host, used only with the user key (ADR-0008)',
+    'api.themoviedb.org': 'TMDB official API host, the only host that gets the TMDB key (ADR-0031)',
     'image.tmdb.org': 'TMDB official image host (ADR-0008)',
     'www.themoviedb.org': 'TMDB attribution / terms links (ADR-0008)',
     'spdx.org': 'licence identifiers',

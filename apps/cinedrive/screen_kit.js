@@ -7,8 +7,8 @@
 // with ctx.app (the app's services, cinedrive_app.js).
 const ui = require('../../packages/ui');
 
-const RAIL = ['home', 'search', 'movies', 'series', 'cartoons', 'anime', 'library', 'settings'];
-const RAIL_LOCKED_MOVING = ['search', 'settings'];     // ADR-0020: no search, keyboard or settings in motion (rev 4: unless mode 3 is armed)
+const RAIL = ['home', 'search', 'movies', 'series', 'cartoons', 'filter', 'library', 'settings'];
+const RAIL_LOCKED_MOVING = ['search', 'filter', 'settings'];     // ADR-0020: no search, filter, keyboard or settings in motion (rev 4: unless mode 3 is armed)
 // Browse / Search grids stop at 10 pages (200 cards): the scene and the focus graph stay bounded on the head unit.
 const MAX_GRID_PAGES = 10;
 // Selected section (rail, Settings categories): a fill that is itself a non-text cue of >= 3:1 against the
@@ -77,7 +77,7 @@ function toast(host, text, ms) {
 
 function rail(ctx, selected) {
     const t = ctx.theme, app = ctx.app, r = railMetrics(ctx);
-    const sv = ui.ScrollView({ key: 'rail', direction: 'y', width: railWidth(ctx), background: t.colors.surface, padding: [r.padY, r.padX], gap: 0, align: 'stretch', focusScope: 'rail', focusDefault: 'rail:' + (selected || 'home') });
+    const sv = ui.ScrollView({ key: 'rail', direction: 'y', width: railWidth(ctx), background: t.colors.surface, padding: [r.padY, r.padX], gap: 0, align: 'stretch', focusScope: 'rail', focusSide: true, focusDefault: 'rail:' + (selected || 'home') });
     const moving = !!(app.drive && app.drive.restricted());   // ADR-0020 rev 4: open for passengers when mode 3 is armed
     RAIL.forEach(id => {
         const on = id === selected, locked = moving && RAIL_LOCKED_MOVING.indexOf(id) >= 0;

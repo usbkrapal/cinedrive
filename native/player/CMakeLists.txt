@@ -25,7 +25,7 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale)
 
 # Pure parts, no FFmpeg: unit-testable on their own.
-add_library(cdcore STATIC src/state.c src/json.c src/adts.c src/mgvf.c src/http.c src/dns.c src/source.c src/log.c)
+add_library(cdcore STATIC src/state.c src/json.c src/adts.c src/mgvf.c src/http.c src/dns.c src/source.c src/log.c src/tracks.c)
 target_include_directories(cdcore PUBLIC src)
 find_package(Threads REQUIRED)
 target_link_libraries(cdcore PUBLIC Threads::Threads)
@@ -36,7 +36,7 @@ target_compile_definitions(cinedrive-playerd PRIVATE CD_VERSION="0.1.0-dev")
 target_link_libraries(cinedrive-playerd PRIVATE cdcore PkgConfig::FFMPEG Threads::Threads m ${CMAKE_DL_LIBS})
 
 enable_testing()
-foreach(t state json adts mgvf http_url dns net_timeouts)
+foreach(t state json adts tracks mgvf http_url dns net_timeouts)
   add_executable(test_${t} test/test_${t}.c)
   target_link_libraries(test_${t} PRIVATE cdcore m)
   add_test(NAME ${t} COMMAND test_${t})

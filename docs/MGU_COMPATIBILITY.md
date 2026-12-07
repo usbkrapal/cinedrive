@@ -280,6 +280,9 @@ embed as a later option once it is proven on a car.
   goes on to the HMI (`PROTOCOL.md`, "Touch and controller"). VERIFIED.
 - A layer app that claims is **hidden and gets `CLOSED` (106)** when the HMI is touched outside its
   claims. VERIFIED.
+- **Touch area by Store version** (its CHANGELOG 0.6.11, 0.6.25): before 0.6.11 84,76 1836x644; 0.6.11 to 0.6.24
+  84,0 1836x720; from 0.6.25 the whole screen. Claims outside it are ignored without an error. VERIFIED in source,
+  not on a car. The next item describes the newest versions.
 - **Touch area on ID7.** The Store mgu-render's `touch_area auto` is 0,0,1920,720
   (`IA/kit/renderd/mgu-render.conf`). IA's renderer changed its own default to the whole screen too
   (`IA/kit/renderd/CHANGELOG.md` line 6). The HMI's back-arrow column (x 0..84) closes the app when

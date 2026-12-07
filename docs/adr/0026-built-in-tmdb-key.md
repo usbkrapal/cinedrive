@@ -57,8 +57,8 @@
    - Without a built-in key and without a stored one, TMDB is `not_configured` (as before) and
      `diag.status.settings.tmdbKeySource` is `none`; the Diagnostics screen says "this build has no TMDB
      key". Values: `builtin` | `user` | `none` (new optional field, contract stays v1).
-   - The built-in key goes to the configured TMDB API base like a user key did: the official host by
-     default, the user's own HTTPS base when set (ADR-0008). See Risks.
+   - The key goes only to the official API host (since [ADR-0031](0031-tmdb-official-host-and-dns.md); up to
+     0.1.4 also to a user-set HTTPS base).
 6. **Dev / CI.** No secret is needed anywhere except the release build. Desk, emulator and e2e runs pass
    a FIXTURE key as `CINEDRIVE_TMDB_KEY` (read only when there is no package file; on the car the
    launcher rebuilds the environment, so it cannot come from there). Tests use MOCK servers and keys
@@ -80,10 +80,8 @@
   repository, docs and logs.
 - **Abuse affects everyone.** If the key is copied and abused (rate, terms), TMDB can revoke it, and then
   the catalogue stops for every installation at once. Signs: TMDB answers 401 (`settings.test` → `auth`).
-- **Custom API base.** A user who sets their own `tmdb.apiBase` sends the owner's key to that host. The
-  host's operator can collect it, which adds nothing to what the public package already gives away;
-  restricting the built-in key to the official host would break users who rely on their own reachable
-  base (TMDB is blocked in some regions, ADR-0008). Open for the owner to decide.
+- **Custom API base: closed by ADR-0031.** Up to 0.1.4 a user-set `tmdb.apiBase` received the key. The setting no
+  longer exists. The key is still readable in the public package (first risk).
 - **Rotation** = the owner changes the GitHub secret and publishes a new release (new version; a
   published version's bytes are never replaced). Installed versions keep the old key until updated.
   No remote key update exists and none is planned (no remote config, ARCHITECTURE §9.1).

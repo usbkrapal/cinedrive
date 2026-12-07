@@ -113,9 +113,30 @@ describe('player_client: against the FAKE player', () => {
         await p.play();
         await waitFor(() => p.snapshot().state === 'Ended', 3000);
         await rejectsWith(p.play(), 'bad_state');
+        await p.seek({ ms: 0 });                                  // like the native player: it still wants to play
+        await waitFor(() => p.snapshot().state === 'Playing');
         await p.stop();
         await waitFor(() => p.snapshot().state === 'Idle');
         await rejectsWith(p.resume(), 'bad_state');
+    });
+    it('audioCut and rebuffer (0.1.4): the FAKE player has no sound', async () => {
+        await p.stop();
+        await rejectsWith(p.audioCut({ aheadMs: 200, minMs: 3000 }), 'bad_state');
+        await rejectsWith(p.rebuffer(), 'bad_state');
+        await rejectsWith(p.audioCut({ aheadMs: 6000 }), 'bad_args');
+        await p.open({ session: await session() });
+        await waitFor(() => p.snapshot().state === 'Playing');
+        assert.strictEqual((await rejectsWith(p.audioCut(), 'no_audio')).detail, 'none');
+        assert.deepStrictEqual(await p.rebuffer(), { applied: false });
+        await p.stop();
+        assert.ok(p.hello.caps.indexOf('audio_cut') >= 0);
+    });
+    it('audioCut replies are checked before they reach the car', () => {
+        const ok = { fileId: 3, path: '/run/cinedrive-media/s1-1/a-3.aac', startMs: -20, untilMs: 90000, dueMonoMs: 5, posMs: 0, bytes: 9, final: false };
+        assert.deepStrictEqual(P.validateReply('audioCut', ok).value, ok);
+        ['fileId', 'path', 'startMs', 'untilMs', 'dueMonoMs', 'final'].forEach(k => { const x = Object.assign({}, ok); delete x[k]; assert.ok(!P.validateReply('audioCut', x).ok, k); });
+        assert.ok(!P.validateReply('audioCut', {}).ok);
+        ['short_audio', 'no_audio'].forEach(c => assert.ok(P.ERRORS.indexOf(c) >= 0));
     });
     it('a second UI client is refused (one client per player)', async () => {
         await rejectsWith(connectPlayer({ path: path.join(dir, 'p.sock'), timeoutMs: 500 }), 'ECLOSED');

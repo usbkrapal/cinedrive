@@ -26,6 +26,7 @@ const SEASON = { type: 'int', min: 0, max: 1000 };
 const EPISODE = { type: 'int', min: 0, max: 100000 };
 const YEAR = { type: 'int', min: 1870, max: 2200 };
 const DATE = { type: 'string', max: 10, pattern: /^\d{4}-\d{2}-\d{2}$/ };         // YYYY-MM-DD
+const COUNTRY = { type: 'string', max: 2, pattern: /^[A-Z]{2}$/ };                    // ISO 3166-1 as TMDB uses it (also SU)
 const RATING = { type: 'number', min: 0, max: 10 };
 const MS = { type: 'int', min: 0, max: 1000 * 3600 * 1000 };                       // ≤ 1000 h
 const EPOCH_MS = { type: 'int', min: 0, max: 8640000000000000 };
@@ -135,7 +136,7 @@ const REASON_CODES = [
     'aac_ok', 'audio_ac3', 'audio_eac3', 'audio_dts', 'audio_truehd', 'audio_atmos', 'audio_unknown', 'audio_multichannel',
     'container_unknown', 'container_ok', 'remux_huge', 'size_huge', 'size_unknown',
     'no_seeders', 'low_seeders', 'old_release', 'season_pack', 'episode_match', 'episode_mismatch', 'season_mismatch',
-    'lang_match', 'lang_unknown', 'keyed_link'
+    'lang_match', 'lang_unknown', 'lang_other', 'keyed_link'
 ];
 const REASON = obj({
     code: { type: 'enum', values: REASON_CODES },
@@ -146,6 +147,14 @@ const VERDICT = obj({
     level: { type: 'enum', values: VERDICT_LEVELS },
     score: { type: 'int', min: -1000, max: 1000 },
     reasons: arr(REASON, 16)
+});
+
+/** What the title and the provider say about the sound (docs/SELECTION.md §5); empty langs and kinds: not stated. */
+const DUB = obj({
+    langs: arr(text(8), 8),                                  // two-letter codes, Russian first
+    kinds: arr({ type: 'enum', values: ['dub', 'license', 'mvo', 'dvo', 'avo', 'vo'] }, 6),   // best first
+    original: { type: 'bool' },
+    studio: opt(text(64))
 });
 
 /** UI-safe view of a normalized SourceResult (API_COMPATIBILITY §5.1): no links, no keys. */
@@ -167,6 +176,7 @@ const SOURCE = obj({
     audioChannels: opt({ type: 'number', min: 0, max: 32 }),
     languages: arr(text(16), 16),
     voices: arr(text(128), 16),
+    dub: opt(DUB),
     season: arr(SEASON, 64),
     episode: opt(text(32)),
     verdict: VERDICT,
@@ -183,6 +193,15 @@ const PROVIDER_STATUS = obj({
     error: opt(CODE)                       // error code (§8), never a URL or a body
 });
 
+// playback.prepare (0.1.5): which torrent plays, so that it can be opened again after a Core restart. No link, no tracker.
+// keyed: it came through a keyed tracker link; Core then never adds it by its bare infohash.
+const RELEASE = { type: 'object', strict: true, fields: {
+    infohash: { type: 'string', max: 40, pattern: /^[0-9a-f]{40}$/ },
+    title: { type: 'string', min: 1, max: 512 },
+    keyed: opt({ type: 'bool' })
+} };
+// one run of the Core process; another value: Core was restarted
+const RUN_ID = { type: 'string', max: 16, pattern: /^[0-9a-f]{16}$/ };
 const FILE = obj({
     fileIndex: { type: 'int', min: 1, max: 100000 },     // TorrServer ids are 1-based (ARCHITECTURE §5.3)
     name: text(512),                                       // display path inside the torrent
@@ -193,9 +212,9 @@ const FILE = obj({
 });
 
 module.exports = {
-    opt: opt, obj: obj, arr: arr, text: text, longText: longText,
+    RELEASE: RELEASE, RUN_ID: RUN_ID, opt: opt, obj: obj, arr: arr, text: text, longText: longText,
     TMDB_ID: TMDB_ID, MEDIA_TYPE: MEDIA_TYPE, CARD_TYPE: CARD_TYPE, SEASON: SEASON, EPISODE: EPISODE,
-    YEAR: YEAR, DATE: DATE, RATING: RATING, MS: MS, EPOCH_MS: EPOCH_MS, IMAGE_PATH: IMAGE_PATH, PAGE: PAGE,
+    YEAR: YEAR, COUNTRY: COUNTRY, DATE: DATE, RATING: RATING, MS: MS, EPOCH_MS: EPOCH_MS, IMAGE_PATH: IMAGE_PATH, PAGE: PAGE,
     ROW_ID: ROW_ID, PROVIDER_ID: PROVIDER_ID, ENTRY_ID: ENTRY_ID, SOURCE_ID: SOURCE_ID, SESSION: SESSION,
     REQ_ID: REQ_ID, CODE: CODE, ITEM: ITEM, GENRE: GENRE, CARD: CARD, PAGE_REPLY: PAGE_REPLY,
     PROGRESS: PROGRESS, ROW: ROW, CAST: CAST, SEASON_SUMMARY: SEASON_SUMMARY, DETAILS: DETAILS,

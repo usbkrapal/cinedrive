@@ -16,6 +16,7 @@
 //     is max_quality, and even then it is only a `warn`; HDR, Dolby Vision and 3D are `unsupported`;
 //   - HEVC only when the user allowed it AND the player says it can (player-ctl hello cap "hevc");
 //   - AV1, VP9, MPEG-2, Xvid/DivX, VC-1, H.264 10-bit: `unsupported` (the player has no decoder);
+//   - the wanted dubbing first (`player.audioLang`; stated by the title or the provider, never guessed): rankOf;
 //   - a movie request demotes series releases (SxxEyy, season packs) below every movie match;
 //   - modes: auto (balanced, 720p first), compat (max compatibility: H.264+AAC only, unknowns
 //     penalized), data_saver (small files, 480p/720p), max_quality (1080p first, bigger files ok),
@@ -38,12 +39,15 @@ const AUDIO_MINUS = { ac3: ['audio_ac3', -120], eac3: ['audio_eac3', -150], dts:
 const SEVERITY_ORDER = { block: 0, minus: 1, plus: 2, info: 3 };
 const TEN_BIT = /(?:^|[^A-Za-z0-9])(?:10[\s._-]?bit|hi10p?)(?![A-Za-z0-9])/i;
 const REMUX = /(?:^|[^A-Za-z0-9])remux(?![A-Za-z0-9])/i;
-const CYRILLIC = /[Ѐ-ӿ]/;
 // Season-pack evidence beyond a bare "Season N" / "Сезон N" (which is also how movie titles read:
 // "Open Season 2", "Сезон охоты 2"): an S-tag, NxNN, TV-N, a "complete"/"seasons"/episode word.
 const SERIES_EVIDENCE = /(?:(?:^|[^A-Za-z0-9])(?:S\d{1,2}(?![0-9A-Za-z])|\d{1,2}x\d{2,3}(?![0-9])|tv-?\d{1,2}(?![0-9])|complete(?![A-Za-z])|seasons(?![A-Za-z])|episodes?(?![A-Za-z]))|сезоны|сери[яийю]|эпизод|полный\s+сезон|весь\s+сезон|\d\s*из\s*\d)/i;
-const RUS_WORD = /(?:^|[^A-Za-z0-9])(?:rus|ru|russian|дубляж|dub|mvo|dvo|avo)(?![A-Za-z0-9])/i;
-const ENG_WORD = /(?:^|[^A-Za-z0-9])(?:eng|en|english|original)(?![A-Za-z0-9])/i;
+// Sound the player cannot take (AAC only, docs/PLAYER.md §4.3), as the title states it.
+const DEAF = ['audio_ac3', 'audio_eac3', 'audio_dts', 'audio_truehd'];
+// A copy filmed in a cinema; the short names in upper case only ("cam", "ts" are words)
+const POOR_COPY = [/(?:^|[^A-Za-z0-9])(?:HD-?)?(?:CAM(?:-?Rip)?|TS(?:-?Rip)?|TC)(?![A-Za-z0-9])/, /(?:^|[^A-Za-z0-9])(?:cam-?rip|tele-?sync|tele-?cine)(?![A-Za-z0-9])|экранк/i];
+const POOR_POINTS = 200;
+const TIER = 25000, SCORE_STEPS = 519;       // rankOf
 
 function heightOf(res) {
     const m = /^(\d{3,4})p$/.exec(res || '');
@@ -68,12 +72,15 @@ function needsKeyedConsent(r) {
     return !u.infohash && !u.magnet && hasSecretQuery(u.torrentUrl);
 }
 
+/**
+ * Does the release have the wanted sound? Only what the title or the provider states (packages/providers/common/dubbing.js).
+ * @param {string} pref a two-letter code, 'original' or 'any' @returns {boolean|null} null: not stated
+ */
 function langMatch(r, pref) {
-    const langs = (r.languages || []).map(s => String(s).toLowerCase());
-    const text = r.title || '';
-    if (pref === 'ru') return langs.some(l => /^(?:ru|rus|russian)$/.test(l)) || (r.voices || []).length > 0 || CYRILLIC.test(text) || RUS_WORD.test(text);
-    if (pref === 'en' || pref === 'original') return langs.some(l => /^(?:en|eng|english)$/.test(l)) || ENG_WORD.test(text);
-    return null;
+    const d = r.dub || { langs: [], kinds: [], original: false };
+    if (pref === 'any') return true;
+    if (pref === 'original' ? d.original : d.langs.indexOf(pref) >= 0) return true;
+    return d.langs.length ? false : null;
 }
 
 /**
@@ -155,6 +162,8 @@ function evaluate(r, ctx) {
         else if (mode === 'data_saver') score -= Math.round(Math.min(150, size / GiB * (episodeLike ? 60 : 15)));
     }
 
+    if (POOR_COPY.some(re => re.test(title))) score -= POOR_POINTS;
+
     // --- availability
     const s = typeof r.seeders === 'number' ? r.seeders : null;
     if (s === 0) add('no_seeders', 'minus', -400);
@@ -191,7 +200,8 @@ function evaluate(r, ctx) {
     let pref = prefs.audioLang || 'auto';
     if (pref === 'auto') pref = prefs.uiLanguage === 'en' ? 'en' : 'ru';
     const lm = langMatch(r, pref);
-    if (lm === true) add('lang_match', 'plus', 40, pref);
+    if (lm === true) add('lang_match', pref === 'any' ? 'info' : 'plus', 40, pref);
+    else if (lm === false) add('lang_other', 'info', -40, r.dub.langs.join(','));
     else add('lang_unknown', 'info', 0);
 
     if (needsKeyedConsent(r)) add('keyed_link', 'info', -5);
@@ -218,16 +228,19 @@ function isMismatch(verdict) {
 
 /**
  * Global order key (lower first). Independent of batches so partial results sort consistently.
- * Tiers: playable matches, then playable season/episode mismatches, then unsupported; inside a tier
- * by score, then seeders. Each tier spans 33334 values, so the key stays within 0..100000.
+ * Tiers: the wanted language in a copy worth watching (sound the player can take or not stated, enough seeders, no huge
+ * remux, not filmed in a cinema), other playable matches, season/episode mismatches, unsupported; inside a tier by score, then seeders. Each tier spans TIER values, so the
+ * key stays within 0..100000.
  */
 function rankOf(verdict, r, mode) {
     const s = typeof r.seeders === 'number' ? Math.max(0, r.seeders) : 0;
     if (mode === 'manual') return 100000 - Math.min(99999, s);
     const seedBucket = 47 - Math.min(47, Math.floor(Math.log(s + 1) / Math.LN2 * 5));
-    const tier = verdict.level === 'unsupported' ? 2 : isMismatch(verdict) ? 1 : 0;
+    const has = c => (verdict.reasons || []).some(x => c.indexOf(x.code) >= 0);
+    const first = has(['lang_match']) && !has(DEAF.concat('no_seeders', 'low_seeders', 'remux_huge')) && !POOR_COPY.some(re => re.test(r.title || '')) && !(verdict.reasons || []).some(x => x.code === 'audio_unknown' && x.detail);
+    const tier = verdict.level === 'unsupported' ? 3 : isMismatch(verdict) ? 2 : first ? 0 : 1;
     const sc = Math.max(-1000, Math.min(1000, verdict.score));
-    return Math.min(100000, tier * 33334 + Math.round((1000 - sc) / 2000 * 693) * 48 + seedBucket);
+    return Math.min(100000, tier * TIER + Math.round((1000 - sc) / 2000 * SCORE_STEPS) * 48 + seedBucket);
 }
 
 /**

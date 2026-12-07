@@ -1,12 +1,137 @@
 # CINEDRIVE status
 
-Updated 2026-12-06 (0.1.3 round after the car test of 0.1.2; 0.1.2 lease DNS round; 0.1.1 built-in TMDB key round; the 0.1.0 sections below are older). Everything below was run on a laptop (macOS arm64) or in
-Docker (linux/amd64 under emulation in colima). **No car results exist for 0.1.3.** Emulator and Docker results
-say nothing about the head unit. Car observations of 0.1.1 and 0.1.2 were reported by a human and are marked as such.
+Updated 2026-12-07 (0.1.5 integration; older rounds below). Everything below was run on a laptop (macOS arm64) or in
+Docker (linux/amd64 under emulation in colima). **No car results exist for 0.1.5.** Emulator and Docker results
+say nothing about the head unit. Car observations of 0.1.1 to 0.1.3 were reported by a human and are marked as such.
+
+## 0.1.5: integration, 2026-12-07
+
+**Desk: done. Car: not run.** 0.1.5 = the unpublished 0.1.4 + official TMDB hosts, «Другой DNS для TMDB» and rows of 50
+(ADR-0031) + «Фильтр» + audio list and dubbing + calm behaviour when the link drops and a film that goes on after a Core
+restart (ADR-0029) + one must-be-silent state machine for the sound (ADR-0004 point 7) + track titles and the language
+choice in the player. One Core API 1.3.0. The BMW BACK prototype was taken out again (ADR-0032 stays as a proposal).
+
+| Run with everything merged | Result |
+|---|---|
+| `npm test`, Node 23.7.0 | 2824 pass, 0 fail, 1 skip (no `build/native`) |
+| `sh test/node8.sh`, whole suite, Node 8.16.2 | 2792 pass, 0 fail, 33 skip |
+| `sh native/player/test/run_docker.sh` (dev build, Debian 12) | 63 pass, 0 fail (integration) |
+
+| Run before the last three parts were merged | Result |
+|---|---|
+| `sh tests/e2e/run_docker.sh`, real player, Node 8.16.2 | 21 pass, 0 fail |
+| `tests/e2e/real_chain`, phase full (real TorrServer, swarm and player) | 22 pass, 0 fail |
+| simulator demo mode with `dev/tmdb_mock_preload.js` | by hand: catalogue, «Фильтр», sources, the film plays |
+
+`tests/e2e/audio_rig` on the sound branch alone, with an older release player: 35 of 36. The miss is `play/late-ticks`
+(sound 62 % of the time, one gap of 29.9 s); see «Silence round» below. Open. All repeats named there shared the Docker VM with the Node 8
+or the native run above, the failed one with the Node 8 run; repeat them on an idle VM.
+Two tests measured a minimum time with `Date.now()` and failed falsely in the Docker VM, whose wall clock steps back about
+127 ms every 10 s; they now use a monotonic clock, with the same limits.
+How driving in «Пауза», calls and a film that is opened again work together was tested with the real player screen, sound
+bridge and car adapter on the EMULATED MediaPlayer with a FAKE film player (`player_combined.test.js`).
+
+Not run with everything merged: the Docker E2E and real_chain with the real player (real_chain's scripts changed in the
+merge), the audio rig, a release build of the 0.1.5 player, release.yml. Not run at all here: real parsers' titles.
+Quad9 from the Mac and from Node 8.16.2 worked over DoH and plain DNS; in one Docker run the first lookups took
+3.2 s and 2.1 s.
+Must be checked on the car: the ten checks at the top of docs/CAR_TEST_PLAN.md; also 9.9.9.9 through mgu-uplink (443, 53), and `http2` in the unit's Node.
+
+### Release review, 2026-12-07
+
+**Desk: done. Car: not run.** Three reviews of the merged code (simulator walk, driving and calls, upgrade and titles). Every
+major finding is fixed with tests (CHANGELOG 0.1.5; `review_015.test.js`, `player_combined.test.js`, `media_audio.test.js`,
+`dubbing.test.js`, `core_playback.test.js`). `native/` did not change in this round.
+
+| Run with the fixes | Result |
+|---|---|
+| `npm test`, Node 23.7.0 | 2877 pass, 0 fail, 1 skip (no `build/native`) |
+| `sh test/node8.sh`, whole suite, Node 8.16.2 | 2845 pass, 0 fail, 33 skip |
+
+Not repeated after the fixes: the simulator walk, the audio rig, the Docker E2E, real_chain. How a call looks to us (a new
+connection during it is suspended) is an assumption about the car.
+
+Known limits, left for later:
+
+- Owner decisions: BMW's BACK key or arrow leaves the film playing unseen (ADR-0032); «Повторить» on an open Sources screen
+  searches in motion, while the player's «Найти другую озвучку» is locked.
+- Calls: one that begins and ends while we have no audio connection is not noticed; a car that refuses a new connection during
+  a call looks like a fault, and the sound can come back by itself (ADR-0004).
+- «Смотреть» in Details starts a half-watched film from 0:00 by design; «Продолжить» beside it has the first focus.
+- After Back from a section to the screen below, the focus is on the rail item that was pressed there.
+- The quick setup does not try the two servers; its second page is also numbered step 2 of 6.
+- «Отозвать согласие» acts on one press, also while parked.
+- In «Только звук» the view without a picture names the mode twice.
+- The overview in Details is cut after two lines, captions on Home after about seven characters; nothing shows the rest.
+- Dubbing titles not read: a studio in an anime title without a year or season («Kita no Kaze - AniLibria.TV [WEBRip …]»),
+  «РУ, СТ» as original, English in «[EN / EN, RU Sub]», «Original (Ita)» in mixed case.
+
+## 0.1.4: the picture runs on its own clock, sound from finished files (ADR-0004 revision 2), 2026-12-06
+
+**Desk: done. Car: not run.**
+
+What the car showed with 0.1.3 (owner report with a recording, not measured by us): a 720p H.264 + AAC film from an
+https TorrServer opened through Core's relay (12-15 MB read per session, hardware decode probe ok) and a picture
+appeared. The owner heard film sound for the first seconds (about 2 s once, about 5 s another time); then sound and
+picture stood still and the shown time alternated 0:02 / 0:03 about every 1.5 s; after +10 s the same at 0:11 / 0:12. The UI log had «route connected» and `playFile`, and no error.
+Cause: INFERRED, not proven (ADR-0004 revision 2).
+
+Done on the desk: see CHANGELOG 0.1.5.
+
+Sound branch before the merge with the new player panel (laptop): `npm test` 2286 pass, 0 fail (Node 23.7.0);
+`test/node8.sh` 2256 pass, 0 fail, 30 skip (8.16.2); player integration 61/61, also with ASan/UBSan; release player
+61/61 on the second run (a first run failed 42 cases, all waiting for clips; cause unknown, not repeated); e2e with the
+real player 20/20; `tests/e2e/audio_rig` 34 of 36, no freeze. The two misses: a car that opens files very slowly and a
+car clock that runs fast, both with sound out of step with the picture.
+
+Not run: anything on a car; release.yml.
+
+Must be checked on the car: whether there is sound at all; the gap at each new audio file and after a seek; whether
+events or only polls arrive; whether PAUSE silences the car; HE-AAC and multichannel AAC; memory with 64 MiB of
+read-ahead; whether the radio is heard between two audio routes. The emulated and FAKE cars follow the notes of other
+projects, not BMW's code.
+
+### Silence round after the safety check of c398c11, 2026-12-07
+
+**Desk: done. Car: not run.** Film sound could go on, or come back by itself, when it must be silent. Now one
+"must be silent" machine (ADR-0004 points 7 and 8, ADR-0020 «Пауза»).
+
+Last film sound after a pause on the emulated car (time updates every 250 to 2000 ms in 16 phases, calls of 0 / 60 /
+300 ms): good car 0 / 25 / 125 ms; PAUSE ignored, or PAUSE and STOP ignored, 1475 / 1525 / 1625 ms. With calls of 2 s
+(updates every 250 ms): 1.0 s on a good car, 2.5 s with PAUSE ignored. With `playerState` telling nothing or claiming PAUSE
+while playing: up to 2.7 s, and 3.4 s if STOP is ignored too.
+
+`npm test` 2541 pass, 0 fail, 1 skip (Node 23.7.0). Node 8.16.2 in Docker (platform, app, player client, syntax, static
+guard): 1432 pass, 0 fail. The whole suite was not run on Node 8 in this round.
+
+`tests/e2e/audio_rig` with the release player (SHA-256 d38b0f22…): 35 of 36, no freeze. Sound after a pause: 0.02 s,
+0.55 s with PAUSE ignored, 1.52 s with STOP ignored too (extra run). Miss: `play/late-ticks` (a car that answers up to
+1.2 s late): false stalls, then «Без звука» although the car plays. Repeated: new code 2 of 3 ok, c398c11 3 of 3 ok; in a
+simulation with the same 60 seeds both give 218 false stalls and give up in 20 runs, so it is older than this round. Open.
+
+Must be checked on the car: PAUSE and disconnect sent beside the kit's call queue; whether 200 ms after `shutdown` are
+enough; what happens to the sound when the app is killed; what navigation prompts do to the state of our connection.
+
+## 0.1.4: full-screen film (ADR-0030, ADR-0020 rev 5)
+
+**Desk: done. Car: not run.** Film over 1920x720, parked and in armed mode 3 in motion; agreement
+version 3. Needs the auto-hiding player controls (`scr.osd`): without them the old area is used. Emulator
+screenshots were taken with those controls merged in a scratch copy. Node 8.16.2 in Docker (apps, ui, core, core_api,
+platform, syntax, static guard): 1509 pass, 0 fail, 1 skip. After the review fixes (return from the camera, frame before
+SHOW 1, undrawable frame): whole suite on Node 23.7.0 2261 pass, 0 fail, 1 skip; Node 8.16.2 (app, ui, syntax, static
+guard) 1193 pass, 0 fail, 1 skip. Unverified on the car: everything in CAR_TEST_PLAN item 25, above all
+the cameras, parking sensors and Check Control messages over a full-screen film.
+
+## 0.1.4: player controls, full-screen film and far seeking together, before the merge with the sound fix
+
+**Desk: done. Car: not run.** Whole suite: pass 2379, fail 0, skip 1 (113955 ms, node v23.7.0). App, ui, syntax and static guard tests in Docker: pass 1311, fail 0, skip 1 (246269 ms, node v8.16.2).
+Not run against the native player: absolute seeks from the pending target were tested with a FAKE that keeps its old
+clock while seeking. With the film's sound: `apps/cinedrive/test/player_combined.test.js` (real player screen, sound
+bridge and car adapter; EMULATED MediaPlayer, FAKE film player).
 
 ## 0.1.3: https relay, reports, passenger Search and Settings (ADR-0028, ADR-0029, ADR-0020 rev 4)
 
-**Desk: in progress (integration not finished; the version bump to 0.1.3 has not been done). Car: not run.**
+**Released. Car: run by the owner; the result is under "0.1.4: the picture" above.** The rest of this section was written before.
 
 What the owner reported from the car with 0.1.2 (human report, not measured by us):
 
@@ -122,8 +247,8 @@ Not run: `release.yml` on GitHub (so `::add-mask::` and GitHub's secret masking 
 secret does not exist yet), `publish.py prepare` in non-dry-run mode, a rebuild of the release player
 (the existing `dist/` player was reused, so `CD_RELEASE_VERSION` reaching the binary and BUILDINFO is
 not verified end to end), and the car. Unverified: that mgu-deploy installs the key file readable for
-Core (mode 0644 recorded; INFERRED install as root). Open for the owner: whether the built-in key may
-go to a user-set `tmdb.apiBase` (now: yes, like a user key; ADR-0026).
+Core (mode 0644 recorded; INFERRED install as root). (The question about a
+user-set TMDB address is closed by ADR-0031.)
 
 ## Release 0.1.0 (experimental)
 

@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # ADR-0020: "Playback while driving" setting
 
-Status: accepted (owner decision, revision 3: RideTube model; revision 4: Search and Settings for passengers in mode 3). Number 0020 was chosen so that the ADRs
+Status: accepted (owner decision, revision 3: RideTube model; revision 4: Search and Settings for passengers in mode 3; revision 5: full-screen film in motion in mode 3). Number 0020 was chosen so that the ADRs
 written in parallel by the build agents (0010 and later) do not collide.
 
 ## Context
@@ -57,6 +57,7 @@ Choosing mode 3 opens a full-screen agreement, available only while parked. It i
 3. Video can distract the driver and lead to an accident. The user understands and accepts these risks and is responsible for using the mode.
 4. The user confirms that their car is coded for video in motion and that using this mode is legal where they drive. The authors of CINEDRIVE are not responsible for misuse, accidents, fines or damage.
 5. (revision 4) Search, the keyboard and settings while moving are available only in this mode and only for passengers. The driver must not operate the app while moving.
+6. (revision 5) During a full-screen film the car's small status and warning icons at the top of the screen are covered. The driver must rely on the instrument cluster.
 
 The mode turns on only after the user scrolls to the end and presses «Я понимаю риски и принимаю условия». «Отмена», or leaving the page, switches the mode back off. The agreement is never pre-accepted.
 
@@ -71,6 +72,20 @@ or under none, is dropped with the arming, and mode 3 falls back to «Пауза
 reinstalled app getting a new uid from MainApp, which is **INFERRED, not verified on a car**; if
 MainApp reused the uid, a reinstall would not be noticed. An import revokes the consent and the
 arming in the same write, and an imported mode 3 becomes «Пауза».
+
+### «Пауза»: the sound does not wait for the player (0.1.5)
+
+When the car starts moving, the UI silences the car itself in the same tick (`bridge.hold(true)`, ADR-0004 point 7), in
+every phase: start, seek, file change, another track, a failed open. cinedrive-playerd gets `pause` at the same time, again
+every second until it is paused. Parked again before that, the film still ends paused and silent until «Пуск».
+Every session is opened through one function (`open()` in `screen_player.js`): a start, «Повторить», another track or
+language, the recovery after a Core restart. It opens paused whatever driving in «Пауза» or a call has stopped, also when the
+car started and stopped while the session was being prepared, or while the film stood in an error. Only «Пуск» or
+«Повторить» pressed while parked lets it play. Tests: `apps/cinedrive/test/player_combined.test.js`.
+The sources screen prepares a first start and the next episode, so it keeps the same watch and tells the player screen
+(`movingPaused`): from the press, for an episode that starts by itself from the end of the one before. A source or file
+picked while parked is a press like «Пуск». A «Пуск» the player has not carried out yet when the car starts is
+taken back: `pause` is repeated until the player has answered both. Tests: also `review_015.test.js`.
 
 ### Common rules
 
@@ -118,6 +133,10 @@ chips, history, retry and "load more"; in Settings every change, «Провер�
 Settings categories still switch, so «Пауза» and revoking stay reachable, and a result card already listed still
 opens, because browsing is allowed while moving. Arming asks the live park gate: a cached or stale "parked" never arms.
 
+The section «Фильтр» (0.1.5) is a search without typing and follows the rule of Search in every point, also when it is
+already open. The agreement's word "search" covers it; its version does not change.
+Tests: `apps/cinedrive/test/filter.test.js`.
+
 No settings import is reachable from the UI or the Core API; `Settings.importDoc()` keeps revoking the consent.
 
 The agreement gains point 5 (above, Russian and English) and its version goes from 1 to 2
@@ -125,6 +144,19 @@ The agreement gains point 5 (above, Russian and English) and its version goes fr
 on load Core repairs mode 3 to «Пауза» and arming to off, the drive lock treats it as no consent, and choosing
 mode 3 again (parked) opens the agreement. Tests: `apps/cinedrive/test/drive_moving.test.js`
 («ADR-0020 rev 4»), `apps/cinedrive/test/drive_safety.test.js`.
+
+### Revision 5: full-screen film (owner decision)
+
+The film fills the whole display, parked and, in armed mode 3, also while moving (ADR-0030). The gate does not change:
+in motion a picture exists only in mode 3, armed while parked, with the current consent. In «Пауза» and «Только звук»
+in motion the app area is used and BMW's status strip is visible. The owner decided this after being told that icons
+shown only in that strip are covered. «Выключить видео» stays on screen while moving; showing the controls uncovers
+the strip.
+
+The agreement gains point 6 (Russian and English): during a full-screen film the car's small status and warning icons at
+the top of the screen are covered, and the driver must rely on the instrument cluster. Its version goes from 2 to 3.
+As with version 1 before, a consent of version 2 is no longer valid: mode 3 falls back to «Пауза» and disarmed until the
+new agreement is accepted while parked. Tests: `apps/cinedrive/test/full_screen.test.js`.
 
 ## Consequences
 

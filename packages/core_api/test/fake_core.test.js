@@ -60,6 +60,17 @@ describe('fake core: demo catalogue through core_client', () => {
         assert.ok(d.items.every(x => x.rating >= 8));
         for (let i = 1; i < d.items.length; i++) assert.ok(d.items[i - 1].rating >= d.items[i].rating);
     });
+    it('discover 1.3: any of the genres, year range, votes, country, released; a wrong combination is refused', async () => {
+        const all = await c.call('catalog.discover', { tmdbType: 'movie', genreIds: [1, 2] });
+        const any = await c.call('catalog.discover', { tmdbType: 'movie', genreIds: [1, 2], genreMatch: 'any' });
+        assert.ok(any.totalResults > all.totalResults);
+        assert.ok(any.items.every(x => x.genreIds.indexOf(1) >= 0 || x.genreIds.indexOf(2) >= 0));
+        const d = await c.call('catalog.discover', { tmdbType: 'movie', yearFrom: 1980, yearTo: 1989, originCountry: 'US', minVotes: 100, releasedOnly: true });
+        assert.ok(d.items.length > 0 && d.items.every(x => x.year >= 1980 && x.year <= 1989));
+        await rejectsWith(c.call('catalog.discover', { tmdbType: 'tv', yearFrom: 2001, yearTo: 2000 }), 'bad_args');
+        await rejectsWith(c.call('catalog.discover', { tmdbType: 'tv', year: 2001, yearTo: 2002 }), 'bad_args');
+        await rejectsWith(c.call('catalog.discover', { tmdbType: 'tv', originCountry: 'us' }), 'bad_args');
+    });
     it('search: titles and persons; "fake:error" -> unreachable; cancel by signal', async () => {
         const r = await c.call('catalog.search', { query: 'маяк' });
         assert.ok(r.items.length > 0 && r.items.every(x => /маяк/i.test(x.title)));

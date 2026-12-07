@@ -19,13 +19,15 @@ const HASH = '1111111111111111111111111111111111111111';
 const CRED = { user: 'fixture-user', pass: 'FIXTURE-fake-password-handoff' };
 const PLAYER_SPEC = api.METHODS['diag.status'].reply.fields.player;
 
+/** Monotonic ms: a VM's wall clock may step back (Docker on the laptop: about 127 ms every 10 s). */
+const monoMs = () => { const t = process.hrtime(); return t[0] * 1000 + t[1] / 1e6; };
 const wait = ms => new Promise(r => setTimeout(r, ms));
 function waitFor(pred, ms) {
-    const t0 = Date.now();
+    const t0 = monoMs();
     return new Promise((resolve, reject) => {
         (function poll() {
             if (pred()) { resolve(); return; }
-            if (Date.now() - t0 > (ms || 3000)) { reject(new Error('timed out waiting')); return; }
+            if (monoMs() - t0 > (ms || 3000)) { reject(new Error('timed out waiting')); return; }
             setTimeout(poll, 10);
         })();
     });
@@ -83,10 +85,10 @@ describe('core playback hand-off: player-ctl timeouts, reconnect, lastPrepare (0
         const s = make('slow', path.join(dir, 'slow.sock'));
         s.pb.warmup();                                        // what sources.find does
         await waitFor(() => s.pb.ctlState() === 'connected');
-        const t0 = Date.now();
+        const t0 = monoMs();
         const r = await s.pb.prepare(args, ctx());
         assert.strictEqual(r.status, 'ready');
-        assert.ok(Date.now() - t0 >= 2400, 'the 2.5 s reply was awaited');
+        assert.ok(monoMs() - t0 >= 2400, 'the 2.5 s reply was awaited');
         assert.deepStrictEqual(opened, [r.session]);
         assert.strictEqual(srv.conns.length, 1, 'the warm-up connection was used, no reconnect');
         const d = s.pb.diag();

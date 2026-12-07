@@ -8,17 +8,18 @@
 BMW iDrive 7 (головное устройство MGU). Без браузера, Chromium, WebView и HTML: интерфейс рисуется
 через протокол рендерера mgu-render, видео декодирует отдельный нативный плеер.
 
-Что умеет: каталог TMDB (главная, фильмы, сериалы, мультфильмы, аниме), поиск с экранной клавиатурой,
-карточка с актёрами, сезонами и сериями, поиск раздач через ваш парсер (кнопка «Смотреть», «Выбрать вручную»), просмотр через ваш
+Что умеет: каталог TMDB (главная, фильмы, сериалы, мультфильмы, фильтр по году, жанру, рейтингу и стране), поиск с экранной клавиатурой,
+карточка с актёрами, сезонами и сериями, поиск раздач через ваш парсер с указанием озвучки («Смотреть» открывает список), просмотр через ваш
 TorrServer (http или https) во встроенном плеере, «Продолжить», закладки и история, настройки, режим
 движения, отправка отчёта об ошибке разработчику («Сообщить разработчику»: сначала предпросмотр, отправка
 только после вашего «Отправить»).
 
-### Статус: экспериментальная версия 0.1.3 (в разработке)
+### Статус: экспериментальная версия 0.1.5
 
-> **Версия 0.1.3 на автомобиле не проверена.** По сообщению владельца, на 0.1.2 в машине работают каталог,
-> парсер и предзагрузка TorrServer, но адрес TorrServer — https, а плеер умеет только http. В 0.1.3 https
-> идёт через ретранслятор в Core (проверено на компьютере с настоящим TorrServer, на машине — нет).
+> **Версия 0.1.5 на автомобиле не проверена.** По сообщению владельца, на 0.1.3 в машине фильм с https
+> TorrServer открывается и появляется картинка, но она стоит на месте, время скачет на секунду туда и
+> обратно, звука фильма нет. В 0.1.5 путь звука сделан заново; проверено это только на компьютере
+> (0.1.4 не выпускалась, её изменения вошли в 0.1.5).
 > Объяснение про DNS из 0.1.2 для этой машины не подтвердилось, почему не работала 0.1.1 — неизвестно.
 > Остальное тоже: версия собрана и проверена только на компьютере
 > (эмулятор, Docker, тестовые серверы-заглушки). Как она поведёт себя на головном устройстве —
@@ -29,7 +30,7 @@ TorrServer (http или https) во встроенном плеере, «Про�
 
 Известные ограничения и изменения: [CHANGELOG.md](CHANGELOG.md), текущее состояние: [STATUS.md](STATUS.md).
 Что проверить владельцу автомобиля: [docs/CAR_TEST_PLAN.md](docs/CAR_TEST_PLAN.md). На ноутбуке весь путь
-от мастера до просмотра с настоящим плеером проходит (19 шагов в Docker); на автомобиле не проверено
+от мастера до просмотра с настоящим плеером проходит (21 шаг в Docker); на автомобиле не проверено
 ничего, в том числе картинка на дисплее, звук в динамиках, аппаратное декодирование и датчик стоянки.
 
 ### Что нужно
@@ -68,6 +69,9 @@ TorrServer (http или https) во встроенном плеере, «Про�
 
 В режиме для пассажиров поиск и настройки доступны и на ходу; в «Пауза» и «Только звук» на ходу они закрыты.
 С 0.1.3 текст соглашения новый (версия 2): согласие, данное в 0.1.2, нужно принять заново (на стоянке).
+С 0.1.5 фильм идёт на весь экран, в режиме для пассажиров и в движении. Значки автомобиля вверху экрана при этом
+закрыты, водитель должен следить за приборной панелью; касание экрана показывает их. Поэтому соглашение снова новое
+(версия 3), его нужно принять заново на стоянке. Отключается в «Настройки → Видеоплеер → Видео на весь экран».
 
 Если скорость или положение селектора неизвестны или устарели, приложение считает, что машина едет.
 Водитель не должен смотреть видео во время движения; соблюдайте правила дорожного движения. Как эти
@@ -101,17 +105,18 @@ configure, объектные файлы) публикуются в каждом
 unit). No browser, Chromium, WebView or HTML: the UI is drawn through the mgu-render renderer protocol
 and video is decoded by a separate native player.
 
-It offers a TMDB catalogue (home, movies, series, cartoons, anime), search with an on-screen keyboard,
-details with cast, seasons and episodes, source search through your parser (one «Смотреть» button, «Выбрать
-вручную»), playback through your TorrServer (http or https) in the built-in player, continue watching,
+It offers a TMDB catalogue (home, movies, series, cartoons, a filter by year, genre, rating and country), search with an on-screen keyboard,
+details with cast, seasons and episodes, source search through your parser («Смотреть» opens the list, with the
+dubbing of each source), playback through your TorrServer (http or https) in the built-in player, continue watching,
 bookmarks, history, settings, a driving mode, and error reports to the developer (preview first; sent only
 after you press «Отправить»).
 
-### Status: experimental 0.1.3 (in development)
+### Status: experimental 0.1.5
 
-> **0.1.3 has not been run on a car.** The owner reported that with 0.1.2 the catalogue, the parser and
-> the TorrServer preload work on the car, but the TorrServer address is https and the player speaks only
-> http. 0.1.3 relays https through Core (desk-tested with a real TorrServer, not on the car). The 0.1.2
+> **0.1.5 has not been run on a car.** The owner reported that with 0.1.3 a film from an https TorrServer
+> opens on the car and a picture appears, but it stands still, the shown time jumps back and forth by a
+> second and there is no film sound. 0.1.5 has a new sound path, tested only on a laptop (0.1.4 was
+> never published; its changes are part of 0.1.5). The 0.1.2
 > DNS explanation was not confirmed for this car, and why 0.1.1 failed is unknown.
 > Everything else is unverified too: the code was built and tested only on a laptop (emulator,
 > Docker, mock servers). Its behaviour on the head unit (park signals, car audio, hardware decoding,
@@ -121,7 +126,7 @@ after you press «Отправить»).
 
 Changes and known limitations: [CHANGELOG.md](CHANGELOG.md); current state: [STATUS.md](STATUS.md).
 What a car owner should check: [docs/CAR_TEST_PLAN.md](docs/CAR_TEST_PLAN.md) (Russian). On a laptop the
-whole path from the wizard to playback with the real player passes (19 steps in Docker); nothing is
+whole path from the wizard to playback with the real player passes (21 steps in Docker); nothing is
 verified on a car, including the picture on the display, speaker audio, hardware decode and the park
 gate.
 
@@ -161,6 +166,9 @@ some labels in Russian):
 
 In the passenger mode Search and Settings also work while moving; in Pause and Audio only they stay blocked.
 Since 0.1.3 the agreement has a new version (2): a consent given in 0.1.2 must be accepted again (parked).
+Since 0.1.5 the film is full screen, in the passenger mode also while moving. It covers the car's icons at the top of
+the screen, so the driver must rely on the instrument cluster; a touch shows them. The agreement is therefore new again
+(version 3) and must be accepted again while parked. Off switch: Settings → «Видеоплеер» → «Видео на весь экран».
 
 Unknown or stale speed or gear selector values count as driving. The driver must not watch video while
 driving; obey traffic law. How these signals behave in a real car is **not verified**.

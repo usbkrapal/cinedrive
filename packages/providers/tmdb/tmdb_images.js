@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: MIT
 'use strict';
 // TMDB image URLs (FEATURE_PARITY §2 "Image URL pattern", §4 image plan; ADR-0008):
-// `{imageBase}/{size}/{file_path}`. Sizes come from `/configuration` (images.*_sizes); the closest
-// size at least as wide as the target is used. The image base is TMDB's official host unless the user
-// set their own HTTPS image base URL; the host named in the configuration response is not followed.
+// `https://image.tmdb.org/t/p/{size}/{file_path}`. Sizes come from `/configuration` (images.*_sizes); the closest
+// size at least as wide as the target is used. Always TMDB's official host
+// (ADR-0031); the host named in the configuration response is not followed.
 // Image requests never carry the TMDB key.
-const { normalizeBaseUrl } = require('../common/url_util');
+const { OFFICIAL_IMAGE_BASE } = require('./tmdb_hosts');
 
-const OFFICIAL_IMAGE_BASE = 'https://image.tmdb.org/t/p';
 // Used until /configuration has been fetched (the commonly published TMDB size lists).
 const FALLBACK_SIZES = {
     poster: ['w92', 'w154', 'w185', 'w342', 'w500', 'w780', 'original'],
@@ -20,11 +19,11 @@ const CONFIG_KEYS = { poster: 'poster_sizes', backdrop: 'backdrop_sizes', still:
 const FILE_PATH = /^\/[A-Za-z0-9_\-]{1,128}\.(?:jpg|jpeg|png|svg|webp)$/i;
 
 /**
- * @param {{imageBaseUrl?: string, configuration?: Object}} [opts] imageBaseUrl: user's HTTPS base, empty = official
+ * @param {{configuration?: Object}} [opts]
  */
 function createImageUrlBuilder(opts) {
     const o = opts || {};
-    const base = o.imageBaseUrl ? normalizeBaseUrl(o.imageBaseUrl, { requireHttps: true, label: 'TMDB image base URL' }) : OFFICIAL_IMAGE_BASE;
+    const base = OFFICIAL_IMAGE_BASE;
     let sizes = FALLBACK_SIZES;
 
     /** Takes the `/configuration` response; only the size lists are used. */

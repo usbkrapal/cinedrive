@@ -1,4 +1,4 @@
-# CINEDRIVE tasks (phases 1-5 and releases 0.1.0, 0.1.1, 0.1.2, 0.1.3)
+# CINEDRIVE tasks (phases 1-5 and releases 0.1.0, 0.1.1, 0.1.2, 0.1.3, 0.1.5)
 
 Source of scope: [docs/ROADMAP.md](docs/ROADMAP.md). Areas (owners): **ui**, **emulator**, **player**,
 **providers**, **core**; **scaffold** for repo-wide infrastructure. Every task also meets the
@@ -7,6 +7,30 @@ SPDX, notices). `[desk]` = laptop/Docker only; `[car]` = needs the car and a hum
 
 Status markers: `[ ]` open, `[~]` in progress, `[x]` done (desk acceptance met; evidence noted). `[x]`
 never means anything was checked on the car.
+
+## Release 0.1.5: 0.1.4's content, dubbing, «Фильтр», rows of 50, TMDB hosts and DNS [desk], then [car]
+
+- [x] **REL-30 Audio list and dubbing of sources** (ui + core + providers). *Evidence:* STATUS "0.1.5". Desk only.
+- [x] **REL-31 Section «Фильтр»**, API 1.3.0 (ui + core). *Evidence:* STATUS "0.1.5". Desk only.
+- [x] **REL-32 Official TMDB hosts, «Другой DNS для TMDB», rows of 50** (core + ui): ADR-0031. Desk only.
+- REL-33 (BMW BACK prototype): taken out of 0.1.5; ADR-0032 stays as a proposal without code.
+- [x] **REL-34 Integration, version 0.1.5, `BUILD_FLOOR`** (release). *Evidence:* STATUS "0.1.5".
+- [x] **REL-35 Sound-safety fixes** (platform + ui): one must-be-silent state machine (ADR-0004 point 7), one rule for every
+  open of a film (ADR-0020). *Evidence:* STATUS "0.1.5". Desk only.
+- [x] **REL-39 Lost link and Core restart during a film** (ui + core): ADR-0029. *Evidence:* STATUS "0.1.5". Desk only.
+- [x] **REL-40 Release review fixes** (ui + platform + core + providers). *Evidence:* STATUS "Release review". Desk only.
+- [ ] **REL-36 Tag and publish 0.1.5** (owner/lead); `cinedrive` and `cinedrive-d` together.
+- [ ] **REL-37 Car test of 0.1.5** (human) [car]: the ten checks at the top of CAR_TEST_PLAN, then a manual report.
+- [x] **REL-38 Track titles and the language choice in the player** (player + ui): docs/PLAYER.md §4.3. *Evidence:* STATUS "0.1.5". Desk only.
+
+## 0.1.4, never published (part of 0.1.5): film sound and clock (ADR-0004 revision 2) [desk], then [car]
+
+- [x] **REL-26 Picture on the player's own clock, sound from finished files** (player + platform + ui): `audioCut`,
+  clock limits, new adapter and bridge, emulated MediaPlayer that keeps the opened length, audio rig.
+  *Evidence:* STATUS "0.1.4". Desk only.
+- [x] **REL-27 Review fixes** (player + platform + core): AAC frame length and MPEG-TS times, slow calls, quick seeks,
+  forward clock budget, short holes, certain silence, one-word secrets in reports; version 0.1.4. *Evidence:* STATUS "0.1.4".
+- REL-28 (car test) and REL-29 (publish) of 0.1.4: replaced by REL-37 and REL-36.
 
 ## Release 0.1.3: https relay, error reports, passenger Search and Settings [desk], then [car]
 
@@ -28,21 +52,21 @@ The 0.1.2 DNS explanation was not confirmed; why 0.1.1 failed is unknown.
 - [ ] **REL-25 Open items from the review rounds** (ui + core, desk): (a) the prepare dialog should clear its
   state right after `cancel()` in `screen_sources.js` (hung Core); (b) Settings parser / TorrServer row
   handlers capture their list; (c) fuzz for the drive lock does not cover UI restarts; (d) the persisted off has
-  a residual gap (both writes fail, then restart; ADR-0020 rev 4); (e) a Core restart during an https film ends
-  it (ADR-0029); (f) align `dev/fake_player.js` with the real order (reply, then events); (g) re-shoot the
+  a residual gap (both writes fail, then restart; ADR-0020 rev 4); (e) done in 0.1.5: a Core restart during an https film
+  (ADR-0029); (f) align `dev/fake_player.js` with the real order (reply, then events); (g) re-shoot the
   mode-3 player screenshot (off button in the top bar); (h) a thread in uninterruptible kernel sleep can delay
   the `playerd` exit code 3 (docs/PLAYER.md).
-- [ ] **REL-20 Version bump to 0.1.3** (release): `package.json`, `apps/cinedrive/app.json`,
+- [x] **REL-20 Version bump to 0.1.3** (release): `package.json`, `apps/cinedrive/app.json`,
   `mgu-repo.json`, app fallback version, Core default; move `BUILD_FLOOR` (REL-13); after the
   integrator finishes.
-- [ ] **REL-21 Car test of 0.1.3** (human) [car]: CAR_TEST_PLAN C3 «https TorrServer», «Сообщить
+- [~] **REL-21 Car test of 0.1.3** (human) [car]: the https film opened and froze without sound (STATUS "0.1.4"); the other steps were not reported. Planned: CAR_TEST_PLAN C3 «https TorrServer», «Сообщить
   разработчику» the passenger-mode steps D22–D23, the new D24 (off, restart, keyboard) and the read-only loopback check N6. Also record whether the lease file exists and
   what «Имена» shows.
 - [ ] **REL-22 Owner: deploy the report relay and set `CINEDRIVE_REPORT_URL`** (owner).
 - [ ] **REL-23 Find out why 0.1.1 failed on the car** (human + developer) [car]: unknown; compare the
   Diagnostics and a report from 0.1.3 with the 0.1.1 symptom (TMDB and parser by host name,
   TorrServer by IP).
-- [ ] **REL-24 Tag and publish 0.1.3** (owner/lead): needs the `TMDB_API_KEY` secret (REL-7, REL-8).
+- [x] **REL-24 Tag and publish 0.1.3** (owner/lead): needs the `TMDB_API_KEY` secret (REL-7, REL-8).
 
 ## Release 0.1.2: lease DNS and error causes (ADR-0027) [desk], then [car]
 
@@ -55,7 +79,7 @@ The 0.1.2 DNS explanation was not confirmed; why 0.1.1 failed is unknown.
   file found, system DNS resolved names); follow-ups are REL-21 and REL-23. Originally: photos of Diagnostics «Имена», the TMDB connection
   button, and all «Проверить» lines.
 - [ ] **REL-13 Add `BUILD_FLOOR` to the release checklist** (release): `packages/core/clock_floor.js`
-  moves to the release date at each release (now 2026-12-06).
+  moves to the release date at each release (now 2026-12-06T20:00Z, the start of 7 December at UTC+4).
 - [ ] **REL-14 Re-shoot screenshots 03b, 04, 05, 06, 06b, 10** (ui): still show the old rail colour
   or the old Diagnostics layout.
 - [ ] **REL-15 Tag and publish 0.1.2** (owner/lead): needs the `TMDB_API_KEY` secret (REL-7, REL-8).
@@ -73,8 +97,7 @@ The 0.1.2 DNS explanation was not confirmed; why 0.1.1 failed is unknown.
   `CD_RELEASE_VERSION` reaches BUILDINFO.
 - [ ] **REL-9 Car check "catalogue loads without entering a key"** (human) [car]: CAR_TEST_PLAN C3, plus
   that mgu-deploy installs the key file readable for Core.
-- [ ] **REL-10 Owner decision: restrict the built-in key to TMDB hosts?** Now it is also sent to a
-  user-set `tmdb.apiBase` (ADR-0026 open risk).
+- [x] **REL-10 Owner decision: restrict the built-in key to TMDB hosts.** Done: ADR-0031.
 
 ## Release 0.1.0 (experimental) [desk], then [car]
 

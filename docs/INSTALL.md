@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # CINEDRIVE: установка / Installation
 
-> **Экспериментальная версия 0.1.x (0.1.3 в разработке). Не проверена на автомобиле.** Всё ниже собрано и проверено
+> **Экспериментальная версия 0.1.x (сейчас 0.1.5). Не проверена на автомобиле.** Всё ниже собрано и проверено
 > только на ноутбуке (эмулятор) и в Docker. Поведение на головном устройстве (BMW iDrive 7, MGU)
 > никто ещё не измерял. Ставьте на свой риск и только на стоянке.
 >
@@ -61,7 +61,8 @@ your own parser and your own TorrServer.
 **В движении**: по умолчанию видео ставится на паузу. Настройка «Воспроизведение в движении»:
 «Пауза» / «Только звук» / «Видео в движении (для пассажиров)» — последний режим только после
 вашего согласия и включения на стоянке (ADR-0020). Только в этом режиме поиск и настройки открываются на
-ходу. Соглашение в 0.1.3 новой версии: согласие из 0.1.2 нужно принять заново. Если скорость или передача неизвестны, система
+ходу. Соглашение в 0.1.3 новой версии: согласие из 0.1.2 нужно принять заново. В 0.1.5 (фильм на весь экран) версия снова новая, 3:
+после обновления режим для пассажиров выключен, пока вы не примете соглашение на стоянке. Если скорость или передача неизвестны, система
 считает, что машина едет.
 
 ### Обновление
@@ -71,6 +72,9 @@ your own parser and your own TorrServer.
 закладки, история и позиции лежат в `/var/opt/cinedrive-d/state`, а не в папке приложения, и
 обновление эту папку не трогает; на автомобиле это **не проверено**. После обновления перезагрузка
 обычно не нужна (сервис уже разрешён); если Store попросит — согласитесь.
+
+**С 0.1.3 на 0.1.5** (0.1.4 не выпускалась): обновите CINEDRIVE и `cinedrive-d` вместе. Раздел «Аниме» теперь в «Фильтре»
+(«Аниме-сериалы»), «Смотреть» открывает список источников и сама ничего не запускает.
 
 ### Откат
 
@@ -91,12 +95,13 @@ your own parser and your own TorrServer.
   права на файлы и сокеты, монтирование tmpfs, перезапуски сервиса, порядок шагов установки в Store
   (проверка установки написана так, чтобы от него не зависеть).
 - Плеер в тестах на ноутбуке воспроизводит: каталог, поиск, источники и просмотр проходят от
-  мастера до возобновления после перезапуска сервиса (19 шагов, с настоящим плеером в Docker). На
+  мастера до возобновления после перезапуска сервиса (21 шаг, с настоящим плеером в Docker). На
   автомобиле **не проверено**: картинка на дисплее (op 19, файл кадров), звук в динамиках через
   MediaPlayer и синхронизация с картинкой (звук ни одним автоматическим тестом не проверяется),
   аппаратное декодирование (MSDK проверено только против заглушки; программное декодирование H.264
   может не справляться с нагрузкой процессора), датчик стоянки.
-- https TorrServer (ретранслятор в Core) и всё остальное из 0.1.3 на автомобиле не проверялись.
+- https TorrServer (ретранслятор в Core): на 0.1.3 в машине фильм открылся, но картинка стояла и звука не
+  было (сообщение владельца). Исправление в 0.1.5 на автомобиле не проверялось.
 - HEVC и разрешение выше 1080p ограничены; звук AC3/DTS может не воспроизводиться.
 - Интернет для сервиса идёт только через mgu-uplink (uid сервиса 3941 и 3942). У mgu-uplink нет
   своего DNS: в 0.1.1 имена TMDB и парсеров на машине не находились (работали только IP-адреса).
@@ -105,6 +110,9 @@ your own parser and your own TorrServer.
   подтвердилось, а причина сбоя 0.1.1 неизвестна. Если
   «Проверить» всё ещё пишет про DNS, убедитесь, что mgu-uplink в сети, или укажите парсер и
   TorrServer по IP-адресу.
+- Каталог TMDB не открывается в вашей сети: «Настройки → TMDB → Другой DNS для TMDB» (или кнопка «Попробовать
+  другой DNS» на Главной). Помогает, если дело в ответах DNS; не помогает, если заблокирован сам адрес. Свой адрес
+  TMDB указать больше нельзя: так ключ не уйдёт на чужой сервер. Сохранённый раньше адрес удаляется.
 - Неожиданное падение приложения стирает его папку на устройстве (правило MainApp); поэтому всё
   важное хранится в сервисе.
 
@@ -149,7 +157,8 @@ reports.
 
 **While driving** video pauses by default. The setting offers Pause / Audio only / Video while
 driving (for passengers); the last needs your consent and arming while parked (ADR-0020). Only that mode opens Search and Settings
-while moving. The agreement has a new version in 0.1.3: accept it again if you consented in 0.1.2. Unknown
+while moving. The agreement has a new version in 0.1.3: accept it again if you consented in 0.1.2. 0.1.5 (full-screen
+film) has a new one again, version 3: the passenger mode is off until you accept it while parked. Unknown
 speed or gear counts as driving.
 
 ### Update
@@ -159,6 +168,9 @@ new version next to the old one and switches to it. Your data should be kept: se
 bookmarks, history and positions are in `/var/opt/cinedrive-d/state`, not in the app folder, and an
 update does not touch that folder; this is **not verified on a car**. An update normally needs no
 restart; accept one if the Store asks.
+
+**From 0.1.3 to 0.1.5** (0.1.4 was never published): update CINEDRIVE and `cinedrive-d` together. «Аниме» is now a preset in
+«Фильтр»; «Смотреть» opens the list of sources and starts nothing by itself.
 
 ### Rollback
 
@@ -178,11 +190,12 @@ Remove **CINEDRIVE** in the Store, then **cinedrive-d** if nothing else needs it
   permissions, the tmpfs mount, service restarts, the order of the Store's install steps (the
   install check is written not to depend on it).
 - The player does play in desk tests: catalogue, search, sources and playback run from the wizard to
-  resume after a service restart (19 steps, also with the real player in Docker). **Not verified on a
+  resume after a service restart (21 steps, also with the real player in Docker). **Not verified on a
   car**: the picture on the display (op 19, frame file), speaker audio through MediaPlayer and A/V
   sync (no automatic run checks audio at all), hardware decode (MSDK was only tested against a fake;
   software H.264 may exceed the CPU budget), the park-gate signals.
-- The https TorrServer relay and everything else new in 0.1.3 has not been tried on a car.
+- https TorrServer relay: with 0.1.3 a film opened on the car, but the picture stood still without sound
+  (owner report). The fix in 0.1.5 has not been tried on a car.
 - HEVC and above-1080p are gated; AC3/DTS audio may not play.
 - The service reaches the internet only through mgu-uplink (service uids 3941 and 3942). mgu-uplink
   provides no name resolver, so 0.1.1 could not resolve TMDB and parser host names on the car (only
@@ -190,6 +203,9 @@ Remove **CINEDRIVE** in the Store, then **cinedrive-d** if nothing else needs it
   on their car Core found no lease file and names resolved through the system DNS, so the 0.1.2
   explanation was not confirmed and why 0.1.1 failed is unknown. If «Проверить» still shows «DNS», check that mgu-uplink is online, or enter parser and
   TorrServer by IP address.
+- TMDB does not open in your network: Settings → TMDB → «Другой DNS для TMDB» (Another DNS for TMDB), or the button on
+  Home. It helps when the DNS answers are the problem, not when the address itself is blocked. Your own TMDB address
+  can no longer be entered, so the key cannot go to another server; a stored one is removed.
 - An unexpected app crash wipes the app folder on the unit (MainApp rule); durable data lives in
   the service.
 

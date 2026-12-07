@@ -2,14 +2,145 @@
 # Changelog
 
 All notable changes. Versions follow semver; the `0.x` line is experimental. **No version is verified
-on a car end to end; 0.1.3 has not been run on a car at all.** Car observations of 0.1.1 and 0.1.2 are
+on a car end to end; 0.1.5 has not been run on a car at all.** Car observations of 0.1.1 to 0.1.3 are
 reported by a human and marked as such. Every test result below comes from a laptop (macOS, emulator)
 or Docker (linux/amd64).
 
-## 0.1.3 (experimental, not yet tagged)
+## 0.1.5 (experimental)
 
-Fix round after the car test of 0.1.2 (BMW iDrive 7 MGU, reported by a human). **0.1.3 has not been run
-on a car.** Every result below comes from a laptop (macOS, emulator) or Docker (linux/amd64); the exact
+The first release after 0.1.3: it also contains everything prepared as 0.1.4, which was never published (other
+documents that say "0.1.4" mean this code). **0.1.5 has not been run on a car.** All results come from a laptop or
+Docker (STATUS.md).
+
+**After the update:** «Видео в движении (для пассажиров)» is off until the new agreement (version 3) is accepted while
+parked.
+
+What the car showed with 0.1.3: an https TorrServer film (720p H.264 + AAC) opens through Core's relay and a
+picture appears. Then the picture stands still, the shown time alternates 0:02 / 0:03 about every 1.2 s, and no
+film sound is audible. After +10 s the picture changes and the same happens at 0:11 / 0:12. No error was
+logged. Cause (INFERRED, ADR-0004 revision 2): the car's MediaPlayer keeps the length a file had when it was
+opened, and our film clock followed its stopped time.
+
+### Fixed: film picture and sound
+
+- **The picture no longer depends on the sound.** The player's own clock is the timeline. MediaPlayer readings
+  may correct it only within limits: repeated values never, one audio file at most 1.5 s back and 1.5 s forward.
+  A car clock that runs wrong in two files is ignored for the rest of the film.
+- **Sound from finished files** cut at the film position (`audioCut`), a new one before the old one ends;
+  no growing files and no `setTime`. A stopped MediaPlayer gets a fresh audio route (after 0, 3 and 10 s), then
+  «Без звука: плеер автомобиля не отвечает»; the film goes on.
+- **Sound and picture stay together when the car answers slowly.** The start of each file is worked out from
+  several readings, also with calls of 60-300 ms, and the next cut is placed accordingly.
+- **AAC at 32 kHz and below (also HE-AAC) and every MPEG-TS film**: the release player has no AAC decoder, so
+  FFmpeg gives it no frame length, and in TS a time only for the first frame of each group. The player now works
+  both out itself. Without this, such films had no sound, or lost most of it.
+- **Quick +10 s / -10 s presses add up**; before, a press during a running seek started from the old place.
+- **Silence is proven, not assumed**, when the film pauses: PAUSE, STOP, STOP, then our audio connection goes. On the
+  emulated cars within 2.5 s also with slow calls or slow time updates; the exceptions are in ADR-0004 point 7.
+- **After a phone call the film never comes back by itself**: a route held by the car is given up. A failed disconnect
+  is repeated until the car confirms it.
+- **Driving in «Пауза» silences the car at once**, without waiting for the player, also during a seek, another track or
+  a failed open.
+- **When the car shuts the app down**, PAUSE and disconnect are sent at once. After a crash or kill of the app the
+  opened sound file (up to 90 s) may still play on.
+- When another source or a call takes the sound, the film pauses after about 1 s or 2 s (was 3 to 3.5 s).
+- **A film that is opened again (another track or language, «Повторить», after a Core restart) keeps these rules**: what
+  driving in «Пауза» or a call stopped stays paused until «Пуск» or «Повторить», also when the car started and stopped meanwhile.
+- **The same for a start and for the next episode**: driving in «Пауза» while the film is being prepared opens it paused.
+  A «Пуск» the player was slow to carry out is taken back when the car starts.
+- **A call is also noticed while the film buffers, jumps or its sound only starts**; before, the film ran on
+  silently and its sound came back after the call. The limits are in ADR-0004.
+- A short hole in a film's sound no longer causes several seconds of silence.
+- Audio track choice sends the right track; leaving the player always releases the car's audio route.
+- Reports: a short password or one-word host given as the error detail or cause is masked.
+- After a call the paused film says «Нажмите «Пуск», чтобы продолжить».
+- Equal sources no longer change places in long lists (Node 8 sorts them in no fixed order).
+- «Только звук» keeps the focus on its row; Home without a TMDB key or an answer says why it is empty.
+
+### Fixed: the watched place and the knob
+
+- **Back from a film and another source: the film goes on where it stood** (before: from 0:00, and the saved place was lost).
+- **A half-watched episode chosen in the list goes on from its place**, and «Смотреть» on Home does the same for a film.
+  «Продолжить» stays with it when another episode was opened for a few seconds.
+- The knob: after the film the focus is on the source that was played, not on «Порядок»; tilting up or down no longer
+  jumps into the left menu; Search leads to its results; sections, error pages and Home after the setup start in the content.
+- A pack of several seasons never gives the episode of another season as the next one.
+- Releases with a Russian track beside a Ukrainian one («Dub + Dub (Ukr)»), or «2xRus», are recognised as Russian.
+- The English interface is complete, with the agreement and the setup; the setup's language also sets the catalogue's.
+
+### Fixed: lost connection during a film
+
+- While the film plays from its buffer, a lost link shows no message or card and blocks no controls; one short notice when
+  less than 15 s are left. The 45 s count starts when the film really stops, and «Повторить» is there with the card.
+- **After a Core crash or restart an https film goes on by itself**: the same release and file, from the current position. A
+  paused film stays paused.
+- «Повторить» after a Core restart opens the same release too. If it is gone, the source list opens and nothing starts by
+  itself; the position is kept.
+- The waiting message keeps its seconds during one jump.
+
+### Added: choosing what to watch
+
+- **New section «Фильтр» in place of «Аниме»**: type (films, series, cartoons, anime), genres, years, rating, country,
+  original language and order, without typing; results and their number follow each choice. Presets, among them
+  «Аниме-сериалы» (the old section). The last choices are kept. In motion it follows the rule of Search.
+- **Up to 50 cards per row, section and filter result without pressing «Ещё»**, loaded in the background;
+  «Продолжить просмотр» up to 50.
+- **«Другой DNS для TMDB»** in Settings → TMDB: the addresses of the TMDB hosts are asked at Quad9 (encrypted, else plain
+  DNS). Off by default. When TMDB does not load for a reason this may fix, Home and the TMDB settings offer it.
+
+### Added: dubbing
+
+- **Every source shows its dubbing**, «Озвучка не указана» when nothing states it; filter «Русские» with the hidden
+  count. Releases of Russian films that name no dubbing count as Russian.
+- **The audio button opens a list of the file's tracks**; AC3, DTS and others are greyed. «Найти другую озвучку» leads to
+  the film's sources and the film goes on from the same place. A track the player refuses goes back to the one before
+  it; a paused film stays paused when the track changes.
+- **«Язык озвучки»** (Русский, Любой, Оригинал) orders the sources and picks the track. The player picks it when it opens
+  the file (`open {audioLangs}`), so the file is not opened twice. A dubbing goes before other tracks of the language. A
+  commentary is never started by itself: a file whose only AAC track is one opens the audio list.
+- The audio list shows track titles from the file (MKV title, MP4 handler name).
+- The next episode starts by itself only with the same release or the same language and kind of dubbing (and the same
+  studio when both name one). The file just watched is never started as the next episode.
+
+### Added: player
+
+- **Film on the whole display** (ADR-0030, owner decision), parked and, in «Видео в движении (для пассажиров)», while
+  moving. With the controls hidden the film covers BMW's status strip and left column; with the controls shown both
+  are visible. Icons the car shows only in the strip are **not visible** during a full-screen film. Setting
+  «Видео на весь экран» (on by default); falls back to the old area by itself on renderers that cannot do it.
+- **Far seeking**: tap or drag on the progress line, or press the line with the knob and turn (10 s to 5 min per step).
+
+### Changed
+
+- **«Смотреть», «Продолжить» and an episode open the list of sources and start nothing by themselves** (owner decision).
+  The next episode still starts by itself.
+- **The agreement is now version 3** (ADR-0020 revision 5), see above.
+- The player reads up to 90 s / 64 MiB ahead (16 MiB when memory is short) and starts with 10 s of picture and
+  sound. Every start, seek and resume has a short time without sound, and there is one short gap per audio file.
+- Reports end with facts about the sound (`snd …`, `sound: …` lines). The Sources screen is fully translated into English.
+- Core API 1.3.0 (docs/CORE_API.md §2.1).
+
+### Known limits
+
+- BMW's BACK key or arrow during a film leaves the app's screen, but the film and its sound go on until the app is opened
+  again (seen in the simulator, not checked on a car; ADR-0032 is a proposal).
+- More: STATUS.md, «Release review».
+
+### Security
+
+- **TMDB is asked only at its official hosts (ADR-0031).** The fields for an own TMDB address are gone; a stored
+  address is removed and never used; redirects to another host are refused. The built-in key can no longer be sent to
+  another server through the app. It is still readable in the public release package.
+
+### For developers
+
+- Desktop simulator (`dev/simulator/`, one command, in the browser): real UI, Core and release player, emulated BMW
+  sound player, a small "car" panel. Desk test `tests/e2e/audio_rig` (real player and sound code, FAKE car).
+
+## 0.1.3 (experimental)
+
+Fix round after the car test of 0.1.2 (BMW iDrive 7 MGU, reported by a human). **What 0.1.3 did on the car:
+see 0.1.5.** Every result below comes from a laptop (macOS, emulator) or Docker (linux/amd64); the exact
 test counts are in the release run (see STATUS.md).
 
 What the car showed with 0.1.2 (reported by a human, not re-measured here): the catalogue, the parser

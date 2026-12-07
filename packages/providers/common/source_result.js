@@ -5,7 +5,8 @@
 // number ranges, dates), fills title guesses where the provider gave nothing better, sets per-field
 // confidence and computes the stable sourceId.
 const crypto = require('crypto');
-const { parseReleaseTitle } = require('./release_title');
+const { parseReleaseTitle, parseGroupEpisode } = require('./release_title');
+const { detectDubbing } = require('./dubbing');
 const { normalizeInfohash, infohashFromMagnet, magnetFromInfohash } = require('./infohash');
 const U = require('./url_util');
 
@@ -20,7 +21,7 @@ const U = require('./url_util');
  *   publishDate: string|null,
  *   quality: {resolution: string|null, source: string|null, hdr: string|null, is3d: boolean},
  *   vcodec: string|null, acodec: string[], audioChannels: number|null,
- *   languages: string[], voices: string[], season: number[], episode: string|null,
+ *   languages: string[], voices: string[], dub: {langs: string[], kinds: string[], original: boolean, studio: string}, season: number[], episode: string|null,
  *   uri: {infohash: string|null, magnet: string|null, torrentUrl: string|null},
  *   categories: number[], detailsUrl: string|null,
  *   confidence: Object<string, Confidence>, extra: Object, rank: number, checkedAt: number
@@ -129,7 +130,7 @@ function httpUrlOrNull(v) {
  * @param {{
  *   providerId: string, rank?: number, now?: number,
  *   title: *, tracker?: *, size?: *, sizeText?: *, seeders?: *, leechers?: *, publishDate?: *,
- *   infohash?: *, magnet?: *, torrentUrl?: *, detailsUrl?: *, categories?: *, languages?: *, voices?: *,
+ *   infohash?: *, magnet?: *, torrentUrl?: *, detailsUrl?: *, categories?: *, categoryNames?: *, languages?: *, voices?: *,
  *   provided?: {resolution?: string|null, vcodec?: string|null, acodec?: string[], audioChannels?: number|null,
  *               season?: number[]|null, source?: 'probe'|'provider', conf?: Object<string, string>},
  *   isSerial?: boolean, extra?: Object
@@ -151,6 +152,7 @@ function makeSourceResult(f) {
     if (!infohash && !magnet && !torrentUrl) return null;
 
     const guess = parseReleaseTitle(title);
+    if (!guess.episode && f.isSerial) guess.episode = parseGroupEpisode(title);
     const p = f.provided || {};
     const pc = p.source || 'provider';
     const conf = {};
@@ -196,6 +198,7 @@ function makeSourceResult(f) {
         audioChannels: audioChannels,
         languages: languages,
         voices: toStringList(f.voices, 64),
+        dub: detectDubbing({ title: title, languages: languages, voices: toStringList(f.voices, 64).slice(0, 32), categories: toStringList(f.categoryNames, 128).slice(0, 16) }),
         season: season,
         episode: guess.episode,
         uri: { infohash: infohash, magnet: magnet, torrentUrl: torrentUrl },

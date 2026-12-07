@@ -173,12 +173,12 @@ describe('player status: stage, seconds, the stall notice', () => {
         try {
             const t = await playerWithFakeClient(h);
             t.c.emit('state', { state: 'Playing' }); await h.settle();
-            t.c.emit('state', { state: 'Reconnecting' });
+            t.c.emit('state', { state: 'Reconnecting' }); h.clk.advance(4000);          // the seconds count from where the film stopped
             t.c.emit('progress', { stage: 'reconnecting', attempt: 3, waitedMs: 4000, bytes: 0 }); await h.settle();
             assert.ok(/^Переподключение \(попытка 3\)… 4 с$/.test(status(h)), status(h));
             t.c.emit('state', { state: 'Buffering' });
             t.c.emit('progress', { stage: 'buffering', attempt: 1, waitedMs: 0, bytes: 1000, percent: 40 }); await h.settle();
-            assert.ok(/^Буферизация 40% · 0 с$/.test(status(h)), status(h));
+            assert.ok(/^Буферизация 40% · 4 с$/.test(status(h)), 'one wait, no new count: ' + status(h));
             t.c.emit('state', { state: 'Playing' }); await h.settle();
             t.c.emit('progress', { stage: 'buffering', attempt: 1, waitedMs: 0, bytes: 1000, percent: 90 }); await h.settle();
             assert.strictEqual(status(h), ' ', 'a late progress after Playing is ignored');

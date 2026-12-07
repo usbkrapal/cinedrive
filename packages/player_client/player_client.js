@@ -73,7 +73,7 @@ class PlayerClient extends EventEmitter {
         return this.ipc.request(name, v.value, { timeoutMs: (opts && opts.timeoutMs) || this.timeoutMs });
     }
 
-    /** @param {{session: string, startMs?: number, autoplay?: boolean, audioTrack?: number}} a */
+    /** @param {{session: string, startMs?: number, autoplay?: boolean, audioTrack?: number, audioLangs?: string[]}} a */
     open(a) {
         const args = Object.assign({ autoplay: true, audioRoute: 'mediaplayer' }, a || {});
         return this._cmd('open', args).catch(e => {
@@ -93,13 +93,28 @@ class PlayerClient extends EventEmitter {
     video(on) {
         return this._cmd('video', { on: on === true }).then(r => { this.s.videoOn = on === true; return r; });
     }
-    /** Car audio clock (PLAYER.md §5). With fileId, elapsedMs is the time inside that audio file and
-     *  the player ignores the tick when the file is gone (deleted on a seek); without it, media time. */
+    /** Car audio clock (PLAYER.md §5): elapsedMs is the raw MediaPlayer time inside the audioCut file fileId,
+     *  monoMs (CLOCK_MONOTONIC) when it was true. -> {applied, why?: state|time|file|repeat|far|budget, driftMs?} */
     clock(elapsedMs, monoMs, fileId) {
         const a = { elapsedMs: elapsedMs, monoMs: monoMs };
         if (fileId !== undefined && fileId !== null) a.fileId = fileId;
         return this._cmd('clock', a);
     }
+    /**
+     * A finished ADTS file that starts where the film will be in aheadMs (0.1.4 players; unknown_cmd before).
+     * @param {{aheadMs?: number, minMs?: number}} [a]
+     * @returns {Promise<{fileId, path, startMs, untilMs, dueMonoMs, posMs, bytes, final}>} errors: bad_state
+     *   short_audio no_audio (detail none | ahead | end) internal (detail audio_write | audio_file), bad_reply
+     */
+    audioCut(a) {
+        return this._cmd('audioCut', a).then(r => {
+            const v = P.validateReply('audioCut', r);
+            if (!v.ok || v.value.untilMs <= v.value.startMs) throw err('bad_reply', 'player audioCut reply failed the contract', v.ok ? 'untilMs' : v.field + ': ' + v.reason);
+            return v.value;
+        });
+    }
+    /** The sound is about to run out: buffer if the picture is short too. -> {applied} */
+    rebuffer() { return this._cmd('rebuffer'); }
     offset(ms) { return this._cmd('offset', { ms: ms }); }
     snapshot() { return JSON.parse(JSON.stringify(this.s)); }
     close() { this.ipc.close(); }

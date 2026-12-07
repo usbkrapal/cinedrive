@@ -18,7 +18,7 @@ const CATS = ['profile', 'tmdb', 'parsers', 'torrserver', 'player', 'network', '
 
 function settingsScreen(app, args) {
     // key: TMDB key status from diag.status (ADR-0026): {source: builtin|user|none, error?}; null until read
-    const m = { cat: (args && args.cat) || 'profile', tests: {}, dialog: null, key: null };
+    const m = { cat: (args && args.cat) || 'profile', tests: {}, dialog: null, key: null, dns: null };
     const scr = { id: 'settings', section: 'settings', initialFocus: 'set:cat:' + m.cat, model: m };
     const v = key => SM.value(app, key);
     const refresh = () => app.host.refresh(scr);
@@ -26,20 +26,23 @@ function settingsScreen(app, args) {
         if (!app.core.up) return;
         app.call('diag.status', {}).then(r => {
             const s = (r && r.settings) || {};
+            m.dns = (r && r.net && r.net.tmdbDns) || null;
             m.key = { source: s.tmdbKeySource || (s.tmdbKey ? 'user' : 'none'), error: s.tmdbKeyError || null };
             refresh();
         }, () => {});
     }
     const onSettings = () => { loadKey(); refresh(); };
     app.on('settings', onSettings);
-    const onDrive = () => { if (app.drive.moving() && m.dialog) m.dialog = null; refresh(); };
+    const onDrive = () => { if (app.drive.moving() && m.dialog) closeDialog(); else refresh(); };
     app.on('drive', onDrive);
     scr.onPop = () => { app.removeListener('settings', onSettings); app.removeListener('drive', onDrive); };
     scr.onShow = () => {
         if (!app.settings && app.core.up) app.call('settings.get', {}).then(r => { app.settings = app.drive.accept(r.values); refresh(); }, () => {});
         loadKey();
     };
-    scr.onBack = () => { if (m.dialog) { m.dialog = null; refresh(); return true; } return false; };
+    scr.onBack = () => { if (m.dialog) { closeDialog(); return true; } return false; };
+    /** The «Только звук» warning closes: focus goes back to the row it was opened from. */
+    function closeDialog() { m.dialog = null; refresh(); app.host.focus.focus('set:drive:audioOnly', 'close'); }
 
     function guard(fn) {
         return function () {
@@ -55,7 +58,7 @@ function settingsScreen(app, args) {
         const k = kind + ':' + (entryId || '');
         m.tests[k] = { text: app.t('settings.test.running'), ok: null };
         refresh();
-        SM.runTestResult(app, kind, entryId).then(r => { r.at = Date.now(); m.tests[k] = r; refresh(); });
+        SM.runTestResult(app, kind, entryId).then(r => { r.at = Date.now(); m.tests[k] = r; if (kind === 'tmdb') loadKey(); refresh(); });
     }
     function onOff(b) { return app.t(b ? 'common.on' : 'common.off'); }
 
@@ -77,18 +80,20 @@ function settingsScreen(app, args) {
         p.add(testRow(ctx, 'tmdb', null));
         const tl = testLine(ctx, 'tmdb', null, paneW(ctx));
         if (tl) p.add(tl);
-        ['tmdb.apiBase', 'tmdb.imageBase'].forEach(k => {
-            const cur = v(k);
-            p.add(kit.choiceRow(ctx, 'set:' + k, app.t(k === 'tmdb.apiBase' ? 'settings.tmdbApiBase' : 'settings.tmdbImageBase'), cur ? SM.hostOf(cur) : app.t('settings.officialHost'), guard(() => keyboard(app.t(k === 'tmdb.apiBase' ? 'settings.tmdbApiBase' : 'settings.tmdbImageBase'), cur, 'url', val => {
-                if (val && SM.urlProblem(val, true)) { app.toast(app.t('settings.urlInvalid'), 4000); return; }
-                set({ [k]: val });
-            }))));
-        });
+        // ADR-0031: who is asked for the addresses of the TMDB hosts. Only the user switches it.
+        const on = v('tmdb.dns') === 'quad9';
+        p.add(kit.choiceRow(ctx, 'set:tmdb:dns', app.t('settings.tmdbDns'), onOff(on), guard(() => set({ 'tmdb.dns': on ? 'auto' : 'quad9' }).then(() => { delete m.tests['tmdb:']; refresh(); }))));
+        p.add(kit.para(ctx, 'set:tmdb:dnsHint', app.t('settings.tmdbDnsHint'), { width: paneW(ctx), style: ctx.theme.type.secondary }));
+        if (on && m.dns && m.dns.cause) p.add(kit.para(ctx, 'set:tmdb:dnsFail', SM.dnsText(app, m.dns), { width: paneW(ctx), style: ctx.theme.type.secondary, color: ctx.theme.colors.warning }));
     }
     function testRow(ctx, kind, entryId) {
         const t = ctx.theme, k = kind + ':' + (entryId || '');
-        return ui.Row({ key: 'set:test:' + k, gap: t.space(2), align: 'center' })
+        const r = ui.Row({ key: 'set:test:' + k, gap: t.space(2), align: 'center' })
             .add(ui.Button({ key: 'set:testbtn:' + k, label: app.t('common.test'), variant: 'secondary', onPress: guard(() => test(kind, entryId)) }, t));
+        // the failure of the last «Проверить», else what Core last saw (net.state)
+        const last = m.tests[k], n = last ? (last.ok === false ? { reason: last.status, cause: last.cause } : {}) : app.net.tmdb === 'offline' ? app.net : {};
+        if (kind === 'tmdb' && SM.dnsMayHelp(app, n.reason, n.cause)) r.add(ui.Button({ key: 'set:tmdb:tryDns', label: app.t('dns.try'), variant: 'primary', onPress: () => SM.tryOtherDns(app).then(ok => { if (ok) test('tmdb', null); }) }, t));
+        return r;
     }
     /**
      * The result of «Проверить» on its own line under the row, the full width of the box, wrapped to two
@@ -165,9 +170,13 @@ function settingsScreen(app, args) {
         p.add(kit.choiceRow(ctx, 'set:pl:resume', app.t('settings.player.resume'), onOff(v('player.resume')), guard(() => set({ 'player.resume': !v('player.resume') }))));
         p.add(kit.choiceRow(ctx, 'set:pl:autoNext', app.t('settings.player.autoNext'), onOff(v('player.autoNext')), guard(() => set({ 'player.autoNext': !v('player.autoNext') }))));
         p.add(kit.choiceRow(ctx, 'set:pl:seek', app.t('settings.player.seekStep', { n: v('player.seekStepS') }), '', guard(() => set({ 'player.seekStepS': SM.cycle('player.seekStepS', v('player.seekStepS')) }))));
-        p.add(kit.choiceRow(ctx, 'set:pl:alang', app.t('settings.player.audioLang', { v: app.t('settings.audioLang.' + v('player.audioLang')) }), '', guard(() => set({ 'player.audioLang': SM.cycle('player.audioLang', v('player.audioLang')) }))));
+        // «Язык озвучки»: auto is the interface's language; the order of sources and the player's track follow it
+        const uiLang = v('ui.language') === 'en' ? 'en' : 'ru', voices = uiLang === 'en' ? ['en', 'ru', 'any', 'original'] : ['ru', 'any', 'original'], voice = v('player.audioLang') === 'auto' ? uiLang : v('player.audioLang');
+        p.add(kit.choiceRow(ctx, 'set:pl:alang', app.t('settings.player.audioLang'), app.t('settings.audioLang.' + voice), guard(() => set({ 'player.audioLang': voices[(voices.indexOf(voice) + 1) % voices.length] }))));
         p.add(kit.choiceRow(ctx, 'set:pl:res', app.t('settings.player.maxRes', { v: v('player.maxResolution') }), '', guard(() => set({ 'player.maxResolution': SM.cycle('player.maxResolution', v('player.maxResolution')) }))));
         p.add(kit.choiceRow(ctx, 'set:pl:hevc', app.t('settings.player.allowHevc'), onOff(v('player.allowHevc')), guard(() => set({ 'player.allowHevc': !v('player.allowHevc') }))));
+        const full = !!app.settings && app.settings['player.fullScreen'] === true;       // an older Core without the key: off
+        p.add(kit.choiceRow(ctx, 'set:pl:full', app.t('settings.player.fullScreen'), onOff(full), guard(() => set({ 'player.fullScreen': !full }))));
         // «Воспроизведение в движении» (ADR-0020)
         p.add(ui.Text({ key: 'set:drive:title', text: app.t('settings.drive.title'), style: t.type.secondaryStrong, color: t.colors.text }));
         const mode = v('playback.drivingMode');
@@ -186,7 +195,10 @@ function settingsScreen(app, args) {
             p.add(ui.Text({ key: 'set:drive:armed', text: app.t(ls.armed ? 'settings.drive.armed' : 'settings.drive.notArmed'), style: t.type.secondary, color: ls.armed ? t.colors.success : t.colors.warning }));
         }
         const consent = v('playback.vimConsent');
-        if (consent && consent.version) p.add(kit.choiceRow(ctx, 'set:drive:revoke', app.t('settings.drive.revoke'), app.t('consent.version', { v: consent.version }), () => app.driveOff({ 'playback.vimConsent': { version: 0 } }).then(refresh)));
+        if (consent && consent.version) p.add(kit.choiceRow(ctx, 'set:drive:revoke', app.t('settings.drive.revoke'), app.t('consent.version', { v: consent.version }), () => {
+            app.driveOff({ 'playback.vimConsent': { version: 0 } }).then(refresh);
+            app.host.focus.focus('set:drive:pause', 'press');        // this row goes with the agreement
+        }));
         if (!app.drive.parked()) p.add(ui.Text({ key: 'set:drive:parked', text: app.t('settings.drive.parkedOnly'), style: t.type.secondary, color: t.colors.warning }));
     }
     function network(ctx, p) {
@@ -219,7 +231,7 @@ function settingsScreen(app, args) {
         const tm = ui.Column({ key: 'set:about:tmdb', gap: t.space(1), background: t.colors.surface, radius: t.radius.md, padding: t.space(2) });
         tm.add(ui.Text({ key: 'set:about:tmdb:logo', text: 'TMDB', style: t.type.section, color: '#01B4E4' }));
         tm.add(kit.para(ctx, 'set:about:tmdb:ru', app.t('about.tmdb'), { width: paneW(ctx) - t.space(4) }));
-        tm.add(kit.para(ctx, 'set:about:tmdb:en', app.t('about.tmdbEn'), { width: paneW(ctx) - t.space(4) }));
+        if (app.lang !== 'en') tm.add(kit.para(ctx, 'set:about:tmdb:en', app.t('about.tmdbEn'), { width: paneW(ctx) - t.space(4) }));
         p.add(tm);
     }
     function paneW(ctx) { return kit.mainWidth(ctx) - catW(ctx) - 2 * ctx.theme.space(4); }
@@ -246,10 +258,10 @@ function settingsScreen(app, args) {
         const layers = [];
         if (m.dialog === 'audioWarn') layers.push(kit.dialog(ctx, 'set:dlg', app.t('settings.drive.audioOnly'), app.t('settings.drive.audioWarn'), [
             { key: 'set:dlg:ok', label: app.t('settings.drive.audioConfirm'), variant: 'primary', onPress: guard(() => {
-                if (!app.drive.parked()) { m.dialog = null; app.toast(app.t('settings.drive.parkedOnly'), 3500); refresh(); return; }
-                m.dialog = null; app.driveOn({ 'playback.drivingMode': 'audioOnly' }).then(refresh);
+                if (!app.drive.parked()) { closeDialog(); app.toast(app.t('settings.drive.parkedOnly'), 3500); return; }
+                closeDialog(); app.driveOn({ 'playback.drivingMode': 'audioOnly' }).then(refresh);
             }) },
-            { key: 'set:dlg:cancel', label: app.t('common.cancel'), onPress: () => { m.dialog = null; refresh(); } }]));
+            { key: 'set:dlg:cancel', label: app.t('common.cancel'), onPress: closeDialog }]));
         return kit.frame(ctx, 'settings', body, layers);
     };
     return scr;
@@ -365,7 +377,7 @@ function consentScreen(app, args) {
             kit.heading(ctx, 'consent:title', app.t('consent.title')),
             ui.Button({ key: 'consent:cancelTop', label: app.t('common.cancel'), variant: 'secondary', onPress: () => app.host.back('button') }, t)));
         pg.add(ui.Text({ key: 'consent:scrollHint', text: app.t('consent.scroll'), style: t.type.secondary, color: t.colors.warning }));
-        ['consent.p1', 'consent.p2', 'consent.p3', 'consent.p4', 'consent.p5', 'consent.en'].forEach((k, i) => pg.add(ui.Text({ key: 'consent:p' + i, text: app.t(k), style: k === 'consent.en' ? t.type.secondary : t.type.body, color: k === 'consent.en' ? t.colors.textDim : t.colors.text, maxLines: 8, width: W })));
+        ['consent.p1', 'consent.p2', 'consent.p3', 'consent.p4', 'consent.p5', 'consent.p6'].concat(app.lang === 'en' ? [] : 'consent.en').forEach((k, i) => pg.add(ui.Text({ key: 'consent:p' + i, text: app.t(k), style: k === 'consent.en' ? t.type.secondary : t.type.body, color: k === 'consent.en' ? t.colors.textDim : t.colors.text, maxLines: 12, width: W })));
         pg.add(ui.Text({ key: 'consent:version', text: app.t('consent.version', { v: SM.CONSENT_VERSION }), style: t.type.secondary, color: t.colors.textDim }));
         pg.add(kit.buttonRow(ctx, 'consent:buttons', [
             { key: 'consent:accept', label: app.t('consent.accept'), variant: 'primary', onPress: accept },

@@ -29,15 +29,12 @@ The real Core behind [CORE_API.md](CORE_API.md) (contract v1, ADR-0021). Decisio
 
 ## 2. TMDB catalogue
 
-- User's own key (v3 key or v4 token), official hosts unless the user set `tmdb.apiBase` /
-  `tmdb.imageBase` (ADR-0008). No key → `not_configured` with detail `tmdb`; library rows still work.
+- User's own key (v3 key or v4 token), official hosts only (ADR-0031). No key → `not_configured` with detail `tmdb`; library rows still work.
 - `catalog.home` returns descriptors only; each row is fetched by its own `catalog.row`, so one
   failing row never blocks the others.
 - Rate limiting in the TMDB client (about 20 req/s, ≤ 6 concurrent, 429 → pause and retry).
 - Disk cache of mapped answers (never the key, never a URL): fresh 1 h (search) / 6 h (lists) /
   3 days (details, seasons, people, genres), kept ≤ 7 days, LRU byte budget = ¼ of `cache.maxMB`.
-  The cache key includes a short hash of `tmdb.apiBase` (empty for the official base), so after a
-  switch of the API base no answer from the previous server is served.
   When TMDB cannot be reached, an older cached answer is served and `net.state` says `offline` or
   `degraded`.
 - Texts in `tmdb.language`; an empty overview falls back to en-US.
@@ -80,7 +77,7 @@ sees the view with the verdict. `cancel {target}` ends the search with `sources.
 
 ## 5. Images (`image.get`)
 
-- Fetch `<imageBase>/<size><path>` (path pattern checked; no key on image requests), ≤ 2 MiB,
+- Fetch `https://image.tmdb.org/t/p/<size><path>` (path pattern checked; no key on image requests), ≤ 2 MiB,
   15 s timeout, one fetch per identical request in flight.
 - Decode with our own pure-JS decoders (`jpeg_decoder.js` baseline/extended Huffman JPEG,
   `png_decoder.js`), caps before allocation (≤ 8192 px per side; JPEG ≤ 9 Mpx, PNG ≤ 4 Mpx), PNG
@@ -94,8 +91,7 @@ sees the view with the verdict. `cancel {target}` ends the search with `sources.
   RSS +42 MB; 16-bit 220 ms, gap 15 ms, +74 MB; 3000×3000 JPEG 640 ms, gap 24 ms. On Apollo Lake
   under Node 8.16.2 the totals will be longer: UNVERIFIED ON CAR.
 - Resize (`cover` / `contain` / `none`, ≤ 1024 px), area averaging on premultiplied RGBA.
-- Store `<imgDir>/<key>.rgba` mode 0640, emptied at start. The key includes the image base in use
-  (switching `tmdb.imageBase` never serves old pictures). LRU budget ¾ of `cache.maxMB`, and **on
+- Store `<imgDir>/<key>.rgba` mode 0640, emptied at start. LRU budget ¾ of `cache.maxMB`, and **on
   mgu at most 32 MiB** (`IMG_RAM_CAP_MGU`, `core_service.imageBudget`): the car's image dir
   `/run/cinedrive/img` is tmpfs, so every cached picture is head-unit RAM. Whether 32 MiB is
   affordable is UNVERIFIED ON CAR; on emu the dir is on disk and only the ¾ share applies.
@@ -114,10 +110,13 @@ packages/selection/test/*.test.js packages/images/test/*.test.js services/cinedr
 ## 7. Known gaps (0.1.0)
 
 - `sources.mode` (selection mode) is not in contract v1: Core runs `auto` until the key exists.
-- Progressive JPEG is refused (TMDB serves baseline for the sizes we use; unverified for every file).
+- Progressive JPEG is refused: such a picture stays a placeholder. Measured from a desk on 2026-12-06:
+  image.tmdb.org serves some pictures, mostly cast photos, as progressive JPEG in some sizes. Core
+  remembers such a picture for an hour (no new download on the UI's 15 s retry) and logs
+  `picture not usable` with the reason.
 - No automatic TorrServer failover to a non-primary entry during playback.
 - `settings.set` drops a stored parser/TorrServer secret when the entry's URL origin (scheme, host,
   port) changes and no new secret is sent (`settings.js` `sameOrigin`). CORE_API.md §settings still
   says "keeps the stored one of the same `entryId`" without that condition: contract-area doc update
-  requested. The TMDB key is not tied to `tmdb.apiBase` in the same way (the user sets both).
+  requested.
 - The tmpfs image cap is a fixed 32 MiB; Node 8 has no `statfs`, so free tmpfs space is not checked.

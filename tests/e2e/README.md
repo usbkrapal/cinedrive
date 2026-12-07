@@ -18,9 +18,9 @@ the pieces work together; it says nothing about the head unit, its network, its 
 Why the real player only in Docker: the UI and Core talk to the player over Unix sockets, which do not cross
 the colima VM boundary, so the whole stack runs in one container there.
 
-One test-only shortcut: TMDB is official-host-only (ADR-0008) and the UI has no field for its base URL, so
-the run sets `tmdb.apiBase` / `tmdb.imageBase` to the HTTPS MOCK through Core's `settings.set` before the UI
-starts. The TMDB key stands in for the build's built-in key (ADR-0026): the FIXTURE key is given to Core as
+One test-only shortcut: Core asks TMDB only at its official hosts (ADR-0031), so Core is started
+with `node -r dev/tmdb_mock_preload.js`, which sends those requests to the HTTPS MOCK (desk only, not in a
+release package). The TMDB key stands in for the build's built-in key (ADR-0026): the FIXTURE key is given to Core as
 `CINEDRIVE_TMDB_KEY`, and nobody types it. Everything else (parser, TorrServer with login and password) is
 typed in the first-run wizard on the on-screen keyboard, key by key.
 
@@ -45,9 +45,10 @@ env $(cat ENV) node dev/emu.js --no-open --port 8092
 3. Wizard: Jackett (type, address, key), TorrServer (address, login, password), prefs, finish → Home.
 4. `settings.test` for TMDB, the parser and TorrServer: all `ok`.
 5. Home: TMDB rows with cards; pictures decoded by Core and uploaded to the renderer (IMAGE messages).
+   5a. (0.1.5) Filter: posters without typing; preset «Аниме-сериалы» asks the MOCK for Japanese TV animation; Core keeps the choice.
 6. Search: «General» typed on the keyboard (layout switched to EN as a user would); results grid; the TMDB MOCK saw the query.
 7. Details: a movie card from the results opens Details with its title.
-8. Sources: «Источники» runs the configured Jackett; rows with verdicts.
+8. Sources: «Смотреть» lists and starts nothing; it runs the configured Jackett; rows with verdicts.
 9. Play: TorrServer add/preload, `session.open` to the player, state Playing with the MGVF path, op 19 in
    the frame. REAL player: the TorrServer MOCK saw Range reads and the MGVF file has a non-black 1280x720 frame.
 10. «Пауза» on the OSD: Paused, position held for 1.2 s.
@@ -66,6 +67,7 @@ env $(cat ENV) node dev/emu.js --no-open --port 8092
 
 ## Results (2026-12-06)
 
+- 0.1.5 integration (2026-12-07, before the sound-safety merge): `sh tests/e2e/run_docker.sh` (REAL player, Node 8.16.2) **pass 21, fail 0**.
 - 0.1.3 integration (2026-12-06): `sh tests/e2e/run_docker.sh` (REAL player, Node 8.16.2) **pass 20, fail 0**.
 - Before that step was added: `node tests/e2e/run.js` (FAKE player, node v23.7.0, macOS): **pass 19, fail 0**.
 - `sh tests/e2e/run_docker.sh` (REAL release player, Node 8.16.2, ubuntu:18.04, linux/amd64 under

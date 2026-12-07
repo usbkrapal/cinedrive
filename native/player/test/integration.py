@@ -128,7 +128,8 @@ class Player:
         self.log_path = os.path.join(self.tmp, 'player.log')
         self.log = open(self.log_path, 'wb')
         cmd = [ARGS.bin, '--socket', self.sock_path, '--ctl-socket', self.ctl_path, '--mgvf', self.mgvf,
-               '--media-dir', self.media]
+               '--media-dir', self.media,
+               '--low-mem-mb', '0']  # the test machine's free memory must not change the queue cap
         if local_files:
             cmd += ['--allow-local-files']
         if peer_uid is not None:
@@ -177,6 +178,7 @@ class Player:
                 line, buf = buf.split(b'\n', 1)
                 ev = json.loads(line.decode('utf-8'))
                 ev['_t'] = time.time()
+                ev['_m'] = time.monotonic()  # the wall clock of a Docker VM may step
                 with self.cv:
                     self.events.append(ev)
                     self.cv.notify_all()
@@ -234,7 +236,7 @@ class Player:
                 left = deadline - time.time()
                 if left <= 0:
                     raise Fail('timeout waiting for %s; last events: %s' % (what, [
-                        {k: v for k, v in e.items() if k != '_t'} for e in self.events[-6:]]))
+                        {k: v for k, v in e.items() if k not in ('_t', '_m')} for e in self.events[-6:]]))
                 self.cv.wait(left)
 
     def wait_state(self, name, timeout=15, start=0):
@@ -345,11 +347,17 @@ def read_ref(name):
         return f.read()
 
 
-def adts_frames(path):
+def adts_packets(path):
+    """The ADTS frames of a file as a list of byte strings. Fails on bad sync or a partial frame."""
+    return adts_frames(path, True)
+
+
+def adts_frames(path, packets=False):
     """Parses an ADTS file; returns (frames, sample_rate_index, channels). Fails on bad sync."""
     with open(path, 'rb') as f:
         data = f.read()
     i = frames = 0
+    out = []
     sfi = ch = None
     while i + 7 <= len(data):
         check(data[i] == 0xFF and (data[i + 1] & 0xF6) == 0xF0, 'ADTS sync lost at byte %d' % i)
@@ -357,9 +365,12 @@ def adts_frames(path):
         ch = ((data[i + 2] & 1) << 2) | (data[i + 3] >> 6)
         flen = ((data[i + 3] & 3) << 11) | (data[i + 4] << 3) | (data[i + 5] >> 5)
         check(flen >= 7, 'bad ADTS frame length')
+        out.append(data[i:i + flen])
         i += flen
         frames += 1
     check(i == len(data), 'ADTS file ends inside a frame')
+    if packets:
+        return out
     return frames, sfi, ch
 
 
@@ -445,7 +456,11 @@ class RangeHandler(http.server.BaseHTTPRequestHandler):
             f.seek(start)
             left = end - start + 1
             while left > 0:
-                chunk = f.read(min(65536, left))
+                if srv.hold_after is not None and sent >= srv.hold_after:  # the link goes silent, still open
+                    while not srv.stopping:
+                        time.sleep(0.05)
+                    return
+                chunk = f.read(min(65536, left, max(4096, int(srv.rate / 20)) if srv.rate else 65536))
                 if not chunk:
                     break
                 if srv.drop_after is not None and not srv.dropped and sent + len(chunk) > srv.drop_after:
@@ -466,13 +481,14 @@ class RangeHandler(http.server.BaseHTTPRequestHandler):
                 left -= len(chunk)
 
 
-def start_server(files, need_auth=None, drop_after=None, down_for=0, cap=None, hdr_delay=None, rate=None):
+def start_server(files, need_auth=None, drop_after=None, down_for=0, cap=None, hdr_delay=None, rate=None, hold_after=None):
     srv = RangeServer(('127.0.0.1', 0), RangeHandler)
     srv.cap = cap
     srv.hdr_delay = hdr_delay  # fn(offset) -> seconds before the header, None = never
     srv.held = 0
     srv.stopping = False
     srv.rate = rate
+    srv.hold_after = hold_after
     srv.files = files
     srv.requests = []
     srv.need_auth = need_auth
@@ -482,6 +498,25 @@ def start_server(files, need_auth=None, drop_after=None, down_for=0, cap=None, h
     srv.down_until = 0
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, 'http://127.0.0.1:%d' % srv.server_address[1]
+
+
+def audio_cut(p, **fields):
+    r = p.cmd('audioCut', **fields)
+    check(r['ok'], 'audioCut %r: %r' % (fields, r))
+    return r['data']
+
+
+def wait_eof(p):
+    """Waits until the demuxer has read the whole clip."""
+    deadline = time.time() + 15
+    while not p.status()['queue']['eof']:
+        check(time.time() < deadline, 'input not read to its end')
+        time.sleep(0.02)
+
+
+def cut_fails(p, err, detail=None, **fields):
+    r = p.cmd('audioCut', **fields)
+    check(not r['ok'] and r['err'] == err and r.get('detail') == detail, 'expected %s/%s: %r' % (err, detail, r))
 
 
 # --------------------------------------------------------------------------------------------
@@ -502,7 +537,11 @@ def control_protocol_validation():
         r = p.cmd('hello', proto=1)
         check(r['ok'], 'hello')
         hello = p.wait(lambda e: e.get('ev') == 'hello', 5)
-        check(hello['proto'] == 1 and 'sw' in hello['caps'], 'hello event %r' % hello)
+        check(hello['proto'] == 1 and 'sw' in hello['caps'] and 'audio_cut' in hello['caps'], 'hello event %r' % hello)
+        check(p.cmd('audioCut')['err'] == 'bad_state', 'audioCut in Idle')
+        check(p.cmd('rebuffer')['err'] == 'bad_state', 'rebuffer in Idle')
+        for bad in ({'aheadMs': -1}, {'aheadMs': 5001}, {'minMs': -1}, {'minMs': 60001}, {'minMs': '3'}):
+            check(p.cmd('audioCut', **bad)['err'] == 'bad_request', 'audioCut %r' % bad)
         check(p.cmd('frobnicate')['err'] == 'unknown_cmd', 'unknown_cmd')
         check(p.cmd('play')['err'] == 'bad_state', 'play in Idle is bad_state')
         check(p.cmd('seek')['err'] == 'bad_request', 'seek needs ms or deltaMs')
@@ -592,11 +631,7 @@ def play_file_checks(p, url, container, vstart=0):
     for s in ('Resolving', 'Connecting', 'Buffering', 'Ready'):
         p.wait_state(s, 15, m)
     check(not os.path.exists(p.mgvf) or p.header()['seq'] == 0, 'no frames while video is off')
-    afile = p.wait(lambda e: e.get('ev') == 'audioFile', 10, 'audioFile', m)
-    # MP4 AAC has encoder priming (edit list): the first packet may start a few ms before 0.
-    check(-100 < afile['startMs'] <= 0 and os.path.dirname(os.path.dirname(afile['path'])) == p.media, 'audioFile %r' % afile)
-    check(oct(os.stat(afile['path']).st_mode & 0o777) == '0o644', 'audio file mode 0644')
-    check(oct(os.stat(os.path.dirname(afile['path'])).st_mode & 0o777) == '0o711', 'session dir mode 0711')
+    cut_fails(p, 'bad_state')  # files are cut only while playing
 
     # video on -> first frame at once (Ready)
     p.cmd('video', on=True)
@@ -626,6 +661,13 @@ def play_file_checks(p, url, container, vstart=0):
     m = p.mark()
     p.cmd('play')
     p.wait_state('Playing', 5, m)
+    wait_eof(p)
+    afile = audio_cut(p, aheadMs=0)
+    check(0 <= afile['startMs'] + 10 and afile['startMs'] <= 300, 'sound from the start of the film: %r' % afile)
+    check(os.path.dirname(os.path.dirname(afile['path'])) == p.media, 'file under the media dir: %r' % afile)
+    check(oct(os.stat(afile['path']).st_mode & 0o777) == '0o644', 'audio file mode 0644')
+    check(oct(os.stat(os.path.dirname(afile['path'])).st_mode & 0o777) == '0o711', 'session dir mode 0711')
+    check(afile['final'] and afile['untilMs'] >= 9900, 'whole clip read: sound to the end: %r' % afile)
     time.sleep(0.3)
     s0, t0 = p.header()['seq'], time.time()
     time.sleep(2.0)
@@ -662,32 +704,38 @@ def play_file_checks(p, url, container, vstart=0):
     at5 = plane_checks(frame, ref5, 1280, 720)
     print('    frame after seek vs testsrc2 t=5s: Y %.2f, worst block %.2f' % (at5[0], at5[1]))
     check(at5[1] < 8, 'frame after seek is the t=5 s picture')
-    af = p.wait(lambda e: e.get('ev') == 'audioFile', 5, 'new audio file after seek', m)
-    check(4000 <= af['startMs'] <= 5000, 'audio restarts at the seek point: %r' % af['startMs'])
+    cut_fails(p, 'bad_state')
+    m = p.mark()
+    p.cmd('play')
+    p.wait_state('Playing', 5, m)
+    af = audio_cut(p, aheadMs=0)
+    check(4990 + vstart <= af['startMs'] <= 5400, 'audio restarts at the seek point: %r' % af)
+    check(af['fileId'] > afile['fileId'], 'file ids only go up')
+    p.cmd('pause')
+    base = p.status()['posMs']
 
     # relative seek and play to the end
     m = p.mark()
     p.cmd('seek', deltaMs=2000)
     p.wait_state('Paused', 10, m)
-    check(abs(p.status()['posMs'] - 7000 - vstart) <= 40, 'relative seek')
+    check(abs(p.status()['posMs'] - base - 2000) <= 40, 'relative seek')
     m = p.mark()
     p.cmd('play')
+    p.wait_state('Playing', 5, m)
+    wait_eof(p)
+    fin = audio_cut(p, aheadMs=0)
+    check(fin['final'] and fin['untilMs'] >= 9900, 'audio until the end %r' % fin)
     p.wait_state('Ended', 10, m)
-    fin = p.wait(lambda e: e.get('ev') == 'audioAppend' and e.get('final'), 5, 'final audioAppend', m_seek)
-    check(fin['untilMs'] >= 9900, 'audio until the end %r' % fin)
     st = p.status()
     check(st['frames']['shown'] > 50 and st['frames']['dropped'] < 10, 'frames %r' % st['frames'])
     check(p.cmd('play')['err'] == 'bad_state', 'play in Ended is bad_state')
     # files and frames of this session
-    files = [os.path.join(os.path.dirname(af['path']), n) for n in os.listdir(os.path.dirname(af['path']))]
-    total = 0
-    for fp in files:
-        n, sfi, ch = adts_frames(fp)
-        check(sfi == 3 and ch == 2, 'ADTS 48 kHz stereo')
-        total += n
-    print('    ADTS frames after the last seek: %d (%.2f s of audio)' % (total, total * 1024 / 48000.0))
-    check(abs(total * 1024 / 48000.0 - 3.0) < 0.3, 'audio after the last seek (7 s) covers the last ~3 s')
-    check(len(files) == 1, 'older audio files were deleted at the seek: %r' % files)
+    files = sorted(os.listdir(os.path.dirname(fin['path'])))
+    check(files == sorted(os.path.basename(x['path']) for x in (af, fin)), 'the newest two files are kept: %r' % files)
+    n, sfi, ch = adts_frames(fin['path'])
+    check(sfi == 3 and ch == 2, 'ADTS 48 kHz stereo')
+    print('    ADTS frames after the last seek: %d (%.2f s of audio from %d ms)' % (n, n * 1024 / 48000.0, fin['startMs']))
+    check(abs(n * 1024 / 48.0 - (fin['untilMs'] - fin['startMs'])) < 25, 'the file holds startMs..untilMs')
     return afile
 
 
@@ -744,27 +792,26 @@ def local_mkv_full_flow():
 
 @test
 def autoplay_and_audio_rotation():
-    p = Player(extra=['--audio-chunk-ms', '3000', '--buffer-ms', '2000']).connect()
+    """Autoplay, then a new file every 2 s of film: ids go up, together they cover the film to its end."""
+    p = Player(extra=['--buffer-ms', '2000', '--vq-max-ms', '3000']).connect()
     try:
         m = p.mark()
         p.open(media('fixture_h264_aac_720p.mkv'))
         p.cmd('video', on=True)
         p.wait_state('Playing', 10, m)
+        files = [audio_cut(p, aheadMs=0, minMs=1000)]
+        while not files[-1]['final']:
+            time.sleep(1.5)
+            files.append(audio_cut(p, aheadMs=0, minMs=1000))
+            on_disk = sorted(os.listdir(os.path.dirname(files[-1]['path'])))
+            check(on_disk == sorted(os.path.basename(x['path']) for x in files[-2:]), 'newest two on disk: %r' % on_disk)
+        print('    files: %s' % ' '.join('%d..%d' % (x['startMs'], x['untilMs']) for x in files))
+        ids = [x['fileId'] for x in files]
+        check(len(files) >= 3 and ids == sorted(set(ids)), 'file ids increase: %r' % ids)
+        check(all(b['startMs'] < a['untilMs'] < b['untilMs'] for a, b in zip(files, files[1:])), 'no sound missing between files')
+        check(files[-1]['untilMs'] >= 9900, 'sound to the end of the film')
         p.wait_state('Ended', 15, m)
-        files = [e for e in p.events[m:] if e.get('ev') == 'audioFile']
-        starts = [f['startMs'] for f in files]
-        print('    audio files start at %r' % starts)
-        check(len(files) >= 3, 'rotation makes several files')
-        check(all(abs(s - 3000 * i) < 100 for i, s in enumerate(starts)), 'files start every ~3 s')
-        ids = [f['fileId'] for f in files]
-        check(ids == sorted(ids) and len(set(ids)) == len(ids), 'file ids increase')
-        closed = [e for e in p.events[m:] if e.get('ev') == 'audioAppend' and e.get('closed')]
-        check(len(closed) == len(files), 'every file is closed once')
-        total = sum(adts_frames(f['path'])[0] for f in files if os.path.exists(f['path']))
-        present = [f for f in files if os.path.exists(f['path'])]
-        print('    %d of %d files still present (deletion behind the position: audio_files_deleted_behind_position)'
-              % (len(present), len(files)))
-        check(total > 0, 'ADTS files are valid')
+        check(not [e for e in p.events if e.get('ev') in ('audioFile', 'audioAppend')], 'no growing files any more')
     finally:
         check(p.close() == 0, 'clean exit')
 
@@ -819,7 +866,7 @@ def unsupported_codecs():
             check(err['code'] == code and err['detail'] == detail and err['retriable'] is False, '%s -> %r' % (name, err))
             check(info['seq'] < err['seq'], 'info comes before the error')
             p.wait_state('Error', 5, m)
-            check(not any(e.get('ev') == 'audioFile' for e in p.events[m:]), 'no audio before the refusal')
+            check(not os.listdir(p.media), 'no audio before the refusal')
             check(p.cmd('play')['err'] == 'bad_state', 'play in Error is bad_state')
             m = p.mark()
             p.cmd('stop')
@@ -918,7 +965,7 @@ def http_errors_and_auth():
 def http_reconnect_after_drop():
     files = {'/a.mkv': media('fixture_h264_aac_720p.mkv')}
     srv, base = start_server(files, drop_after=1500000, down_for=2.5)
-    p = Player(extra=['--net-retry-ms', '20000']).connect()
+    p = Player(extra=['--net-retry-ms', '20000', '--vq-max-ms', '6000']).connect()
     try:
         m = p.mark()
         p.open(base + '/a.mkv')
@@ -1061,7 +1108,7 @@ def progress_buffering_and_reconnecting():
     """progress {stage: buffering, percent} while filling, {stage: reconnecting} during an outage."""
     files = {'/a.mkv': media('fixture_h264_aac_720p.mkv')}
     srv, base = start_server(files, drop_after=1500000, down_for=2.5)
-    p = Player(extra=['--net-retry-ms', '20000']).connect()
+    p = Player(extra=['--net-retry-ms', '20000', '--vq-max-ms', '6000']).connect()
     try:
         m = p.mark()
         p.open(base + '/a.mkv')
@@ -1106,7 +1153,9 @@ def progress_buffering_percent():
 def memory_stays_bounded():
     big = media('fixture_big_30s.mkv')
     size_mb = os.path.getsize(big) / 1048576.0
-    for extra, cap in (([], 16 * 1048576), (['--vq-max-bytes', str(4 * 1048576)], 4 * 1048576)):
+    for extra, cap, limit in (([], 64 * 1048576, 320),
+                              (['--vq-max-bytes', str(16 * 1048576)], 16 * 1048576, 160),
+                              (['--vq-max-bytes', str(4 * 1048576)], 4 * 1048576, 160)):
         p = Player(extra=extra).connect()
         try:
             m = p.mark()
@@ -1117,20 +1166,27 @@ def memory_stays_bounded():
             st = p.status()
             q = st['queue']
             check(q['bytes'] <= cap + 2 * 1048576, 'queue bytes %d over cap %d' % (q['bytes'], cap))
-            check(q['ms'] <= 6000 + 200, 'queue ms %r' % q['ms'])
+            check(q['capBytes'] == cap and q['ms'] <= 90000 + 200, 'queue %r' % q)
             m = p.mark()
             p.cmd('play')
-            time.sleep(4)
+            p.wait_state('Playing', 5, m)
+            disk = 0
+            for _ in range(4):
+                c = audio_cut(p, minMs=0)
+                sdir = os.path.dirname(c['path'])
+                disk = max(disk, sum(os.path.getsize(os.path.join(sdir, n)) for n in os.listdir(sdir)) / 1048576.0)
+                time.sleep(1)
             hwm = p.proc_status('VmHWM') / 1024.0
             st = p.status()
-            print('    file %.0f MiB, vq cap %d MiB: queue %.1f MiB / %d ms, peak RSS %.1f MiB, shown %d'
-                  % (size_mb, cap // 1048576, st['queue']['bytes'] / 1048576.0, st['queue']['ms'], hwm, st['frames']['shown']))
+            print('    file %.0f MiB, vq cap %d MiB: queue %.1f MiB / %d ms, peak RSS %.1f MiB, audio files %.2f MiB, shown %d'
+                  % (size_mb, cap // 1048576, st['queue']['bytes'] / 1048576.0, st['queue']['ms'], hwm, disk, st['frames']['shown']))
             check(st['queue']['bytes'] <= cap + 2 * 1048576, 'queue stays capped while playing')
             if ARGS.sanitized:
                 print('    (ASan build: RSS bounds not checked, queue caps still checked)')
                 continue
-            check(hwm < 160, 'peak RSS %.1f MiB under the 160 MiB target (PLAYER_RESEARCH §5.4)' % hwm)
-            check(hwm < size_mb, 'peak RSS below the file size')
+            check(hwm + disk < limit, 'peak RSS %.1f MiB + files %.2f MiB under %d MiB' % (hwm, disk, limit))
+            if limit == 160:
+                check(hwm < size_mb, 'peak RSS below the file size')
         finally:
             check(p.close() == 0, 'clean exit')
 
@@ -1198,9 +1254,14 @@ def audio_clock_reanchors():
         p.wait_state('Playing', 10, m)
         pos = p.status()['posMs']
         mono = int(time.clock_gettime(time.CLOCK_MONOTONIC) * 1000)
-        p.cmd('clock', elapsedMs=pos + 1000, monoMs=mono)
+        r = p.cmd('clock', elapsedMs=pos + 800, monoMs=mono)
+        check(r['data']['applied'] and 600 <= r['data']['driftMs'] <= 820, 'applied with its drift: %r' % r)
         after = p.status()['posMs']
-        check(900 <= after - pos <= 1200, 'clock re-anchored by +1 s: %d -> %d' % (pos, after))
+        check(700 <= after - pos <= 1000, 'clock re-anchored by +0.8 s: %d -> %d' % (pos, after))
+        r = p.cmd('clock', elapsedMs=p.status()['posMs'] + 1500, monoMs=mono_ms())
+        check(r['data'].get('why') == 'far' and r['data']['driftMs'] > 1000, 'more than 1 s off is refused: %r' % r)
+        p.cmd('seek', ms=2000)  # a new record after the seek: smaller readings count again
+        p.wait_state('Playing', 10, p.mark() - 1)
         pos = p.status()['posMs']
         mono = int(time.clock_gettime(time.CLOCK_MONOTONIC) * 1000)
         p.cmd('clock', elapsedMs=pos + 50, monoMs=mono)
@@ -1250,7 +1311,11 @@ def video_on_mid_play():
         evs = p.events[m:]
         check(not any(e.get('ev') == 'state' for e in evs), 'no state change (no spurious Buffering): %r'
               % [e.get('state') for e in evs if e.get('ev') == 'state'])
-        check(not any(e.get('ev') == 'audioFile' for e in evs), 'audio is not restarted by the video resync')
+        wait_eof(p)
+        c = audio_cut(p, aheadMs=0)
+        n = adts_frames(c['path'])[0]
+        check(c['startMs'] - c['posMs'] < 40 and c['untilMs'] >= 19900, 'sound goes on over the video resync: %r' % c)
+        check(abs(n * 1024 / 48.0 - (c['untilMs'] - c['startMs'])) < 25, 'no packet twice or missing after the re-read: %d' % n)
         # 2) paused: video off and on shows the current frame again
         m = p.mark()
         p.cmd('pause')
@@ -1268,9 +1333,10 @@ def video_on_mid_play():
         p.cmd('video', on=False)
         p.cmd('play')
         p.wait_state('Playing', 5, m)
-        p.cmd('clock', elapsedMs=12500, monoMs=mono_ms())
+        p.cmd('seek', ms=12500)
+        time.sleep(0.5)
         deadline = time.time() + 10
-        while time.time() < deadline:  # the jump may underrun once: wait until playing again
+        while time.time() < deadline:
             time.sleep(0.3)
             if p.status()['state'] == 'Playing':
                 break
@@ -1295,26 +1361,21 @@ def video_on_mid_play():
 
 @test
 def audio_files_deleted_behind_position():
-    p = Player(extra=['--audio-chunk-ms', '3000']).connect()
+    """Sound more than 5 s behind the position leaves the store; only the newest two files stay."""
+    p = Player(extra=['--vq-max-ms', '4000']).connect()
     try:
         m = p.mark()
         p.open(media('fixture_h264_aac_20s_gop10s.mp4'))
         p.wait_state('Playing', 15, m)
-        p.wait(lambda e: e.get('ev') == 'audioAppend' and e.get('closed'), 10, 'first file closed', m)
-        p.cmd('clock', elapsedMs=15000, monoMs=mono_ms())  # jump the clock: files fall behind
-        time.sleep(1.5)
-        pos = p.status()['posMs']
-        files = {e['fileId']: e for e in p.events[m:] if e.get('ev') == 'audioFile'}
-        until = {}
-        for e in p.events[m:]:
-            if e.get('ev') == 'audioAppend' and e.get('closed'):
-                until[e['fileId']] = e['untilMs']
-        gone = [i for i in files if i in until and until[i] + 10000 < pos - 300]
-        kept = [i for i in files if i not in until or until[i] + 10000 > pos + 300]
-        print('    position %d ms: files ending before %d ms %r, later %r' % (pos, pos - 10000, gone, kept))
-        check(gone and kept, 'both kinds of files exist: gone %r kept %r' % (gone, kept))
-        check(all(not os.path.exists(files[i]['path']) for i in gone), 'files ending > 10 s behind are deleted')
-        check(all(os.path.exists(files[i]['path']) for i in kept), 'files within 10 s / ahead are kept')
+        cuts = []
+        for _ in range(4):
+            cuts.append(audio_cut(p, minMs=500))
+            time.sleep(2.2)
+        st = p.status()
+        print('    at %d ms: store %r' % (st['posMs'], st['audio']))
+        check(st['posMs'] > 8000 and 5000 < st['audio']['storeMs'] - st['audio']['leadMs'] < 5600, 'kept 5 s behind: %r' % st['audio'])
+        check([os.path.exists(c['path']) for c in cuts] == [False, False, True, True], 'newest two files kept')
+        check(st['audio']['files'] == 2 and st['audio']['bytes'] == cuts[2]['bytes'] + cuts[3]['bytes'], 'status.audio %r' % st['audio'])
     finally:
         check(p.close() == 0, 'clean exit')
 
@@ -1513,18 +1574,573 @@ def bad_options_and_frame_file_checks():
 
 @test
 def audio_file_failure_is_an_error():
-    p = Player(extra=['--audio-chunk-ms', '1000']).connect()
+    """A file that cannot be made or written is an audioCut error; the film goes on and a later cut works."""
+    def film_goes_on(p, m):
+        st = p.status()
+        time.sleep(0.5)
+        check(p.status()['posMs'] - st['posMs'] > 400, 'the film goes on')
+        check(not [e for e in p.events[m:] if e.get('ev') == 'error'], 'no session error')
+
+    p = Player().connect()
+    try:  # the session dir vanished
+        m = p.mark()
+        p.open(media('fixture_h264_aac_720p.mp4'))
+        p.wait_state('Playing', 15, m)
+        sdir = os.path.dirname(audio_cut(p)['path'])
+        os.rename(sdir, sdir + '.gone')
+        cut_fails(p, 'internal', 'audio_file')
+        film_goes_on(p, m)
+        os.rename(sdir + '.gone', sdir)
+        audio_cut(p)
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+    p = Player(before_start=lambda pl: os.rmdir(pl.media)).connect()
+    try:  # no media dir at open; made later
+        m = p.mark()
+        p.open(media('fixture_h264_aac_720p.mp4'))
+        p.wait_state('Playing', 15, m)
+        cut_fails(p, 'internal', 'audio_file')
+        film_goes_on(p, m)
+        os.mkdir(p.media)
+        audio_cut(p)
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+    full = tempfile.mkdtemp(prefix='cd-full-', dir='/dev/shm')
+    p = Player(extra=['--media-dir', full]).connect()
+    try:  # a full tmpfs (Docker's small /dev/shm): ENOSPC
+        m = p.mark()
+        p.open(media('fixture_h264_aac_720p.mp4'))
+        p.wait_state('Playing', 15, m)
+        with open(os.path.join(full, 'filler'), 'wb', buffering=0) as f:
+            try:
+                for _ in range(16384):  # at most 1 GiB
+                    f.write(b'x' * 65536)
+                raise Fail('/dev/shm is too large to fill')
+            except OSError:
+                pass
+        cut_fails(p, 'internal', 'audio_write')
+        check([n for _, _, fs in os.walk(full) for n in fs] == ['filler'], 'no partial file left')
+        film_goes_on(p, m)
+        os.unlink(os.path.join(full, 'filler'))
+        audio_cut(p)
+    finally:
+        check(p.close() == 0, 'clean exit')
+        shutil.rmtree(full, ignore_errors=True)
+
+
+@test
+def cut_is_complete_and_starts_at_position():
+    p = Player().connect()
     try:
         m = p.mark()
-        p.open(media('fixture_h264_aac_720p.mp4'), autoplay=False)
-        p.wait_state('Ready', 15, m)
-        af = p.wait(lambda e: e.get('ev') == 'audioFile', 5, 'audioFile', m)
-        sdir = os.path.dirname(af['path'])
-        os.rename(sdir, sdir + '.gone')  # the session dir vanished (tmpfs gone...): new files cannot be made
-        p.cmd('play')
-        err = p.wait(lambda e: e.get('ev') == 'error', 15, 'error', m)
-        check(err['code'] == 'internal' and err['detail'] in ('audio_file', 'audio_write'), 'audio failure surfaces: %r' % err)
-        p.wait_state('Error', 5, m)
+        p.open(media('fixture_noise_60s.mkv'))
+        p.wait_state('Playing', 15, m)
+        wait_eof(p)
+        for ahead in (0, 200, 1500):
+            c = audio_cut(p, aheadMs=ahead)
+            mono = mono_ms()
+            size = os.path.getsize(c['path'])
+            n = adts_frames(c['path'])[0]
+            check(abs(n * 1024 / 48.0 - (c['untilMs'] - c['startMs'])) < 25, '%d frames for %r' % (n, c))
+            check(abs(c['startMs'] - c['posMs'] - ahead) <= 32, 'starts at the asked position: %r' % c)
+            check(abs(c['dueMonoMs'] - mono - (c['startMs'] - p.status()['posMs'])) < 60, 'dueMonoMs: %r at %d' % (c, mono))
+            check(size == c['bytes'] and c['final'] is True, 'bytes / final %r' % c)
+            time.sleep(2)
+            check(os.path.getsize(c['path']) == size, 'the file never grows')
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+def he_signalled(src, dst, ext_sfi):
+    """The same MKV with an explicit HE-AAC AudioSpecificConfig (AOT 5, core rate, then LC), same size."""
+    with open(src, 'rb') as f:
+        data = f.read()
+    i = data.index(b'\x63\xa2\x85', data.index(b'A_AAC')) + 3  # CodecPrivate, 5 bytes
+    old = int.from_bytes(data[i:i + 5], 'big') >> 24
+    core, ch = old >> 7 & 15, old >> 3 & 15
+    check(old >> 11 == 2 and ch == 2, 'fixture ASC is LC stereo: %x' % old)
+    asc = (5 << 20 | core << 16 | ch << 12 | ext_sfi << 8 | 2 << 3) << 15  # 25 of 40 bits
+    with open(dst, 'wb') as f:
+        f.write(data[:i] + (asc & (1 << 40) - 1).to_bytes(5, 'big') + data[i + 5:])
+
+
+@test
+def aac_sample_rates():
+    """The release FFmpeg gives AAC no frame length, and in TS a time only to the first frame of a PES."""
+    he = [tempfile.mktemp(prefix='cd-he-', suffix='.mkv') for _ in range(2)]
+    he_signalled(media('fixture_aac_24000.mkv'), he[0], 3)
+    he_signalled(media('fixture_aac_22050.mkv'), he[1], 4)
+    clips = [(media('fixture_h264_aac_720p.ts'), 48000)] + [(media('fixture_aac_%d.%s' % (r, c)), r) for r in (32000, 24000, 22050) for c in ('mkv', 'ts')]
+    try:
+        for path, rate in clips + [(he[0], 24000), (he[1], 22050)]:
+            p = Player().connect()
+            try:
+                m = p.mark()
+                p.open(path)
+                p.wait_state('Playing', 15, m)
+                wait_eof(p)
+                c = audio_cut(p)
+                n, sfi, _ = adts_frames(c['path'])
+                print('    %s: %d frames, %d..%d ms' % (os.path.basename(path), n, c['startMs'], c['untilMs']))
+                check(sfi == {48000: 3, 32000: 5, 24000: 6, 22050: 7}[rate], 'core rate in ADTS: %d' % sfi)
+                check(c['final'] and c['untilMs'] > (29500 if rate < 48000 else 9800), 'one cut up to the end of the sound: %r' % c)
+                check(abs(n * 1024000.0 / rate - (c['untilMs'] - c['startMs'])) < 60, '%d frames for %r' % (n, c))
+            finally:
+                check(p.close() == 0, 'clean exit')
+    finally:
+        for f in he:
+            os.unlink(f)
+
+
+def open_tracks(p, path, want, **fields):
+    """Opens path; want: the expected place of the selected track in info.audio, or an error (code, detail)."""
+    m = p.mark()
+    r = p.open(path, **fields)
+    check(r['ok'], 'open: %r' % r)
+    info = p.wait(lambda e: e.get('ev') == 'info', 10, 'info', m)
+    sel = [i for i, a in enumerate(info['audio']) if a['selected']]
+    if isinstance(want, tuple):
+        err = p.wait(lambda e: e.get('ev') == 'error', 10, 'error', m)
+        check((err['code'], err['detail']) == want and not sel, '%r: %r, selected %r' % (fields, err, sel))
+    else:
+        check(sel == [want], '%s %r: selected %r, expected %d' % (os.path.basename(path), fields, sel, want))
+        p.wait_state('Playing', 15, m)
+        with p.cv:
+            opened = [e for e in p.events[m:] if e.get('ev') == 'state' and e['state'] == 'Resolving']
+        check(len(opened) == 1, 'one session')
+    return info
+
+
+@test
+def track_titles_in_info():
+    p = Player().connect()
+    try:
+        info = open_tracks(p, media('fixture_tracks.mkv'), 0)
+        print('    info: ' + json.dumps({k: v for k, v in info.items() if k not in ('_t', '_m')}))  # ASCII: Ubuntu's python in a C locale
+        a = info['audio']
+        check([x['lang'] for x in a] == ['eng', 'rus', 'rus', 'rus', 'rus', 'ger', ''], 'languages: %r' % a)
+        check([x['codec'] for x in a] == ['aac', 'ac3'] + ['aac'] * 5, 'codecs: %r' % a)
+        check([x.get('title') for x in a[:3]] == ['Original', 'Дубляж 5.1', 'Комментарии режиссёра'], 'titles: %r' % a)
+        check(a[4]['title'] == 'Дубляж [FIXTURE]' and 'title' not in a[5] and a[6]['title'] == 'Без языка', 'titles: %r' % a)
+        n = len(a[3]['title'].encode())
+        check(a[3]['title'].startswith('Профессиональный многоголосый') and 118 <= n <= 120, 'long title: %d bytes %r' % (n, a[3]))
+        check(info['subs'] == [], 'no subtitles offered')
+        a = open_tracks(p, media('fixture_tracks.mp4'), 0)['audio']
+        check([x.get('title') for x in a] == [None, 'Дубляж FIXTURE', None], 'MP4 handler names: %r' % a)
+        a = open_tracks(p, media('fixture_tracks_40.mkv'), 0)['audio']
+        check(len(a) == 40 and all(x['title'].startswith('%d Проф' % i) and 118 <= len(x['title'].encode()) <= 120 for i, x in enumerate(a)), '40 tracks: %r' % a)
+        a = open_tracks(p, media('fixture_tracks_62.mkv'), 0)['audio']
+        check(len(a) == 62 and all(x['title'].startswith('%d "' % i) and len(x['title']) == 40 for i, x in enumerate(a)), '62 tracks, shorter titles: %r' % a)
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+@test
+def audio_langs_pick_the_track():
+    mkv, mp4, only = media('fixture_tracks.mkv'), media('fixture_tracks.mp4'), media('fixture_tracks_commentary.mkv')
+    untagged = tempfile.mktemp(prefix='cd-nolang-', suffix='.mkv')
+    with open(mkv, 'rb') as f:
+        data = f.read()
+    lang = b'\x22\xb5\x9c\x83'  # the Language element becomes a Void one
+    check(data.count(lang + b'rus') == 4, 'fixture language tags')
+    with open(untagged, 'wb') as f:
+        f.write(data.replace(lang + b'rus', b'\xec\x85' + b'\0' * 5))
+    p = Player().connect()
+    try:
+        hello = p.wait(lambda e: e.get('ev') == 'hello', 5, 'hello')
+        check('audio_langs' in hello['caps'], 'capability: %r' % hello)
+        open_tracks(p, mkv, 4, audioLangs=['rus'])            # the AAC dubbing: not AC-3, not the commentary
+        open_tracks(p, mkv, 4, audioLangs=['ja', 'ru-RU', 'en'])
+        open_tracks(p, mkv, 0, audioLangs=['en', 'ru'])
+        open_tracks(p, mkv, 5, audioLangs=['de'], audioTrack='auto')
+        open_tracks(p, mkv, 0, audioLangs=['ja'])             # no such track: the first AAC one
+        open_tracks(p, mkv, 0, audioLangs=['und'])
+        open_tracks(p, mkv, 0, audioLangs=[])
+        open_tracks(p, mkv, 2, audioLangs=['en'], audioTrack=2)  # a named track wins, also a commentary
+        open_tracks(p, mp4, 1, audioLangs=['ru'])
+        open_tracks(p, mp4, 0, audioLangs=['uk'])             # Ukrainian is AC-3 only
+        a = open_tracks(p, untagged, 0, audioLangs=['ru'])['audio']
+        check([x['lang'] for x in a[:5]] == ['eng'] * 5, 'Matroska: no Language element means English: %r' % a)
+        open_tracks(p, only, 1)                               # an old app: the first AAC track, as before
+        open_tracks(p, only, ('unsupported_audio_codec', 'ac3'), audioLangs=['en'])
+        open_tracks(p, only, ('unsupported_audio_codec', 'ac3'), audioLangs=[])
+        open_tracks(p, only, 1, audioTrack=1, audioLangs=['en'])
+        open_tracks(p, media('fixture_h264_ac3.mkv'), ('unsupported_audio_codec', 'ac3'), audioLangs=['ru'])
+        tok = p.session(mkv)
+        for bad in ('ru', {}, [1], [''], ['r'], ['ru', None], ['x' * 17], ['ru'] * 9, [['ru']], ['р' * 2]):
+            r = p.cmd('open', session=tok, audioLangs=bad)
+            check(r.get('err') == 'bad_request' and r.get('detail') == 'audioLangs', '%r -> %r' % (bad, r))
+        check(p.cmd('open', session=tok)['ok'], 'a refused open does not use up the token')
+    finally:
+        check(p.close() == 0, 'clean exit')
+        os.unlink(untagged)
+
+
+@test
+def quick_relative_seeks_add_up():
+    """+10 s pressed five times while the first seek still runs: +50 s, not +10 s."""
+    srv, base = start_server({'/a.mkv': media('fixture_noise_60s.mkv')}, hdr_delay=lambda off: 0.4 if off else 0)
+    for video in (True, False):
+        p = Player(extra=['--vq-max-ms', '4000']).connect()
+        try:
+            m = p.mark()
+            p.open(base + '/a.mkv')
+            p.cmd('video', on=video)
+            p.wait_state('Playing', 15, m)
+            m = p.mark()
+            pos = p.status()['posMs']
+            for _ in range(5):
+                p.cmd('seek', deltaMs=10000)
+            p.wait_state('Playing', 20, m)
+            now = p.status()['posMs']
+            print('    video %s: %d -> %d' % (video, pos, now))
+            check(49900 <= now - pos <= 51500, 'five +10 s presses: %d -> %d' % (pos, now))
+            for _ in range(3):
+                m = p.mark()
+                p.cmd('seek', deltaMs=-10000)
+                time.sleep(0.1)
+            p.wait_state('Playing', 20, m)
+            check(-30100 <= p.status()['posMs'] - now <= -27000, 'three -10 s presses: %d -> %d' % (now, p.status()['posMs']))
+        finally:
+            check(p.close() == 0, 'clean exit')
+    srv.stopping = True
+    srv.shutdown()
+
+
+@test
+def consecutive_cuts_join():
+    p = Player(extra=['--vq-max-ms', '9000']).connect()
+    try:
+        m = p.mark()
+        p.open(media('fixture_noise_60s.mkv'))
+        p.wait_state('Playing', 15, m)
+        a = audio_cut(p)
+        time.sleep(3)
+        b = audio_cut(p)
+        check(not a['final'] and a['untilMs'] < b['untilMs'], 'both cut mid-film %r %r' % (a, b))
+        pa, pb = adts_packets(a['path']), adts_packets(b['path'])
+        check(len(set(pa)) == len(pa), 'fixture packets are all different')
+        k = pa.index(pb[0])
+        check(abs(k * 1024 / 48.0 - (b['startMs'] - a['startMs'])) < 25, 'same film time, same packet (%d)' % k)
+        check(pa[k:] == pb[:len(pa) - k] and len(pb) > len(pa) - k, 'the overlap is identical and goes on')
+        print('    overlap of %d packets identical' % (len(pa) - k))
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+@test
+def cut_after_seek_between_keyframes():
+    p = Player().connect()
+    try:
+        m = p.mark()
+        p.open(media('fixture_h264_aac_20s_gop10s.mp4'), startMs=6000)  # keyframes at 0 and 10 s
+        p.wait_state('Playing', 15, m)
+        old = audio_cut(p, aheadMs=0)
+        check(5990 <= old['startMs'] <= 6300, 'resume between keyframes: %r' % old)
+        for on, ms in ((False, 14000), (False, 3000), (True, 17000), (True, 7000)):
+            p.cmd('video', on=on)
+            m = p.mark()
+            p.cmd('seek', ms=ms)
+            p.wait_state('Playing', 10, m)
+            r = p.cmd('clock', elapsedMs=100, monoMs=mono_ms(), fileId=old['fileId'])
+            check(r['data'] == {'applied': False, 'why': 'file'}, 'ticks of a file from before the seek: %r' % r)
+            check(os.path.exists(old['path']), 'MediaPlayer may still read the newest file after a seek')
+            c = audio_cut(p, aheadMs=0)
+            check(abs(c['startMs'] - c['posMs']) <= 32 and ms - 10 <= c['startMs'] < ms + 400, 'seek to %d: %r' % (ms, c))
+            n = adts_frames(c['path'])[0]
+            check(abs(n * 1024 / 48.0 - (c['untilMs'] - c['startMs'])) < 25, 'contiguous after the seek: %d' % n)
+            old = c
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+@test
+def cut_errors():
+    p = Player(extra=['--vq-max-ms', '4000']).connect()
+    try:
+        m = p.mark()
+        p.open(media('fixture_noise_60s.mkv'))
+        p.wait_state('Playing', 15, m)
+        cut_fails(p, 'short_audio', minMs=20000)
+        cut_fails(p, 'no_audio', 'ahead', aheadMs=5000)
+        p.cmd('pause')
+        cut_fails(p, 'bad_state')
+        m = p.mark()
+        p.open(media('fixture_h264_sd_601.mkv'))
+        p.wait_state('Playing', 15, m)
+        cut_fails(p, 'no_audio', 'none')
+    finally:
+        check(p.close() == 0, 'clean exit')
+    p = Player().connect()
+    try:
+        m = p.mark()
+        p.open(media('fixture_audio_6s_of_30s.mkv'), startMs=4000)
+        p.wait_state('Playing', 15, m)
+        wait_eof(p)
+        c = audio_cut(p, minMs=60000)
+        check(c['final'] and 5900 <= c['untilMs'] <= 6100, 'minMs does not apply at the end: %r' % c)
+        m = p.mark()
+        p.cmd('seek', ms=8000)
+        p.wait_state('Playing', 15, m)
+        wait_eof(p)
+        cut_fails(p, 'no_audio', 'end')
+        # a hole at 8..16 s: the file ends there (MediaPlayer would play on right across it)
+        m = p.mark()
+        p.open(media('fixture_audio_hole_8_16.mkv'), startMs=4000)
+        p.wait_state('Playing', 15, m)
+        c = audio_cut(p, minMs=1000)
+        check(not c['final'] and 7900 <= c['untilMs'] <= 8100, 'a cut never spans a hole: %r' % c)
+        cut_fails(p, 'short_audio', minMs=10000)
+        m = p.mark()
+        p.cmd('seek', ms=10000)
+        p.wait_state('Playing', 15, m)
+        cut_fails(p, 'no_audio', 'ahead')
+        m = p.mark()
+        p.cmd('seek', ms=17000)
+        p.wait_state('Playing', 15, m)
+        wait_eof(p)
+        check(audio_cut(p)['final'], 'sound after the hole')
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+@test
+def cut_stale_when_the_state_changes():
+    if not ARGS.dns_shim:
+        print('    skipped: no --dns-shim')
+        return
+    arm = tempfile.mktemp(prefix='cd-arm-')
+    env = {'LD_PRELOAD': os.path.abspath(ARGS.dns_shim), 'FAKE_WRITE_HANG_ARM': arm, 'FAKE_WRITE_HANG_MS': '3000'}
+    if ARGS.sanitized:
+        env['ASAN_OPTIONS'] = 'verify_asan_link_order=0'
+    p = Player(env=env).connect()
+    try:
+        m = p.mark()
+        p.open(media('fixture_h264_aac_720p.mp4'), startMs=8500)
+        p.wait_state('Playing', 15, m)
+        open(arm, 'w').close()
+        cut_fails(p, 'bad_state', 'stale')  # the film ends while the file is being written
+        os.unlink(arm)
+        check(not [n for _, _, fs in os.walk(p.media) for n in fs], 'the stale file is removed')
+    finally:
+        if os.path.exists(arm):
+            os.unlink(arm)
+        check(p.close() == 0, 'clean exit')
+
+
+def run_clock(p, secs, reading, every, file_id=None):
+    """Feeds reading(t) as MediaPlayer time with fresh stamps; returns (real ms, film ms, frames shown)."""
+    s0, t0 = p.status(), mono_ms()
+    back = 0
+    last = s0['posMs']
+    fields = {} if file_id is None else {'fileId': file_id}
+    n = 0
+    while mono_ms() - t0 < secs * 1000:
+        mono = mono_ms()
+        p.cmd('clock', elapsedMs=max(0, int(reading(mono - t0, n))), monoMs=mono, **fields)
+        n += 1
+        time.sleep(every)
+        pos = p.status()['posMs']
+        back = max(back, last - pos)
+        last = pos
+    s1, t1 = p.status(), mono_ms()
+    return t1 - t0, s1['posMs'] - s0['posMs'], s1['frames']['shown'] - s0['frames']['shown'], back
+
+
+@test
+def frozen_clock_never_holds_picture():
+    """The car, 0.1.3: MediaPlayer stopped at ~2 s and its frozen time, stamped fresh, held the picture."""
+    for video in (True, False):
+        p = Player().connect()
+        try:
+            m = p.mark()
+            p.open(media('fixture_noise_60s.mkv'))
+            p.cmd('video', on=video)
+            p.wait_state('Playing', 15, m)
+            c = audio_cut(p, aheadMs=0)
+            for fid in (c['fileId'], None):
+                base = p.status()['posMs'] - (c['startMs'] if fid else 0)
+                real, film, shown, back = run_clock(p, 10, lambda t, n: base, 0.5, fid)
+                print('    video %s, fileId %s: film %d ms in %d ms, %d frames, largest step back %d ms'
+                      % ('on' if video else 'off', fid, film, real, shown, back))
+                check(abs(film - real) <= 0.03 * real, 'position follows real time: %d in %d' % (film, real))
+                check(back == 0, 'the position never goes back')
+                check(shown >= 270 if video else shown == 0, 'frames: %d' % shown)
+            st = p.status()['clock']
+            check(st['repeat'] >= 30 and st['backMs'] == 0 and st['ignored'] == st['repeat'], 'counters %r' % st)
+        finally:
+            check(p.close() == 0, 'clean exit')
+
+
+@test
+def slow_and_wild_clock():
+    for video in (True, False):
+        p = Player().connect()
+        try:
+            m = p.mark()
+            p.open(media('fixture_noise_60s.mkv'))
+            p.cmd('video', on=video)
+            p.wait_state('Playing', 15, m)
+            for name, every, reading in (('half speed', 0.2, lambda t, n: t / 2),
+                                         ('too fast', 0.2, lambda t, n: t * 1.3),
+                                         ('jumps', 0.2, lambda t, n: t + (5000 if n % 2 else -5000)),
+                                         ('back and forth', 0.6, lambda t, n: t + 600 - 500 * (n % 2))):
+                c = audio_cut(p, aheadMs=0)
+                b0 = p.status()['clock']['backMs']
+                real, film, shown, back = run_clock(p, 8, reading, every, c['fileId'])
+                st = p.status()['clock']
+                print('    video %s, %s: held %d ms of %d, %r' % ('on' if video else 'off', name, real - film, real, st))
+                check(film - real <= 1500 + 60, '%s: one file pulls the film ahead at most 1.5 s: %d' % (name, film - real))
+                check(real - film <= 1500 + 60, '%s: one file holds the film at most 1.5 s: %d' % (name, real - film))
+                check(st['backMs'] - b0 <= 1500 and (name in ('jumps', 'too fast') or st['backMs'] - b0 >= 900), 'backMs %d, %r' % (b0, st))
+                check(shown >= 150 if video else shown == 0, 'frames: %d' % shown)
+            check(st['far'] > 0 and st['budget'] > 0, 'far and budget were used: %r' % st)
+        finally:
+            check(p.close() == 0, 'clean exit')
+
+
+@test
+def slow_link_soft_start_and_rebuffer_rules():
+    """A link slower than the film: after 8 s of Buffering 5 s of picture is enough."""
+    path = media('fixture_h264_aac_720p.mkv')
+    rate = 0.8 * os.path.getsize(path) / 10
+    for hold in (None, int(0.65 * os.path.getsize(path))):
+        srv, base = start_server({'/a.mkv': path}, rate=rate if hold is None else None, hold_after=hold)
+        p = Player().connect()
+        try:
+            m = p.mark()
+            p.open(base + '/a.mkv')
+            b = p.wait_state('Buffering', 10, m)
+            e = p.wait_state('Playing', 15, m)
+            waited = [x['waitedMs'] for x in progress_events(p, m) if x['stage'] == 'buffering']
+            print('    %s: playing after %.2f s of Buffering (wall clock %.2f s, last waitedMs %d)'
+                  % ('slow link' if hold is None else 'silent link', e['_m'] - b['_m'], e['_t'] - b['_t'], waited[-1]))
+            check(7.5 <= e['_m'] - b['_m'] <= 9.5, 'soft start after 8 s')
+            if hold is None:
+                m = p.mark()
+                r = p.cmd('rebuffer')
+                check(r['ok'] and r['data'] == {'applied': True}, 'rebuffer with a short queue: %r' % r)
+                s = p.wait_state('Buffering', 5, m)
+                check(s['reason'] == 'audio_low', 'reason %r' % s)
+                check(p.cmd('rebuffer')['err'] == 'bad_state', 'rebuffer while Buffering')
+                cut_fails(p, 'bad_state')
+                p.wait_state('Playing', 12, m)
+                deadline = time.time() + 10
+                while not p.status()['queue']['eof'] and time.time() < deadline:
+                    time.sleep(0.1)
+                check(p.cmd('rebuffer')['data'] == {'applied': False}, 'nothing left to wait for at the end of input')
+        finally:
+            srv.stopping = True
+            check(p.close() == 0, 'clean exit')
+            srv.shutdown()
+    p = Player(extra=['--vq-max-ms', '6000']).connect()
+    try:
+        m = p.mark()
+        p.open(media('fixture_noise_60s.mkv'))
+        p.wait_state('Playing', 10, m)
+        check(p.cmd('rebuffer')['data'] == {'applied': False}, 'not needed with a full queue')
+        p.cmd('pause')
+        check(p.cmd('rebuffer')['err'] == 'bad_state', 'rebuffer while Paused')
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+@test
+def audio_short_or_with_a_hole_never_sticks():
+    for name, start, where in (('fixture_audio_6s_of_30s.mkv', 0, 'early end'), ('fixture_audio_hole_8_16.mkv', 4000, 'hole')):
+        srv, base = start_server({'/a.mkv': media(name)}, rate=1.4 * os.path.getsize(media(name)) / 30)
+        p = Player().connect()
+        try:
+            m = p.mark()
+            p.open(base + '/a.mkv', startMs=start)
+            b = p.wait_state('Buffering', 20, m)
+            e = p.wait_state('Playing', 15, m)
+            print('    %s: playing after %.1f s of Buffering' % (where, e['_m'] - b['_m']))
+            check(e['_m'] - b['_m'] <= 9.5, 'not stuck in Buffering')
+            time.sleep(6)
+            st = p.status()
+            check(st['state'] == 'Playing' and st['posMs'] >= start + 5500, 'plays on without sound: %r' % st['posMs'])
+        finally:
+            srv.stopping = True
+            check(p.close() == 0, 'clean exit')
+            srv.shutdown()
+
+
+@test
+def audio_store_cap_never_stops_the_picture():
+    p = Player(extra=['--audio-max-bytes', '65536', '--vq-max-ms', '30000']).connect()
+    try:
+        m = p.mark()
+        p.open(media('fixture_noise_60s.mkv'))
+        p.cmd('video', on=True)
+        p.wait_state('Playing', 5, m)
+        time.sleep(4)
+        st = p.status()
+        check(st['audio']['storeBytes'] <= 65536 + 2048, 'store capped: %r' % st['audio'])
+        check(st['state'] == 'Playing' and st['frames']['shown'] > 90 and st['queue']['ms'] >= 9000, 'picture goes on: %r' % st)
+        check(not [e for e in p.events[m:] if e.get('reason') == 'underrun'], 'no underrun')
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+@test
+def low_memory_cap():
+    info = tempfile.mktemp(prefix='cd-meminfo-')
+
+    def mem(kb):
+        with open(info + '.new', 'w') as f:
+            f.write('MemTotal: 4000000 kB\nMemFree: 1 kB\nMemAvailable: %d kB\n' % kb)
+        os.rename(info + '.new', info)
+
+    def wait_cap(p, mib):
+        deadline = time.time() + 7
+        while p.status()['queue']['capBytes'] != mib * 1048576 and time.time() < deadline:
+            time.sleep(0.1)
+        check(p.status()['queue']['capBytes'] == mib * 1048576, 'cap %d MiB: %r' % (mib, p.status()['queue']))
+    p = Player(extra=['--low-mem-mb', '600', '--meminfo', info]).connect()
+    try:
+        m = p.mark()
+        p.open(media('fixture_big_30s.mkv'))  # no such file: counts as low
+        p.wait_state('Playing', 15, m)
+        wait_cap(p, 16)
+        check(p.status()['queue']['bytes'] <= 18 * 1048576, 'queue under the low cap')
+        mem(700 * 1024)
+        wait_cap(p, 64)
+        mem(500 * 1024)
+        wait_cap(p, 16)
+    finally:
+        if os.path.exists(info):
+            os.unlink(info)
+        check(p.close() == 0, 'clean exit')
+
+
+@test
+def seek_cut_stop_stress():
+    """Seeks, cuts, video toggles and stops without waiting (memory errors show in the sanitizer run)."""
+    p = Player(extra=['--buffer-ms', '100']).connect()
+    try:
+        cuts = 0
+        for i in range(12):
+            m = p.mark()
+            p.open(media('fixture_h264_aac_20s_gop10s.mp4'))
+            p.wait_state('Playing', 15, m)
+            for k in range(25):
+                p.send_raw(b'{"cmd":"video","on":%s}\n{"cmd":"seek","ms":%d}\n' % (b'true' if k % 3 else b'false', (k * 3700 + i) % 19000))
+                time.sleep(0.002 * (k % 12))
+                for _ in range(2):
+                    r = p.cmd('audioCut', minMs=0, aheadMs=0)
+                    if r['ok']:
+                        cuts += 1
+                        check(abs(r['data']['startMs'] - r['data']['posMs']) <= 520, 'cut at the position: %r' % r)
+                        adts_frames(r['data']['path'])
+                    else:
+                        check(r['err'] in ('bad_state', 'no_audio'), 'cut: %r' % r)
+            check(p.cmd('stop')['ok'], 'stop')
+            check(not os.listdir(p.media), 'no files after stop')
+        print('    %d cuts' % cuts)
+        check(cuts > 20, 'some cuts hit Playing: %d' % cuts)
     finally:
         check(p.close() == 0, 'clean exit')
 
@@ -1653,14 +2269,19 @@ def play_through(p, name, min_frames=30, seek_ms=None, timeout=30):
 def mpegts_playback():
     p = Player().connect()
     try:
+        m = p.mark()
+        p.open(media('fixture_h264_aac_720p.ts'))
+        p.wait_state('Playing', 15, m)
+        wait_eof(p)
+        c = audio_cut(p)
+        n = adts_frames(c['path'])[0]
+        check(c['final'] and abs(n * 1024 / 48.0 - (c['untilMs'] - c['startMs'])) < 30, 'TS audio: %d frames, %r' % (n, c))
         info, shown, st = play_through(p, 'fixture_h264_aac_720p.ts')
         check(info['container'] == 'mpegts' and info['video']['codec'] == 'h264', 'TS info %r' % info)
         check(info['audio'] and info['audio'][0]['codec'] == 'aac', 'TS audio %r' % info['audio'])
         check(shown >= 250, 'TS frames shown: %d' % shown)
         check(st['decoder'] == 'sw' and st['flags']['degraded'] is False,
               'software-only machine is not "degraded": %r %r' % (st['decoder'], st['flags']))
-        afs = [e for e in p.events if e.get('ev') == 'audioFile']
-        check(afs, 'TS audio files written')
         print('    mpegts: %d frames shown, decoder %s' % (shown, st['decoder']))
     finally:
         check(p.close() == 0, 'clean exit')
@@ -2114,7 +2735,8 @@ def driving_mode_audio_only_and_idle_close():
         check(seq_now(p) == s0, 'no frames while video is off')
         check(st['state'] == 'Playing' and st['posMs'] - pos0 >= 1400, 'clock runs on (sound plays): %r' % st['posMs'])
         check(st['decoderOpen'] is False and st['flags']['videoGated'], 'decoder closed after idle: %r' % st)
-        check([e for e in p.events[m:] if e.get('ev') == 'audioAppend'], 'audio files keep growing')
+        c = audio_cut(p, aheadMs=0)
+        check(abs(c['startMs'] - st['posMs']) < 200 and c['untilMs'] >= 19900, 'sound goes on with video off: %r' % c)
         # parked again
         m = p.mark()
         p.cmd('video', on=True)
@@ -2146,15 +2768,15 @@ def clock_with_file_id_and_audio_player():
         m = p.mark()
         p.open(media('fixture_h264_aac_720p.mp4'))
         p.wait_state('Playing', 10, m)
-        af = p.wait(lambda e: e.get('ev') == 'audioFile', 5, 'audioFile', m)
+        af = audio_cut(p, aheadMs=0)
         pos = p.status()['posMs']
         # MediaPlayer reports the time inside the file: media = startMs + elapsed
-        r = p.cmd('clock', elapsedMs=pos + 1500 - af['startMs'], monoMs=mono_ms(), fileId=af['fileId'])
+        r = p.cmd('clock', elapsedMs=pos + 900 - af['startMs'], monoMs=mono_ms(), fileId=af['fileId'])
         check(r['ok'] and r['data']['applied'] is True, 'clock with fileId applied %r' % r)
         after = p.status()['posMs']
-        check(1300 <= after - pos <= 1700, 'file-relative clock re-anchored: %d -> %d' % (pos, after))
+        check(800 <= after - pos <= 1100, 'file-relative clock re-anchored: %d -> %d' % (pos, after))
         r = p.cmd('clock', elapsedMs=0, monoMs=mono_ms(), fileId=af['fileId'] + 999)
-        check(r['data']['applied'] is False and abs(p.status()['posMs'] - after) < 300, 'unknown fileId ignored')
+        check(r['data'] == {'applied': False, 'why': 'file'} and abs(p.status()['posMs'] - after) < 300, 'unknown fileId ignored')
         check(p.cmd('clock', elapsedMs=0, monoMs=mono_ms(), fileId=-1)['err'] == 'bad_request', 'fileId range')
         # monoMs must be CLOCK_MONOTONIC at the tick: another clock (Date.now()) or a tick stuck in a
         # queue must not move the master clock
@@ -2164,12 +2786,18 @@ def clock_with_file_id_and_audio_player():
                            (mono_ms() - 5000, 'tick 5 s old'),
                            (0, 'monoMs 0')):
             r = p.cmd('clock', elapsedMs=pos + 1500 - af['startMs'], monoMs=mono, fileId=af['fileId'])
-            check(r['ok'] and r['data']['applied'] is False, '%s ignored: %r' % (what, r))
+            check(r['ok'] and r['data'] == {'applied': False, 'why': 'time'}, '%s ignored: %r' % (what, r))
         check(abs(p.status()['posMs'] - pos) < 300, 'bad monoMs left the clock alone')
-        r = p.cmd('clock', elapsedMs=p.status()['posMs'] - af['startMs'], monoMs=mono_ms() - 1500, fileId=af['fileId'])
-        check(r['data']['applied'] is True, 'a 1.5 s old tick is still used: %r' % r)
+        r = p.cmd('clock', elapsedMs=0, monoMs=mono_ms(), fileId=af['fileId'])
+        check(r['data'].get('why') == 'repeat', 'an older reading than the last one is a repeat: %r' % r)
+        time.sleep(2)
+        r = p.cmd('clock', elapsedMs=p.status()['posMs'] - 1500 - af['startMs'], monoMs=mono_ms() - 1500, fileId=af['fileId'])
+        check(r['data']['applied'] is True and abs(r['data']['driftMs']) < 120, 'a 1.5 s old tick is still used: %r' % r)
         st = p.status()
         check(st['clock']['applied'] >= 1 and st['clock']['ignored'] >= 1, 'clock counters %r' % st['clock'])
+        p.cmd('pause')
+        r = p.cmd('clock', elapsedMs=9000, monoMs=mono_ms(), fileId=af['fileId'])
+        check(r['data'] == {'applied': False, 'why': 'state'}, 'not Playing: %r' % r)
         check(st['audioPlayer'] is None, 'no MediaPlayer state yet')
         check(p.cmd('audioPlayer', state='playing')['ok'], 'audioPlayer playing')
         check(p.status()['audioPlayer'] == 'playing', 'recorded')

@@ -34,5 +34,22 @@ int main(void)
     CHECK(cd_adts_is_framed(h, sizeof h));
     CHECK_EQ_INT(cd_adts_header(h, &c, CD_ADTS_MAX_PAYLOAD + 1), -1);
     CHECK(!cd_adts_is_framed(lc_48k_stereo, 2));
+
+    /* packet length from the core rate, never from FFmpeg (the release build has no AAC decoder) */
+    CHECK_EQ_INT(cd_aac_packet_us(&c, 0, h, sizeof h), 21333);
+    CHECK_EQ_INT(cd_aac_parse_asc(he_explicit, 4, &c, &why), 0);
+    CHECK_EQ_INT(cd_aac_packet_us(&c, 0, h, sizeof h), 46439); /* HE-AAC, core 22.05 kHz */
+    {
+        uint8_t two[2 * CD_ADTS_HDR];
+        c.sf_index = 6; /* 24 kHz */
+        CHECK_EQ_INT(cd_adts_header(two, &c, 0), 0);
+        CHECK_EQ_INT(cd_adts_header(two + CD_ADTS_HDR, &c, 0), 0);
+        CHECK_EQ_INT(cd_aac_packet_us(&c, 1, two, CD_ADTS_HDR), 42666);
+        CHECK_EQ_INT(cd_aac_packet_us(&c, 1, two, sizeof two), 85332);     /* two frames in a packet */
+        two[6] |= 1;
+        CHECK_EQ_INT(cd_aac_packet_us(&c, 1, two, CD_ADTS_HDR), 85333);    /* two raw data blocks */
+        two[2] |= 15 << 2;
+        CHECK_EQ_INT(cd_aac_packet_us(&c, 1, two, CD_ADTS_HDR), 0);
+    }
     DONE("test_adts");
 }

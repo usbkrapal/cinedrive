@@ -32,16 +32,17 @@ and [PLAYER_CLIENT.md](PLAYER_CLIENT.md) (sockets), [ARCHITECTURE.md](ARCHITECTU
   owner's measurement). Output I420 into an **MGVF** frame file, 3 slots, colour matrix and range
   taken from the stream, picture capped at 1280x720.
 - Pacing: frames are shown against a CLOCK_MONOTONIC media clock: shown when `pts ≤ pos + 8 ms`,
-  dropped when more than 2 frame durations late (RideTube rule, PLAYER_RESEARCH D7). The clock is
-  re-anchored from the car's MediaPlayer time forwarded by the UI (`clock`, §5).
-- Audio: the selected AAC track is **remuxed** (never re-encoded) into rotating ADTS files in a media
-  directory (ADR-0004). Any other audio codec is refused with `unsupported_audio_codec`.
+  dropped when more than 2 frame durations late (RideTube rule, PLAYER_RESEARCH D7). This clock is the
+  timeline; the car's MediaPlayer time (`clock`, §5) may only correct it within strict limits (0.1.4).
+- Audio: the selected AAC track is **remuxed** (never re-encoded) into packets kept in RAM; the UI asks
+  for finished ADTS files with `audioCut` (§4.3, 0.1.4). Any other audio codec is refused with
+  `unsupported_audio_codec`.
 - Driving modes (ADR-0020) are decided by the UI; the player offers what they need: `video {on}`
   (park gate / armed drive lock), `pause`, `suspend` / `resume`, and closes the decoder after 60 s
   of video off (§4).
 - Control: JSON lines on two Unix sockets (§7) with an explicit state machine (§6).
-- Memory: bounded video packet queue (time, bytes, count), bounded audio files (bytes, rotation,
-  deletion behind the position), bounded MSDK surface pool (§8).
+- Memory: bounded video packet queue (time, bytes, count; smaller when the machine is short of
+  memory), bounded AAC store, at most two audio files, bounded MSDK surface pool (§8).
 - Network loss: reconnect with backoff and a Range request from the byte where the link dropped
   (`flags.reconnecting`, state `Reconnecting` when the queue runs dry, `network` error after 120 s);
   seeks are new Range requests (§4.1).
@@ -49,7 +50,7 @@ and [PLAYER_CLIENT.md](PLAYER_CLIENT.md) (sockets), [ARCHITECTURE.md](ARCHITECTU
   `hw` / `sw` / `none` (§7).
 
 Not done (§10): the RAM ring cache, `selectAudio`, `stats`, the PCM route, TLS, MKV `seek_slow`
-capping, a `MemAvailable` fetch pause, any car measurement.
+capping, any car measurement.
 
 ## 2. Files
 
@@ -63,6 +64,7 @@ capping, a `MemAvailable` fetch pause, any car measurement.
 | `native/player/src/source.[ch]` | file / HTTP byte source with reconnect + backoff, used by the AVIO callbacks |
 | `native/player/src/mgvf.[ch]` | MGVF writer (header, slot/seq order, no symlinks, monotonic seq) |
 | `native/player/src/adts.[ch]` | AudioSpecificConfig parser, ADTS header builder |
+| `native/player/src/tracks.[ch]` | audio tracks: title cleaning, language codes, `audioLangs` choice (pure) |
 | `native/player/src/vdec.[ch]` | decoder front: probe → caps, MSDK first, libavcodec fallback, one send/receive API |
 | `native/player/src/msdk.[ch]` | own MSDK 1.x decode loop over dlopened `libmfxhw64.so` / `libva.so.1` / `libva-drm.so.1` (unverified on car) |
 | `native/player/third_party/mfx/` | Intel Media SDK API headers (MIT, class A, verbatim; provenance in its README) |
@@ -111,7 +113,9 @@ cinedrive-playerd --socket /tmp/p.sock --ctl-socket /tmp/pc.sock --mgvf /dev/shm
 # options: --peer-uid N --ctl-peer-uid N --socket-mode 0600|0660 --ctl-socket-mode 0600|0660
 #          --no-create-mgvf --allow-local-files --max-size WxH --hw auto|off --sw-hevc
 #          --mfx-lib P --va-lib P --va-drm-lib P --dri-node P --msdk-plugins-cfg P
-#          --vq-max-ms N --vq-max-bytes N --buffer-ms N --audio-chunk-ms N --audio-max-bytes N
+#          --vq-max-ms N --vq-max-bytes N --buffer-ms N --audio-max-bytes N
+#          --buffer-soft-wait-ms N (8000) --buffer-soft-ms N (5000) --low-mem-mb N (600, 0 = off)
+#          --meminfo PATH (tests only)
 #          --net-retry-ms N --suspend-timeout-ms N --orphan-ms N --threads N --idle-close-ms N
 #          --dns-lease PATH (default /run/mgu-uplink/lease.json; "" = system resolver only)
 #          --open-timeout-ms N (120000) --http-connect-ms N (5000) --http-header-ms N (60000)
@@ -127,8 +131,8 @@ cinedrive-playerd --socket /tmp/p.sock --ctl-socket /tmp/pc.sock --mgvf /dev/shm
             control thread (main.c)                 demux thread                       vout thread
  player-ctl.sock ─► session table (url, auth) ─┐
  player.sock ─► JSON line ─► validate ─► cd_player_* ─► source (file | HTTP Range) ─► AVIO ─► libavformat
-            ◄── event ring (256, time coalesced) ◄─┤   video pkts ─► queue (≤6 s, ≤16 MiB, ≤4096) ─► vdec: MSDK | SW
-                                                   │   audio pkts (AAC) ─► ADTS files a-<n>.aac        │
+            ◄── event ring (256, time coalesced) ◄─┤   video pkts ─► queue (≤90 s, ≤64 MiB) ─► vdec: MSDK | SW
+                                                   │   audio pkts (AAC) ─► RAM store ─► audioCut: a-<n>.aac │
                                                    └─ state machine (mutex) ◄──────── pacing vs clock ◄┘
                                                                                           ▼
                                                                          MGVF /dev/shm/mgu-video-<name>
@@ -138,8 +142,8 @@ cinedrive-playerd --socket /tmp/p.sock --ctl-socket /tmp/pc.sock --mgvf /dev/shm
   list. FFmpeg calls run without the lock. Events are posted to a bounded ring and written by the
   control thread only.
 - **Seek**: the control thread bumps `seek_gen` and sets the target. Demux flushes the queue,
-  `av_seek_frame(BACKWARD)` to the keyframe at or before the target, closes the audio file and
-  deletes the session's audio files; the next audio packet opens a new file. Vout flushes the
+  `av_seek_frame(BACKWARD)` to the keyframe at or before the target. The seek command itself empties
+  the AAC store and makes the files cut before it stale (§4.3). Vout flushes the
   decoder, decodes without showing up to the target, shows the target frame at once (also when
   paused), sets the clock to the target and fires `seek_done`. Queue entries carry the generation, so
   stale packets are never shown. Seeks coalesce (newest wins).
@@ -149,9 +153,8 @@ cinedrive-playerd --socket /tmp/p.sock --ctl-socket /tmp/pc.sock --mgvf /dev/shm
     the queue head (a keyframe) and shows the first frame at or after the position at once;
   - otherwise (parked after driving, or video toggled off and on) a **video resync**: the control
     thread bumps `seek_gen` with a `resync` mark and the clock position as target, without a state
-    change. Demux flushes the queue and seeks to the keyframe at or before the position but keeps
-    the current audio file and skips audio packets it has already written (no new `audioFile`, no
-    audio gap). Vout decodes from that keyframe without showing; while Playing the target follows
+    change. Demux flushes the queue and seeks to the keyframe at or before the position; the AAC
+    store stays and packets already in it are skipped (files and sound are not touched). Vout decodes from that keyframe without showing; while Playing the target follows
     the clock, so the first frame shown is the current one. An empty queue during the resync is not
     an underrun (audio plays on from its files), so there is no Buffering; a lost link still gives
     Reconnecting. While Playing a frame more than one frame ahead of the clock is never shown at
@@ -274,21 +277,59 @@ ARCHITECTURE §3).
 
 ### 4.3 Audio files (ADR-0004)
 
-- Track choice: `audioTrack` (n-th audio stream) or the first AAC stream. If the file has audio but
+- Track choice: `audioTrack` (n-th audio stream); else, when `open` has `audioLangs` (0.1.5), the rule below; else the
+  first AAC stream.
+  **`audioLangs`** (up to 8 codes in order; `rus`, `ru` and `ru-RU` are one language): for each language in turn the first
+  playable track whose title says dubbing («дубл…», a word starting with «dub»), else the first playable track. No match:
+  the first playable track of any language. Playable: AAC with a configuration the player accepts. A commentary or audio
+  description (container flag, or a title with «комментар», «коментар», «тифло», «аудиодескрип», "commentary", "comments",
+  "audio descri") is never taken by itself, not even when nothing else is AAC: then nothing is `selected` and the file
+  is refused with `unsupported_audio_codec`; `audioTrack` still opens it. Exception: a file that has no other audio
+  track. `[]`: no language, the same commentary rule. Languages are never guessed from titles; a Matroska track without
+  a Language element is English (the format's default).
+- Track titles (`info.audio[].title`, 0.1.5): the track's `title`, else its `handler_name` unless a muxer wrote it
+  («SoundHandler», GPAC, «Stereo», …). Valid UTF-8, no control or invisible characters, invalid bytes dropped (a CP1251
+  title loses its letters), white space joined, at most 120 bytes cut between characters. If the event would not fit into
+  its 16 KiB, titles are cut to 40 bytes, then left out; the tracks stay. Streams with an index above 63 are not listed.
+- If the file has audio but
   no AAC track (or the chosen track is not AAC) → `unsupported_audio_codec` with the codec name,
   before any audio is written. Files without audio play video only.
 - ADTS header built from the AudioSpecificConfig (object types 1-4; HE-AAC maps to its AAC-LC core
   with implicit SBR). Packets that already carry ADTS sync are copied as they are.
-- Files `<media-dir>/s<pid>-<n>/a-<id>.aac`, dir 0711, files 0644 (readable by the MediaPlayer,
-  PLAYER_RESEARCH §5.5). A new file every `--audio-chunk-ms` (60 s) of media; closed files are
-  deleted 10 s behind the position; all are deleted on seek (not on a video resync) and on stop.
-  Total bytes capped by `--audio-max-bytes` (32 MiB: demux waits). If a file cannot be created or
-  written, the session fails with `internal` (detail `audio_file` / `audio_write`): audio never
-  stops silently.
-- Events: `audioFile {fileId, path, startMs, final:false}` when a file starts; `audioAppend {fileId,
-  untilMs}` about once per second of media; `audioAppend {fileId, untilMs, closed:true[, final:true]}`
-  when a file is closed (final = end of stream). `startMs` can be a few ms below 0 for MP4 AAC with
-  encoder priming (edit list); it is reported as it is.
+- **Store (0.1.4)**: every AAC packet goes, with its ADTS header, into a list in RAM. Packets that ended
+  more than 5 s behind the position are dropped. A user seek empties the store; a video resync does not.
+  Cap `--audio-max-bytes` (16 MiB): the demuxer waits, but only while enough picture is queued (the start
+  threshold). With less picture it reads on and drops sound, so a file whose sound lies far ahead of its
+  picture never stops the film.
+- **Frame length and times come from us.** The release FFmpeg has no AAC decoder: packets have no duration, and
+  in MPEG-TS only the first AAC frame of a PES has a time. The length is 1024 samples per raw data block at the
+  core rate (AudioSpecificConfig or ADTS header); a packet without a time follows the one before it.
+- **Why not growing files**: up to 0.1.3 the player wrote 60 s files that the UI opened while they grew.
+  INFERRED from the first car playback and two other projects: MediaPlayer keeps the file length it saw
+  when it opened the file, so it stopped after about 2 s. Files are now complete before anyone opens them.
+- **`audioCut {aheadMs, minMs}`**: writes the stored sound from `position + aheadMs` (first packet at or
+  after that point − 10 ms) to the newest packet into a new file `<media-dir>/s<pid>-<n>/a-<id>.aac`, closes
+  it and replies. The file never changes. Directory 0711, file 0644 (readable by the MediaPlayer,
+  PLAYER_RESEARCH §5.5), ids only go up. The write runs without the lock.
+- **Holes**: a cut ends where the packet times leave the sound by more than 200 ms in total (differences up to
+  5 ms per packet are rounding). MediaPlayer would play straight across a hole, and everything after it
+  would be heard too early. If the next sound starts more than 500 ms after the asked point, the answer is
+  `no_audio` / `ahead`.
+- **Files on disk**: the newest two; the older one goes at the next cut. A seek keeps only the newest
+  (MediaPlayer may still read it) and makes it stale: its clock ticks are ignored. Stop removes
+  everything and the directory.
+- **Errors** (the film goes on in every case):
+
+| `err` | `detail` | When |
+|---|---|---|
+| `bad_state` | – | not Playing |
+| `bad_state` | `stale` | a seek or a state change while the file was written; the file is removed |
+| `short_audio` | – | less than `minMs` of sound and not the end of the film (or a hole comes first) |
+| `no_audio` | `none` / `ahead` / `end` | no audio track / no sound here yet (not read, or a hole) / the sound has ended |
+| `internal` | `audio_file` / `audio_write` | the file (or the session dir) could not be made / written (e.g. tmpfs full) |
+
+- `startMs` is the film time of the first sample; `dueMonoMs` the CLOCK_MONOTONIC ms at which the film clock
+  reaches it; `final` = the file holds the last sound of the film.
 
 ### 4.4 Video decoders and caps (ADR-0003, ADR-0023)
 
@@ -341,30 +382,42 @@ ARCHITECTURE §3).
   behind the MSDK API, can fail on init, VA init or after N frames, with or without an HEVC
   plugin, and can hold N frames back like a full DPB: `FAKE_MSDK_DPB`). Whether the unit's real library behaves the same is **unverified on car**.
 
-## 5. Clock: car MediaPlayer as master (ADR-0004)
+## 5. Clock (ADR-0004, changed in 0.1.4)
 
-The media clock is `pos = media_anchor + (now_mono − mono_anchor)` while `Playing`, frozen
-otherwise. ADR-0004 makes the **car's MediaPlayer** the master: the UI forwards `currentItemTime`
-as `clock {elapsedMs, monoMs, fileId?}`.
+The media clock is `pos = media_anchor + (now_mono − mono_anchor)` while `Playing`, frozen otherwise. It is
+the timeline: the sound joins the picture. The UI still forwards MediaPlayer's `currentItemTime` as `clock
+{elapsedMs, monoMs, fileId?}`, but a reading can only correct the clock within these limits. Up to 0.1.3
+every reading was trusted: a stopped MediaPlayer kept answering with the same time, the UI stamped it with
+a fresh `monoMs`, and the picture jumped back once a second.
 
-- With `fileId` (recommended) `elapsedMs` is the time inside that ADTS file, so the audio position
-  is `audioFile.startMs + elapsedMs`; the UI does not have to track file start times. A tick for a
-  file the player no longer has (deleted on seek: a late MediaPlayer tick racing the seek) is
-  ignored. Without `fileId`, `elapsedMs` is media time (older UI).
-- The player re-anchors when `|audio + (now − monoMs) − pos| > 120 ms`. Reply `data {applied}`;
-  `status.clock {applied, ignored}` counts ticks.
-- A tick whose `monoMs` is more than 50 ms ahead of the player's CLOCK_MONOTONIC or more than
-  2000 ms behind it is ignored (`applied:false`, counted in `clock.ignored`): another clock
-  (`Date.now()`, a `performance.now()` with another origin) or a tick stuck in a queue would
-  otherwise move the master clock by an arbitrary amount.
+With `fileId`, `elapsedMs` is the raw time inside that file (audio position = `startMs + elapsedMs`);
+without it, film time. `monoMs` is the CLOCK_MONOTONIC ms at which `elapsedMs` was true. Checks run in this
+order; the first that fails is the reply's `why`:
+
+| `why` | Ignored because |
+|---|---|
+| `state` | not Playing |
+| `time` | `monoMs` more than 50 ms ahead of or 2000 ms behind the player's clock (another clock, or a tick stuck in a queue) |
+| `file` | unknown `fileId`, or a file from before the last seek |
+| `repeat` | `elapsedMs` not greater than the last accepted reading of that file |
+| `far` | drift over ±1000 ms |
+| `budget` | the corrections of this file in that direction (back or forward) would exceed 1500 ms in total |
+
+- Accepted and drift ≤ 120 ms: nothing moves. 120-1000 ms: the clock is re-anchored. A reading that passes
+  `repeat` is remembered even if it is then `far` or `budget`.
+- So one file can hold the picture back, or pull it ahead, by at most 1.5 s in total, whatever MediaPlayer reports.
+- Ticks without `fileId` follow the same rules under one record of their own, reset by open and seek.
+- Reply `data {applied, why?, driftMs?}` (`driftMs` = audio position − player clock before any correction,
+  once the file is known). `status.clock {applied, ignored, state, time, file, repeat, far, budget, backMs}`.
+- `rebuffer`: the UI's sound is about to run out. Playing → Buffering with reason `audio_low` if the
+  video lead is below the start threshold, the queue is not full and the input has not ended; otherwise
+  `applied:false` and the film goes on.
 - `audioPlayer {state: playing|paused|stopped|error}` records what the MediaPlayer reports
   (`status.audioPlayer`). It does not change the player state: the UI maps MediaPlayer errors and
   interruptions to `pause` / `suspend` (ADR-0020, PLAYER_CLIENT §2.2).
 - `offset {ms}` (±500) shifts video against the clock (positive = video later).
-- `monoMs` must be CLOCK_MONOTONIC in ms (Node 8 `process.hrtime()` on Linux reads the same clock:
-  INFERRED, to check with the UI).
-- Not done: `Playing` waiting for `audioPlayer: playing`; Buffering on audio-file lead < 3 s.
-  Rotation gaps and `setTime` accuracy of the real MediaPlayer are **unverified on car**.
+- That Node 8 `process.hrtime()` reads the same clock on Linux is INFERRED. The gap when MediaPlayer opens
+  the next file is **unverified on car**.
 
 ### 5.1 Driving modes (ADR-0020)
 
@@ -372,8 +425,8 @@ The player has no notion of speed or gear; the UI's park gate decides and the pl
 
 | Mode | UI sends when leaving the parked state | Player behaviour |
 |---|---|---|
-| Пауза (default) | `video {on:false}`, `pause` | frames stop at once, clock frozen, audio files kept |
-| Только звук | `video {on:false}` | audio files and clock run on, no decoding; decoder closed after 60 s; `video {on:true}` when parked again shows the current frame (resync, no audio gap) |
+| Пауза (default) | `video {on:false}`, `pause` | frames stop at once, clock frozen, sound stays in the store |
+| Только звук | `video {on:false}` | clock runs on and `audioCut` works, no decoding; decoder closed after 60 s; `video {on:true}` when parked again shows the current frame (resync, no audio gap) |
 | Видео в движении (armed while parked) | nothing | video continues; arming and consent live in Core/UI |
 
 Video starts **off** for every session and goes off on UI disconnect (fail closed).
@@ -404,9 +457,12 @@ listed is refused with `bad_state` and changes nothing):
 | Suspended | resume → Paused; suspend =; timeout → Idle; fail → Error; stop → Idle |
 
 Who fires what: ctl (`open`, `play`, `pause`, `seek`, `stop`, `suspend`, `resume`; `timeout` from
-the 10-min suspend timer), demux (`resolved`, `connected`, `buffered_*`: queue ahead ≥ `--buffer-ms`
-(6 s, capped at ¾ of the queue time cap) or EOF or queue full; the first one is `buffered_ready`
-when `autoplay:false`), vout (`seek_done`, `underrun`, `net_lost`, `eos`), source (`net_back`), any
+the 10-min suspend timer), demux (`resolved`, `connected`, `buffered_*`: picture **and** sound ahead ≥ `--buffer-ms`
+(10 s, capped at ¾ of the queue time cap) or EOF or queue full; after `--buffer-soft-wait-ms` (8 s) in
+Buffering, `--buffer-soft-ms` (5 s) of picture is enough (slow link, sound with a hole or an early end; also
+checked by the control thread while the demuxer waits for the network);
+the first one is `buffered_ready`
+when `autoplay:false`), `underrun` with reason `audio_low` from `rebuffer`, vout (`seek_done`, `underrun`, `net_lost`, `eos`), source (`net_back`), any
 thread (`fail`, always preceded by an `error` event). `open` in a non-Idle state stops the session
 first. Additions to PLAYER_RESEARCH §6: seek is also accepted in Buffering, Reconnecting and Ended;
 `resume` is a new command (Suspended → Paused, never straight to Playing).
@@ -427,7 +483,7 @@ first; on `player.sock` anything else replies `hello_required`, on `player-ctl.s
 `{"ev":"error","code":"proto"}` and the connection is closed; a different `proto` gets the `proto`
 error and a close on both. Session events (`state`, `time`, …) go to the UI socket only.
 
-`hello` event (both sockets): `{proto:1, version, caps:["sw","mp_audio","sessions"(,"msdk")(,"hevc")],
+`hello` event (both sockets): `{proto:1, version, caps:["sw","mp_audio","sessions","audio_cut","audio_langs"(,"msdk")(,"hevc")],
 codecs:{h264:"hw"|"sw", hevc:"hw"|"sw"|"none"}, hw:{ok, reason, api:"<major>.<minor>", openTimeouts}}`
 (§4.4; the current caps, not the start-up ones; `openTimeouts` since 0.1.3: hardware probes/opens that
 hit the watchdog, > 0 = software only).
@@ -449,24 +505,27 @@ the field), `unknown_cmd`, `not_implemented`, `bad_state`, `hello_required`.
 
 | Command | Fields (validation) | Notes |
 |---|---|---|
-| `open` | `session` 32 hex (required); **`url` refused** (`bad_request` / `url`); `startMs` int 0..864e6; `autoplay` bool (true); `audioTrack` int 0..63 or `"auto"`; `title` ≤ 512 (ignored); `audioRoute` `"mediaplayer"` (`"pcm"` → `not_implemented`) | unknown, expired, revoked or used token → `bad_session`; the token is used up by this call whatever happens next |
+| `open` | `session` 32 hex (required); **`url` refused** (`bad_request` / `url`); `startMs` int 0..864e6; `autoplay` bool (true); `audioTrack` int 0..63 (the n-th audio stream = 0-based position in `info.audio`, **not** `info.audio[].index`) or `"auto"`; `audioLangs` array of ≤ 8 codes of 2..16 `[A-Za-z0-9_-]` (0.1.5, cap `audio_langs`, §4.3; used only without a track number; older players ignore it); `title` ≤ 512 (ignored); `audioRoute` `"mediaplayer"` (`"pcm"` → `not_implemented`) | unknown, expired, revoked or used token → `bad_session`; the token is used up by this call whatever happens next |
 | `play`, `pause`, `stop`, `suspend`, `resume` | – | `bad_state` per §6 |
-| `seek` | exactly one of `ms` int 0..864e6 or `deltaMs` int ±864e6 | clamped to [0, duration] |
+| `seek` | exactly one of `ms` int 0..864e6 or `deltaMs` int ±864e6 | clamped to [0, duration]; `deltaMs` during a seek counts from its target |
 | `video` | `on` bool (required) | park gate / drive lock (the UI decides; fails closed: default off) |
-| `clock` | `elapsedMs` int ≥ 0, `monoMs` int ≥ 0 (required), `fileId` int ≥ 0 | §5; `data {applied}` |
+| `clock` | `elapsedMs` int ≥ 0, `monoMs` int ≥ 0 (required), `fileId` int ≥ 0 | §5; `data {applied, why?, driftMs?}` |
+| `audioCut` (0.1.4) | `aheadMs` int 0..5000 (200), `minMs` int 0..60000 (3000) | §4.3; `data {fileId, path, startMs, untilMs, dueMonoMs, posMs, bytes, final}`; `minMs` does not apply at the end of the film |
+| `rebuffer` (0.1.4) | – | §5; `data {applied}`; `bad_state` when not Playing |
 | `audioPlayer` | `state` `playing` / `paused` / `stopped` / `error` | §5 |
 | `offset` | `ms` int −500..500 | §5 |
-| `status` | – | `data`: state, posMs, durationMs, bufferedMs, videoOn, flags, queue {pkts, bytes, ms, eof}, audio {files, bytes}, frames {decoded, shown, dropped, decodeErrors, lastShownMs}, mgvfSeq, offsetMs, decoder, decoderOpen, degradedReason (string or null, 0.1.3), audioPlayer, clock {applied, ignored}, version (0.1.3), caps, codecs, hw |
+| `status` | – | `data`: state, posMs, durationMs, bufferedMs, videoOn, flags, queue {pkts, bytes, ms, eof, capBytes}, audio {files, bytes, storeMs, storeBytes, leadMs}, frames {decoded, shown, dropped, decodeErrors, lastShownMs}, mgvfSeq, offsetMs, decoder, decoderOpen, degradedReason (string or null, 0.1.3), audioPlayer, clock (§5), version (0.1.3), caps, codecs, hw |
 | `quit` | – | stops the session and exits 0 |
 | `selectAudio`, `stats` | – | `not_implemented` |
 
 Events (UI): `hello`; `reply`; `state {state, from, reason, flags}` (one per transition); `flags
 {flags}` (when `videoGated` / `reconnecting` / `degraded` change); `info {durationMs, container,
 video {codec, profile, w, h, fps, decoder:"hw"|"sw", pixfmt}, audio [{index, codec, channels,
-default, selected, lang}], subs []}` (always before any codec refusal); `video {w, h, path,
+default, selected, lang, title?}], subs []}` (`title` since 0.1.5; `subs` is always empty: the player shows no subtitles) (always before any codec refusal); `video {w, h, path,
 matrix:"bt709"|"bt601", range, fill:false}` (at the first frame and on any geometry/colour change);
-`audioFile`; `audioAppend`; `time {posMs, durationMs, bufferedMs}` (≤ 4/s while playing,
+`time {posMs, durationMs, bufferedMs}` (≤ 4/s while playing,
 coalescable); `error {code, retriable, detail?}`; `progress` (0.1.3, below).
+`audioFile` and `audioAppend` are no longer sent (0.1.4). `bufferedMs` is the video lead.
 
 **`progress` event (0.1.3, additive)**: `{ev:"progress", stage, attempt, waitedMs, bytes, percent?}`
 while the session waits, at most one per `--progress-ms` (500 ms, i.e. ≤ 2/s), coalescable (a newer
@@ -478,7 +537,7 @@ one replaces a queued one; `time` events are coalesced separately):
 | `attempt` | int ≥ 1 | HTTP request attempt of the current wait (1 = first try; grows with every retry of an outage) |
 | `waitedMs` | int ≥ 0 | connecting: since `open`; reconnecting: since the outage began; buffering: since Buffering began |
 | `bytes` | int ≥ 0 | body bytes received in this session |
-| `percent` | int 0..99 | buffering only: buffered media / start threshold (`--buffer-ms`) |
+| `percent` | int 0..99 | buffering only: picture and sound buffered / start threshold (`--buffer-ms`) |
 
 A UI built before 0.1.3 ignores it (unknown event). The error that may end the wait is the usual
 `error` event (§4.1 for the `network` detail format). When the container has no duration, `durationMs` is
@@ -496,8 +555,10 @@ exists), `out_of_memory`, `internal`, `bad_media` (detail `container`, `probe`, 
 
 | Buffer | Default cap | Option |
 |---|---|---|
-| Video packet queue | 6000 ms, 16 MiB, 4096 packets (checked before each read, so it can exceed by one packet) | `--vq-max-ms`, `--vq-max-bytes` |
-| Audio files (disk, tmpfs on the car) | 32 MiB total, 60 s per file, deleted 10 s behind | `--audio-max-bytes`, `--audio-chunk-ms` |
+| Video packet queue | 90 s, 64 MiB, 8192 packets (checked before each read, so it can exceed by one packet) | `--vq-max-ms`, `--vq-max-bytes` |
+| … when memory is short | 16 MiB while `MemAvailable` < 600 MB or unreadable (checked at open and every 5 s) | `--low-mem-mb` |
+| AAC store (RAM) | 16 MiB, kept 5 s behind the position | `--audio-max-bytes` |
+| Audio files (tmpfs on the car) | newest two, each no larger than the store | – |
 | AVIO buffer | 64 KiB | – |
 | HTTP buffer | 64 KiB (+16 KiB header cap) | – |
 | Probe | 5 MiB / 3 s | – |
@@ -509,11 +570,25 @@ exists), `out_of_memory`, `internal`, `bad_media` (detail `container`, `probe`, 
 | Sessions (Core) | ≤ 64 live tokens, ≤ 600 s each, purged on every lookup | – |
 | Socket input | one line ≤ 64 KiB per socket | – |
 
-Measured in Docker on the laptop (not the car), over several runs: with a 107 MiB, 30 Mbit/s 720p
-clip, peak RSS 71.3-71.8 MiB with the default caps and 59.4-59.9 MiB with a 4 MiB queue cap; the
-queue stayed at 16.1 MiB / 4.1 MiB.
+Measured in Docker on the laptop (not the car), 107 MiB 30 Mbit/s 720p clip, 0.1.4: peak RSS
+120.6 MiB + 0.56 MiB of audio files with the default 64 MiB queue (limit in the test: 320 MiB together),
+72.7 MiB with a 16 MiB cap, 60.6 MiB with 4 MiB. The test does not fill the 16 MiB AAC store.
 
 ## 9. Test results (real output, laptop, Docker linux/amd64)
+
+**0.1.4 final sound code (2026-12-07)**: dev build `integration: pass 61, fail 0 (462.3s)`; `CD_PLAYER_SANITIZE=1`:
+`integration: pass 61, fail 0 (469.8s)`; release build, second run: `integration: pass 61, fail 0 (448.8s)`. The first
+release run failed 42 cases that timed out waiting for their clips; the cause is unknown and it did not repeat.
+
+**0.1.4 finished audio files and clock limits, first round (2026-12-06, exit 0)**: dev build ctest 7/7, `integration: pass
+59, fail 0 (437.7s)`; `CD_PLAYER_SANITIZE=1`: 7/7, `integration: pass 59, fail 0 (441.4s)`. New tests, with printed values:
+`frozen_clock_never_holds_picture` (the same MediaPlayer time with a fresh `monoMs` every 500 ms: film
+10.02 s in 10.02 s, about 300 frames, no step back; video on and off, with and without `fileId`);
+`slow_and_wild_clock` (MediaPlayer at half speed holds the film 1.41 s in total; jumps of ±5 s move nothing);
+`cut_is_complete_and_starts_at_position`, `consecutive_cuts_join`, `cut_after_seek_between_keyframes`,
+`cut_errors`, `cut_stale_when_the_state_changes` (shim with a slow `write`), `slow_link_soft_start_and_rebuffer_rules`
+(Playing 8.0 s after Buffering began), `audio_short_or_with_a_hole_never_sticks`,
+`audio_store_cap_never_stops_the_picture`, `low_memory_cap`, `seek_cut_stop_stress`. Nothing here ran on a car.
 
 **0.1.3 review fixes (2026-12-06, exit 0)**: dev build ctest 7/7, `integration: pass 47, fail 0
 (243.4s)`; `CD_PLAYER_SANITIZE=1`: 7/7, `integration: pass 47, fail 0 (244.7s)`. The release build was
@@ -614,19 +689,19 @@ seq mod 3, file size), first-frame pixel check, ~30 fps, `time` events, pause st
 clock, seek while paused shows the target frame and moves the position, relative seek, play to
 Ended, final audio event, ADTS validity (sync, lengths, 48 kHz stereo, duration), audio restart at
 the seek point, stop releases the MGVF/media/source fds and removes the session dir; autoplay +
-rotation every 3 s; BT.601 SD and 1080p → 1280x720 cap; HEVC, H.264 10-bit, AC-3 refusals (codes,
+a chain of cut files that covers the film to its end; BT.601 SD and 1080p → 1280x720 cap; HEVC, H.264 10-bit, AC-3 refusals (codes,
 details, `info` first, no audio written); garbage → `bad_media`, missing → `source_gone`, mid-file
 damage plays on; HTTP Range playback with moov at the end (tail range), backward seek = new range,
 host-only logs; HTTP 401 / wrong password / 404 / https; drop + outage → reconnect flags → Ended;
 server down → `network` after the retry budget; bounded queue and RSS; suspend / resume / suspend
 timeout; client loss → paused + video off, then stopped; `clock` re-anchor above 120 ms only.
 Added after the review: video on mid-play (current frame, no Buffering, audio untouched; paused
-video off/on; after the last keyframe); audio files deleted 10 s behind the position (clock jump,
-deleted and kept files asserted); short 206 responses (server caps each range at 512 KiB); 1080p
+video off/on; after the last keyframe); the AAC store trimmed 5 s behind the position,
+newest two files kept; short 206 responses (server caps each range at 512 KiB); 1080p
 full range through the scaler (header, event and pixels); hung DNS (test-only LD_PRELOAD shim
 `fake_slow_dns`) does not block `stop` or a new `open`; strict option parsing (exit 2); a
-world-readable pre-existing frame file is refused; an audio file that cannot be created fails the
-session with `internal` / `audio_file`. Added for 0.1.0: `ctl_sessions` (Core socket strict
+world-readable pre-existing frame file is refused; a missing session or media
+dir and a full tmpfs are `audioCut` errors while the film goes on. Added for 0.1.0: `ctl_sessions` (Core socket strict
 hello, `session.open` field checks incl. userinfo and bad `auth`, single use, expiry, revoke,
 `bad_session`, `open {url}` refused, Basic credentials from the session reach the server, caps in
 hello/status); `ctl_peer_uid_is_checked`; `mpegts_playback`; `msdk_hardware_path_fake` (FAKE MSDK:
@@ -653,8 +728,7 @@ lease DNS path (§4.1: lease file readable by uid 3942, UDP to the lease's serve
 
 Gaps:
 
-1. No RAM ring cache; no `MemAvailable` < 600 MB fetch pause (the queue and audio caps are the
-   only memory bounds); no redirects; no chunked bodies; no keep-alive; no TLS (`https://` refused:
+1. No RAM ring cache; no redirects; no chunked bodies; no keep-alive; no TLS (`https://` refused:
    Core must hand out `http://` TorrServer URLs).
 2. HTTP read stalls are not distinguished from slow servers beyond the 15 s timeout; a 200 without
    `Content-Length` that closes early is taken as the end of the file (§4.1). An abandoned DNS
@@ -663,11 +737,12 @@ Gaps:
    libavformat `interrupt_callback`); a libavcodec or MSDK call in progress (one frame) is not
    interruptible. Not proven for every FFmpeg code path.
 4. Video resync after `video {on:true}` mid-play (and after a hardware fallback) re-reads up to one
-   GOP + the queue window from the source and decodes up to one GOP without showing. Video on in
+   GOP + the queue window (up to 90 s or 64 MiB since 0.1.4) from the source; a user seek also drops
+   the whole queue. The resync decodes up to one GOP without showing. Video on in
    `Ended` shows nothing.
-5. Audio: `Playing` does not wait for `audioPlayer: playing`; no Buffering on audio-file lead < 3 s;
+5. Audio: `Playing` does not wait for `audioPlayer: playing`;
    `selectAudio`, `stats` not implemented; no ID3/iTunes tags in the ADTS files; non-AAC audio is
-   refused (ADR-0004); MediaPlayer reading a growing file is an assumption from media-client.
+   refused (ADR-0004). That MediaPlayer plays a finished cut file to its end is **unverified on car**.
 6. Seek: no `seek_slow` cap for MKV without Cues; an in-flight network retry delays a seek until it
    ends (abort is only checked for `stop`).
 7. MSDK: system-memory surfaces only (no video-memory / VA surface path, so one NV12 → I420 copy

@@ -18,7 +18,8 @@ function searchScreen(app) {
     const m = { query: '', kind: 'multi', status: 'idle', items: [], page: 0, totalPages: 0, error: null, cancel: null };
     const scr = { id: 'search', section: 'search', initialFocus: 'search:field' };
 
-    function run(page) {
+    /** toResults: from the field or the history, the knob goes on with the first result. */
+    function run(page, toResults) {
         if (page > kit.MAX_GRID_PAGES) return Promise.resolve();
         if (!m.query) { m.status = 'idle'; U.refreshSoon(app, scr); return Promise.resolve(); }
         if (m.cancel) m.cancel.cancel('new search');
@@ -31,7 +32,9 @@ function searchScreen(app) {
             if (seq !== m.seq) return;
             m.items = page === 1 ? r.items.slice() : m.items.concat(r.items);
             m.page = r.page; m.totalPages = r.totalPages; m.status = 'ok';
-            U.refreshSoon(app, scr);
+            if (!toResults || app.host.topScreen() !== scr) { U.refreshSoon(app, scr); return; }
+            app.host.refresh(scr);
+            if (app.host.focus.currentKey === 'search:field') app.host.focus.focus('search:c0', 'results');
         }, e => {
             if (seq !== m.seq || (e && e.code === 'canceled')) return;
             m.status = 'error'; m.error = e;
@@ -47,7 +50,7 @@ function searchScreen(app) {
             h.unshift(q);
             if (h.length > MAX_HISTORY) h.length = MAX_HISTORY;
         }
-        return run(1);
+        return run(1, true);
     }
     scr.setQuery = setQuery;
     scr.model = m;
@@ -63,7 +66,7 @@ function searchScreen(app) {
     scr.build = function (ctx) {
         const t = ctx.theme;
         const pg = kit.page(ctx, 'search:page', { gap: t.space(2) });
-        const field = ui.Button({ key: 'search:field', variant: 'secondary', radius: t.radius.md, justify: 'start', padding: [0, t.space(3)], onPress: openKeyboard }, t);
+        const field = ui.Button({ key: 'search:field', autofocus: true, variant: 'secondary', radius: t.radius.md, justify: 'start', padding: [0, t.space(3)], onPress: openKeyboard }, t);
         field.add(ui.Text({ key: 'search:field:text', text: m.query || app.t('search.field'), style: t.type.body, color: m.query ? t.colors.text : t.colors.textDim, width: kit.mainWidth(ctx) - t.space(16) }));
         pg.add(field);
         if (app.drive.restricted()) pg.add(ui.Text({ key: 'search:moving', text: app.t('toast.moving'), style: t.type.secondary, color: t.colors.warning }));
@@ -93,7 +96,7 @@ function searchScreen(app) {
             })));
             pg.add(grid);
             if (m.page >= kit.MAX_GRID_PAGES && m.page < m.totalPages) pg.add(kit.para(ctx, 'search:limit', app.t('browse.limit', { n: m.items.length })));
-            else if (m.page < m.totalPages) pg.add(ui.Button({ key: 'search:more', label: app.t('browse.loadMore'), variant: 'secondary', alignSelf: 'center', onPress: guard(() => run(m.page + 1)) }, t));
+            else if (m.page < m.totalPages) pg.add(ui.Row({ key: 'search:moreRow', justify: 'center', focusScope: 'more' }).add(ui.Button({ key: 'search:more', label: app.t('browse.loadMore'), variant: 'secondary', onPress: guard(() => run(m.page + 1)) }, t)));
         }
         return kit.frame(ctx, 'search', pg);
     };

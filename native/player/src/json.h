@@ -35,6 +35,9 @@ typedef struct {
     size_t sused;
 } cd_jobj;
 
+/* Length of one strict UTF-8 sequence at p < end (no overlongs, no surrogates, <= U+10FFFF), or 0. */
+size_t cd_utf8_len(const unsigned char *p, const unsigned char *end);
+
 /* Parses exactly one JSON object (surrounding whitespace allowed). Returns 0 or -1 with *err set
  * to a static reason ("syntax", "depth", "utf8", "too_many_members", "key_too_long",
  * "duplicate_key", "too_long", "nul_in_string"). */

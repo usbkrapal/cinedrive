@@ -128,7 +128,7 @@ describe('player: `expired` on «Повторить» (Core restarted)', () => {
         assert.ok(fn(), what + ': top ' + h.top().id + ', ' + (h.find('src:status') ? h.find('src:status').props.text : ''));
     }
     [true, false].forEach(parked => {
-        it('the same item is searched and played from the current position, ' + (parked ? 'parked: plays' : 'moving in «Пауза»: no sound, no picture'), async function () {
+        it('the release is gone: its sources open, nothing starts; the one picked goes on from here, ' + (parked ? 'parked: plays' : 'moving in «Пауза»: no sound, no picture'), async function () {
             this.timeout && this.timeout(20000);
             const h = await startHarness({});
             try {
@@ -136,14 +136,17 @@ describe('player: `expired` on «Повторить» (Core restarted)', () => {
                 const oldPicker = h.top(), depth = h.host.nav.depth;
                 const t = await playing(h, null, expiredOnce);
                 oldFails(t.c); await h.settle();
-                if (!parked) { h.gate.set(false); await h.settle(); }
                 h.press('pl:retry');
-                await until(h, () => t.c.opens.length === 2, 'a new session was opened');
-                const p = h.top();
-                assert.strictEqual(p.id, 'player');
-                assert.notStrictEqual(p, t.p);
+                await until(h, () => h.top().id === 'sources' && h.top().model.status === 'done' && h.top().model.byId.size, 'the sources');
                 assert.strictEqual(h.host.nav.entryOf(oldPicker), null, 'the expired list left the stack');
-                assert.strictEqual(h.host.nav.depth, depth + 1);
+                assert.strictEqual(h.host.nav.depth, depth);
+                h.clk.advance(5000); await h.settle();
+                assert.deepStrictEqual([t.prepares.length, t.c.opens.length, h.top().id], [1, 1, 'sources'], 'nothing starts by itself');
+                assert.ok(!h.find('src:manual'));
+                if (!parked) { h.gate.set(false); await h.settle(); }
+                h.top().play(Array.from(h.top().model.byId.values())[0]);
+                await until(h, () => t.c.opens.length === 2, 'a new session was opened');
+                assert.strictEqual(h.top().id, 'player');
                 assert.notStrictEqual(t.prepares[1].sourceId, 'FIXTURE');
                 assert.deepStrictEqual(t.prepares[1].item, MOVIE);
                 assert.strictEqual(t.prepares[1].startMs, 1234567);
@@ -161,6 +164,18 @@ describe('player: `expired` on «Повторить» (Core restarted)', () => {
                 await h.settle();
             } finally { await h.stop(); }
         });
+    });
+    it('in motion looking for sources is locked: the error stays, after the stop «Повторить» leads to them', async () => {
+        const h = await startHarness({});
+        try {
+            const t = await playing(h, null, () => Promise.reject(Object.assign(new Error('expired'), { code: 'expired' })));
+            oldFails(t.c); h.gate.set(false); await h.settle();
+            h.press('pl:retry'); await h.settle();
+            assert.deepStrictEqual([h.top(), t.p.model.error.code], [t.p, 'expired']);
+            h.gate.set(true); await h.settle();
+            h.press('pl:retry'); await h.settle();
+            assert.strictEqual(h.top().id, 'sources');
+        } finally { await h.stop(); }
     });
     it('the user left meanwhile: a late `expired` opens nothing', async () => {
         const h = await startHarness({});

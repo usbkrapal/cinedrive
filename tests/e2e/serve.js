@@ -11,8 +11,7 @@
 //                  the emulator starts in the first-run wizard
 //     --write-env   writes CINEDRIVE_CORE_SOCK=... / CINEDRIVE_PLAYER_SOCK=... lines there
 //   then:  env $(cat FILE) node dev/emu.js --no-open
-// TMDB is official-host-only and has no UI field for its base, so tmdb.apiBase/imageBase always point at
-// the HTTPS MOCK (test-only, as in tests/e2e/run.js).
+// Core's TMDB requests go to the HTTPS MOCK through dev/tmdb_mock_preload.js (ADR-0031, e2e_stack.js).
 const fs = require('fs'), os = require('os'), path = require('path');
 const { connectCore } = require('../../packages/core_api/core_client');
 const { startServers, KEYS } = require('./fake_e2e_servers');
@@ -36,10 +35,10 @@ async function main() {
     const o = parseArgs(process.argv.slice(2));
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cd-e2e-serve-'));
     const servers = await startServers({ dir: dir, mediaFile: o.media });
-    const stack = await startStack({ dir: dir, certFile: servers.certFile, tmdbKey: KEYS.tmdb, shmDir: path.resolve(__dirname, '..', '..', '.dev', 'shm') });
+    const stack = await startStack({ dir: dir, certFile: servers.certFile, tmdbOrigin: servers.tmdbOrigin, tmdbKey: KEYS.tmdb, shmDir: path.resolve(__dirname, '..', '..', '.dev', 'shm') });
     const admin = await connectCore({ path: stack.paths.core, version: 'e2e-serve' });
     const M = servers.mocks;
-    const values = { 'tmdb.apiBase': servers.tmdbApiBase, 'tmdb.imageBase': servers.tmdbImageBase };
+    const values = {};
     if (o.configure) {
         Object.assign(values, {
             'ui.language': 'ru',
@@ -51,7 +50,7 @@ async function main() {
             torrservers: [{ entryId: 'ts-fixture', name: 'FIXTURE TorrServer', url: M.torrserver.origin, user: KEYS.tsUser, password: KEYS.tsPass, primary: true }]
         });
     }
-    await admin.call('settings.set', { values: values });
+    if (o.configure) await admin.call('settings.set', { values: values });
     admin.close();
     const env = 'CINEDRIVE_CORE_SOCK=' + stack.paths.core + '\nCINEDRIVE_PLAYER_SOCK=' + stack.paths.player + '\n';
     if (o.envFile) fs.writeFileSync(o.envFile, env);

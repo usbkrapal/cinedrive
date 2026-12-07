@@ -44,7 +44,7 @@
 3. **Placement**: the whole screen from `READY` (1920x720 on ID7) at scale 1. Content goes in the safe
    area: `X_READY`'s app area when given, else the screen minus the HMI back column (x 0..84,
    ARCHITECTURE §6.6). Outside it the frame is see-through (`CLEAR 0`) and touch is claimed for the safe
-   area only. With an `X_READY` app area that keeps the HMI's status strip and back arrow free. The
+   area only (exception: the player's full-screen film, ADR-0030). With an `X_READY` app area that keeps the HMI's status strip and back arrow free. The
    fallback safe area (x 84.., y 0..720) keeps only the back column free: it covers the status strip.
    That a layer surface's transparent pixels show the HMI through on the car is INFERRED from the
    renderer's layer mode and the emulator, not verified on a car.

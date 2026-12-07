@@ -5,6 +5,7 @@
 const { homeScreen } = require('./screen_home');
 const { browseScreen } = require('./screen_browse');
 const { searchScreen } = require('./screen_search');
+const { filterScreen } = require('./screen_filter');
 const { detailsScreen, personScreen } = require('./screen_details');
 const { sourcesScreen, filesScreen } = require('./screen_sources');
 const { playerScreen } = require('./screen_player');
@@ -21,6 +22,7 @@ function createScreens(app) {
         /** A rail section (opened over Home). */
         section(id) {
             if (id === 'search') return searchScreen(app);
+            if (id === 'filter') return filterScreen(app);
             if (id === 'library') return libraryScreen(app);
             if (id === 'settings') return settingsScreen(app, {});
             return browseScreen(app, id);

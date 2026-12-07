@@ -58,10 +58,16 @@ class NavStack {
         if (!top) return;
         try {
             this.mount(top, 'pop');
-            this.focus.restore(top.focus);
-            top.focus = null;
+            this._refocus(top);
             if (top.screen.onShow) top.screen.onShow();
         } catch (e) { /* the previous screen failing too: the caller still gets the first error */ }
+    }
+
+    /** The focus the screen had; one it only got automatically (its wanted node was not built yet): its initial focus. */
+    _refocus(entry) {
+        const f = entry.focus, first = entry.screen.initialFocus;
+        entry.focus = null;
+        this.focus.restore(f && f.auto && first ? Object.assign({}, f, { key: first }) : f);
     }
 
     /** Replaces the whole stack with one screen. */
@@ -80,8 +86,7 @@ class NavStack {
         if (gone.screen.onPop) gone.screen.onPop();
         const top = this.top();
         this.mount(top, 'pop');
-        this.focus.restore(top.focus);
-        top.focus = null;
+        this._refocus(top);
         if (top.screen.onShow) top.screen.onShow();
         return true;
     }

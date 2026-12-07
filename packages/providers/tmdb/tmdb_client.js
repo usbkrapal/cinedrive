@@ -2,28 +2,30 @@
 'use strict';
 // TMDB v3 client (ADR-0008, FEATURE_PARITY §2 and §4).
 // - The user's own credential: a v3 API key (sent as `api_key` query) or a v4 read token (sent as
-//   `Authorization: Bearer`), only to the configured TMDB API origin (official host by default, or the
-//   user's own HTTPS base URL). Cross-origin redirects are refused, so the key never leaves that origin.
+//   `Authorization: Bearer`), only to the official API host over https: there is no option for another
+//   address, every request passes onlyHost() (tmdb_hosts.js, ADR-0031), and redirects to another origin
+//   are refused.
 // - Limiter: about 20 req/s, ≤ 6 concurrent; HTTP 429 → pause all requests (Retry-After or exponential
 //   backoff) and retry up to `maxRetries` times.
 // - `language` on every call; `include_adult=false` and `adult: true` items removed from lists.
 // - Caching is Core's job (TTL ≤ 7 days); this client has none.
 const { createScopedHttp, headerValue } = require('../common/scoped_http');
 const { ProviderError } = require('../common/provider_errors');
-const { normalizeBaseUrl } = require('../common/url_util');
 const { createRateLimiter } = require('../common/rate_limiter');
 const { sleep } = require('../common/cancel');
 const { createImageUrlBuilder } = require('./tmdb_images');
+const { onlyHost, API_HOST, OFFICIAL_API_BASE } = require('./tmdb_hosts');
 
-const OFFICIAL_API_BASE = 'https://api.themoviedb.org/3';
 const TYPES = ['movie', 'tv'];
 // discover/* filters FEATURE_PARITY §4 lists (Lampa call sites), passed through when given.
 const DISCOVER_PARAMS = ['with_genres', 'page', 'with_keywords', 'watch_region', 'with_watch_providers', 'with_companies',
     'with_networks', 'sort_by', 'with_original_language', 'year', 'first_air_date_year', 'vote_average.gte',
-    'release_date.lte', 'with_release_type', 'primary_release_year'];
+    'release_date.lte', 'with_release_type', 'primary_release_year',
+    // section «Фильтр» (API 1.3), all in TMDB's discover reference: the dates per type, the rest for both
+    'primary_release_date.gte', 'primary_release_date.lte', 'first_air_date.gte', 'first_air_date.lte', 'vote_count.gte', 'with_origin_country'];
 
 /**
- * @param {{credential: string, credentialType?: 'v3'|'v4'|'auto', apiBaseUrl?: string, imageBaseUrl?: string,
+ * @param {{credential: string, credentialType?: 'v3'|'v4'|'auto',
  *          language?: string, ratePerSec?: number, maxConcurrent?: number, maxRetries?: number,
  *          timeoutMs?: number, maxBytes?: number, userAgent?: string}} cfg
  * @param {{http: *, log?: Function, limiter?: Object, sleep?: function(number, *): Promise<void>, now?: function(): number}} deps
@@ -34,15 +36,14 @@ function createTmdbClient(cfg, deps) {
     if (!credential) throw new ProviderError('CONFIG', 'TMDB key is not set');
     const kind = c.credentialType === 'v3' || c.credentialType === 'v4' ? c.credentialType
         : /^eyJ[A-Za-z0-9_\-]*\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+$/.test(credential) ? 'v4' : 'v3';
-    const apiBase = c.apiBaseUrl ? normalizeBaseUrl(c.apiBaseUrl, { requireHttps: true, label: 'TMDB API base URL' }) : OFFICIAL_API_BASE;
-    const http = createScopedHttp({ http: deps.http, baseUrl: apiBase,
+    const http = createScopedHttp({ http: onlyHost(deps.http, API_HOST), baseUrl: OFFICIAL_API_BASE,
         auth: kind === 'v4' ? { type: 'bearer', value: credential } : { type: 'query', name: 'api_key', value: credential },
         providerId: 'tmdb', userAgent: c.userAgent || 'CINEDRIVE', timeoutMs: c.timeoutMs || 10000, maxBytes: c.maxBytes, log: deps.log });
     const limiter = deps.limiter || createRateLimiter({ ratePerSec: c.ratePerSec || 20, maxConcurrent: c.maxConcurrent || 6, now: deps.now });
     const wait = deps.sleep || ((ms, signal) => sleep(ms, signal));
     const maxRetries = typeof c.maxRetries === 'number' ? c.maxRetries : 3;
     const language = typeof c.language === 'string' && /^[a-z]{2}(-[A-Z]{2})?$/.test(c.language) ? c.language : 'en-US';
-    const images = createImageUrlBuilder({ imageBaseUrl: c.imageBaseUrl });
+    const images = createImageUrlBuilder();
 
     function retryDelay(res, attempt) {
         const raw = res ? headerValue(res.headers, 'retry-after') : null;
@@ -52,7 +53,7 @@ function createTmdbClient(cfg, deps) {
     }
 
     /**
-     * GET {apiBase}{path} with language, through the limiter, with 429 retries.
+     * GET {OFFICIAL_API_BASE}{path} with language, through the limiter, with 429 retries.
      * @param {string} path @param {Object} [query] @param {{signal?: *, language?: string}} [opts]
      */
     async function get(path, query, opts) {
@@ -98,7 +99,7 @@ function createTmdbClient(cfg, deps) {
 
     const api = {
         kind: kind,
-        apiBase: apiBase,
+        apiBase: OFFICIAL_API_BASE,
         images: images,
         /** Cheap call for settings validation (ADR-0008); also feeds the image size lists. */
         configuration: async function (opts) {

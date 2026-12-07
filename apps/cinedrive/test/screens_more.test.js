@@ -117,7 +117,7 @@ describe('Home rows', () => {
             const st = h.top().model.rowState.trending_week;
             assert.strictEqual(st.status, 'ok');
             assert.strictEqual(st.offline, true);
-            assert.strictEqual(st.items.length, before > 20 ? 20 : before);
+            assert.strictEqual(st.items.length, before, 'also the pages loaded after the first');
             f.restore();
         } finally { await h.stop(); }
     });

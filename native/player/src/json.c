@@ -44,8 +44,7 @@ static size_t put_utf8(char *out, unsigned cp)
     return 4;
 }
 
-/* Length of one strict UTF-8 sequence at p (no overlongs, no surrogates, <= U+10FFFF), or 0. */
-static size_t utf8_len(const unsigned char *p, const unsigned char *end)
+size_t cd_utf8_len(const unsigned char *p, const unsigned char *end)
 {
     unsigned c = p[0];
     if (c < 0x80) return 1;
@@ -133,7 +132,7 @@ static long parse_string(jp *j, char *out, size_t outcap, const char *toolong)
             }
             add = put_utf8(tmp, cp);
         } else {
-            add = utf8_len(j->p, j->end);
+            add = cd_utf8_len(j->p, j->end);
             if (!add) return fail(j, "utf8");
             memcpy(tmp, j->p, add);
             j->p += add;
@@ -335,7 +334,7 @@ void cd_jw_append_quoted(cd_jw *w, const char *val)
         else if (c == '\\') { cd_jw_append(w, "\\\\"); p++; }
         else if (c < 0x20 || c == 0x7F) { snprintf(tmp, sizeof tmp, "\\u%04x", c); cd_jw_append(w, tmp); p++; }
         else {
-            size_t n = utf8_len(p, end);
+            size_t n = cd_utf8_len(p, end);
             if (!n) { cd_jw_append(w, "?"); p++; continue; }
             memcpy(tmp, p, n);
             tmp[n] = '\0';

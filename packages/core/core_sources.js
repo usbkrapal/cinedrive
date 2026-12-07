@@ -17,6 +17,7 @@ const { preference } = require('../providers/common/merge_results');
 const { createCancelSource } = require('../networking/cancel_token');
 const { ipcError } = require('../ipc/ipc_server');
 const E = require('../selection/selection_engine');
+const { langCode } = require('../providers/common/lang_codes');
 const api = require('../core_api/schemas');
 const { networkKind } = require('./core_errors');
 const logSilent = require('../log/log').silent;
@@ -49,11 +50,34 @@ function viewOf(r, sid, entryId, providerName, verdict, rank) {
     if (typeof r.audioChannels === 'number' && r.audioChannels >= 0 && r.audioChannels <= 32) v.audioChannels = r.audioChannels;
     v.languages = (r.languages || []).slice(0, 16).map(x => text(x, 16)).filter(Boolean);
     v.voices = (r.voices || []).slice(0, 16).map(x => text(x, 128)).filter(Boolean);
+    if (r.dub) {
+        v.dub = { langs: r.dub.langs.slice(0, 8), kinds: r.dub.kinds.slice(), original: r.dub.original };
+        if (r.dub.studio) v.dub.studio = text(r.dub.studio, 64);
+    }
     v.season = (r.season || []).filter(n => Number.isInteger(n) && n >= 0 && n <= 1000).slice(0, 64);
     if (r.episode) v.episode = text(r.episode, 32);
     v.verdict = verdict;
     v.rank = rank;
     return v;
+}
+
+const said = d => !!d && (d.langs.length > 0 || d.kinds.length > 0 || d.original);
+const withDub = (r, d) => (d === r.dub ? r : Object.assign({}, r, { dub: d }));
+/** The dubbing a result states: the other copy's of the same torrent when this one says nothing. */
+function statedDub(r, other) { return said(r.dub) || !other || !said(other.dub) ? r.dub : other.dub; }
+/**
+ * The stated dubbing seen with TMDB's original language (a two-letter code or null): original sound is in that language,
+ * and sound in that language is the original (ENG of an English film). A Russian film whose release names no language
+ * and no translation has its own, Russian sound: such releases hardly ever say so. No other language is assumed.
+ */
+function knownDub(d, originalLang) {
+    if (!d || !originalLang) return d;
+    const ru = originalLang === 'ru', quiet = ru && !d.langs.length && !d.kinds.length, has = d.langs.indexOf(originalLang) >= 0;
+    if (!quiet && !d.original && (!has || (d.langs[0] === originalLang && d.kinds.length))) return d;
+    let langs = has ? d.langs.slice() : ru ? ['ru'].concat(d.langs) : d.langs.concat(originalLang);
+    // «Немецкий + оригинал»: without a translation the original comes after the other language (Russian, Ukrainian stay first)
+    if (!d.kinds.length && ['ru', 'uk'].indexOf(langs[0]) < 0) langs = langs.filter(l => l !== originalLang).concat(originalLang);
+    return Object.assign({}, d, { langs: langs, original: true });
 }
 
 function createSources(opts) {
@@ -139,16 +163,20 @@ function createSources(opts) {
                 const prev = records.get(sid);
                 // same torrent seen twice: keep the copy with the better link (magnet over a torrent
                 // URL, then the provider priority), then the one with more seeders
-                let keep = r, kp = e.p;     // the kept copy and the parser it came from (shown as its provider)
+                let keep = r, other = null, kp = e.p;     // the kept copy and the parser it came from (shown as its provider)
                 if (prev && seen.has(r.sourceId)) {
+                    other = prev.result;
                     const p = preference(prev.result, r);
                     if (p < 0 || (p === 0 && (prev.result.seeders || 0) > (r.seeders || 0))) {
                         keep = prev.result;
+                        other = r;
                         kp = (byEntry[prev.entryId] && byEntry[prev.entryId].p) || e.p;
                     }
                 }
-                const verdict = E.evaluate(keep, ectx);
-                const view = viewOf(keep, sid, kp.entryId, kp.name || kp.type, verdict, E.rankOf(verdict, keep, m));
+                keep = withDub(keep, statedDub(keep, other));          // remembered as stated: a third copy may say more
+                const judged = withDub(keep, knownDub(keep.dub, langCode(info.originalLanguage)));
+                const verdict = E.evaluate(judged, ectx);
+                const view = viewOf(judged, sid, kp.entryId, kp.name || kp.type, verdict, E.rankOf(verdict, judged, m));
                 if (!seen.has(r.sourceId)) { seen.set(r.sourceId, sid); total++; }
                 remember(sid, { result: keep, view: view, media: media, want: want, entryId: kp.entryId });
                 batch.delete(sid);
@@ -206,4 +234,4 @@ function createSources(opts) {
     };
 }
 
-module.exports = { createSources: createSources, viewOf: viewOf, extId: extId };
+module.exports = { createSources: createSources, viewOf: viewOf, extId: extId, statedDub: statedDub, knownDub: knownDub };

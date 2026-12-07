@@ -84,6 +84,17 @@ describe('report.preview arguments and the readable body', () => {
         assert.ok(api.validateArgs('report.preview', a).ok);
         assert.ok(api.fitsLine({ id: 1, cmd: 'report.preview', args: a }), 'the request fits the 64 KiB line');
     });
+    it('the film sound\'s facts are the last UI lines, within 80 lines and the byte share; a broken source costs nothing', () => {
+        const log = []; for (let i = 0; i < 80; i++) log.push('10:00:' + i + ' I line');
+        const uiLog = { tail: n => log.slice(-n) }, snd = []; for (let i = 0; i < 25; i++) snd.push('snd a-' + i + ' rot len=86000 reply=OK end=rotated');
+        const facts = snd.concat('sound: state=playing opens=25 clock ok=9 file=0 state=0 route=playing');
+        const a = R.previewArgs(fakeApp({ uiLog: uiLog, soundStats: { summaryLines: () => facts } }), {});
+        assert.strictEqual(a.uiLog.length, 80);
+        assert.deepStrictEqual(a.uiLog.slice(-26), facts);
+        assert.strictEqual(a.uiLog[53], log[79]);
+        assert.ok(api.validateArgs('report.preview', a).ok);
+        assert.strictEqual(R.previewArgs(fakeApp({ uiLog: uiLog, soundStats: { summaryLines() { throw new Error('x'); } } }), {}).uiLog.length, 80);
+    });
     it('shows every key and value of the body as lines', () => {
         const body = { schema: 1, error: { code: 'x', cause: null }, logs: { core: ['a', 'b'], ui: [] }, list: [{ k: 1 }] };
         const lines = R.readableLines(JSON.stringify(body)).map(l => '  '.repeat(l.depth) + l.text);

@@ -57,6 +57,23 @@ int cd_adts_is_framed(const uint8_t *buf, size_t len)
     return len >= CD_ADTS_HDR && buf[0] == 0xFF && (buf[1] & 0xF6) == 0xF0;
 }
 
+int64_t cd_aac_packet_us(const cd_aac_cfg *c, int framed, const uint8_t *buf, size_t len)
+{
+    static const int rates[13] = { 96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350 };
+    int64_t us = 0;
+    if (!framed) return c->sf_index >= 0 && c->sf_index < 13 ? INT64_C(1024000000) / rates[c->sf_index] : 0;
+    while (cd_adts_is_framed(buf, len)) {
+        size_t fl = (size_t)(buf[3] & 3) << 11 | (size_t)buf[4] << 3 | buf[5] >> 5;
+        int sfi = buf[2] >> 2 & 15;
+        if (fl < CD_ADTS_HDR || sfi > 12) break;
+        us += INT64_C(1024000000) * ((buf[6] & 3) + 1) / rates[sfi];
+        if (fl >= len) break;
+        buf += fl;
+        len -= fl;
+    }
+    return us;
+}
+
 int cd_adts_header(uint8_t o[CD_ADTS_HDR], const cd_aac_cfg *c, size_t payload_len)
 {
     size_t fl = payload_len + CD_ADTS_HDR;

@@ -11,6 +11,11 @@
 // Text, Image, Video, Button, FocusRing.
 // The focus ring goes round the focused node, or round its child named by props.ringKey (a poster card
 // rings only its poster, not the caption under it: TASKS U-18).
+// For content over a picture (the player): halo / focusHalo [[px, colour], ...] draws the node's box grown by px under
+// it (focusHalo instead while focused); a text's edge [[px, colour], ...] draws eight dark copies px away
+// on a circle under the glyphs, one GLYPHS op per entry. litWith: the node follows the focus of the button around it
+// (focusBackground, focusHalo, a text's focusColor). ringGrow: the ring's box is that many px larger on each side (the
+// renderer draws the ring inside its box). scene.quiet: focus stays where it is but is not drawn.
 const { OpWriter } = require('./op_writer');
 const layout = require('./layout');
 
@@ -55,6 +60,23 @@ class Node {
         this.markLayoutDirty();
         return this;
     }
+    /** Inserts nodes before a child (null: at the end). */
+    insert(nodes, before) {
+        const i = before ? this.children.indexOf(before) : -1;
+        nodes.forEach(c => { c.parent = this; if (this.scene) this.scene._attach(c); });
+        this.children.splice.apply(this.children, [i < 0 ? this.children.length : i, 0].concat(nodes));
+        this.markLayoutDirty();
+        return this;
+    }
+    remove(node) {
+        const i = this.children.indexOf(node);
+        if (i < 0) return this;
+        this.children.splice(i, 1);
+        node.parent = null;
+        if (this.scene) this.scene._detach(node);
+        this.markLayoutDirty();
+        return this;
+    }
     removeAll() {
         this.children.forEach(c => { c.parent = null; if (this.scene) this.scene._detach(c); });
         this.children = [];
@@ -86,14 +108,21 @@ class Node {
     /** Depth-first, paint order. */
     walk(fn) { fn(this); this.children.forEach(c => c.walk(fn)); }
 
+    /** Drawn as focused: itself, or with litWith the button around it. */
+    isLit() {
+        if (!this.scene || this.scene.quiet) return false;
+        const n = this.props.litWith ? this.closest(p => !!p.props.focusable) : this;
+        return !!n && n.focused;
+    }
     /** Records this node's own drawing (not its children). */
     paintSelf(w, ctx) {
-        const p = this.props, f = this.frame, t = ctx.theme;
-        const bg = this.focused && p.focusBackground ? p.focusBackground : this.pressed && p.pressBackground ? p.pressBackground : p.background;
-        const r = p.radius || 0;
+        const p = this.props, f = this.frame, t = ctx.theme, lit = this.isLit();
+        const bg = lit && p.focusBackground ? p.focusBackground : this.pressed && p.pressBackground ? p.pressBackground : p.background;
+        const r = p.radius || 0, halo = lit && p.focusHalo ? p.focusHalo : p.halo;
+        if (halo) halo.forEach(h => w.rrect(f.x - h[0], f.y - h[0], f.w + 2 * h[0], f.h + 2 * h[0], r + h[0], h[1]));
         if (p.gradient) w.card(f.x, f.y, f.w, f.h, r, p.gradient);
         else if (bg) { if (r) w.rrect(f.x, f.y, f.w, f.h, r, bg); else w.rect(f.x, f.y, f.w, f.h, bg); }
-        if (p.border && p.border.width) w.rstroke(f.x + p.border.width / 2, f.y + p.border.width / 2, f.w - p.border.width, f.h - p.border.width, Math.max(0, r - p.border.width / 2), p.border.width, p.border.color || (t && t.colors.outline));
+        if (p.border && p.border.width && !(lit && p.focusHalo)) w.rstroke(f.x + p.border.width / 2, f.y + p.border.width / 2, f.w - p.border.width, f.h - p.border.width, Math.max(0, r - p.border.width / 2), p.border.width, p.border.color || (t && t.colors.outline));
     }
 }
 
@@ -103,16 +132,24 @@ class TextNode extends Node {
         super.paintSelf(w, ctx);
         const p = this.props, f = this.frame, st = p.style || ctx.theme.type.body;
         const m = ctx.text.metrics(st), lh = m.lineHeight;
-        const color = p.color || ctx.theme.colors.text;
+        const lit = !!p.focusColor && this.isLit(), color = lit ? p.focusColor : p.color || ctx.theme.colors.text;
         // baseline: the line box centred on ascent + descent
         const base = f.y + (lh - (m.ascent + m.descent)) / 2 + m.ascent;
         (this._lines || []).forEach((line, i) => {
             const lw = ctx.text.measure(line, st);
             const x = p.textAlign === 'center' ? f.x + (f.w - lw) / 2 : p.textAlign === 'right' ? f.x + f.w - lw : f.x;
             const shaped = ctx.text.shape(line, st, Math.round(x), Math.round(base + i * lh));
+            if (p.edge && !lit) p.edge.forEach(e => shaped.runs.forEach((quads, id) => w.glyphs(id, e[1], around(quads, e[0]))));
             shaped.runs.forEach((quads, id) => w.glyphs(id, color, quads));
         });
     }
+}
+
+/** The glyph quads eight times, on a circle d px around their place. */
+function around(quads, d) {
+    const out = [], e = d * Math.SQRT1_2;
+    [[-d, 0], [d, 0], [0, -d], [0, d], [-e, -e], [e, -e], [-e, e], [e, e]].forEach(o => quads.forEach((v, i) => out.push(i % 8 === 0 ? v + o[0] : i % 8 === 1 ? v + o[1] : v)));
+    return out;
 }
 
 /** Pictures can be drawn: a cache exists and the renderer takes native pictures (ctx.pictures !== false). */
@@ -225,6 +262,7 @@ class Scene {
         this.tmp = new OpWriter(1024);
         this.stats = { frames: 0, recorded: 0, layouts: 0, scrolls: 0 };
         this.focusTarget = null;     // set by the focus engine
+        this.quiet = false;          // setQuiet
     }
     _attach(n) { n.walk(c => { c.scene = this; this.byKey.set(c.key, c); c._dirty = true; }); }
     _detach(n) { n.walk(c => { if (this.byKey.get(c.key) === c) this.byKey.delete(c.key); c.scene = null; }); }
@@ -258,10 +296,10 @@ class Scene {
     _placeRing() {
         const t = this.focusTarget, ring = this.ring, fo = this.ctx.theme.focus;
         let rect = null;
-        if (t && t.scene === this && t.isShown()) {
+        if (t && t.scene === this && !this.quiet && t.isShown()) {
             const sub = t.props.ringKey ? this.find(t.props.ringKey) : null;
             const box = sub && sub.isShown() ? sub : t;
-            const f = box.frame, o = fo.offset + fo.width / 2;
+            const f = box.frame, o = t.props.ringGrow || fo.offset + fo.width / 2;
             rect = { x: f.x - o, y: f.y - o, w: f.w + 2 * o, h: f.h + 2 * o, r: (box.props.radius || 0) + o };
         }
         const same = (a, b) => (!a && !b) || (a && b && a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h && a.r === b.r);
@@ -270,9 +308,18 @@ class Scene {
     /** The focus engine moved focus: restyle the two nodes and move the ring. */
     setFocusTarget(node) {
         if (this.focusTarget === node) return;
-        if (this.focusTarget) { this.focusTarget.focused = false; this.focusTarget.markPaintDirty(); }
+        if (this.focusTarget) { this.focusTarget.focused = false; this._restyle(this.focusTarget); }
         this.focusTarget = node;
-        if (node) { node.focused = true; node.markPaintDirty(); }
+        if (node) { node.focused = true; this._restyle(node); }
+        this._placeRing();
+    }
+    /** The button and what inside it follows its focus. */
+    _restyle(node) { node.walk(n => { if (n === node || n.props.litWith) n.markPaintDirty(); }); }
+    /** Focus is kept but not drawn (the player while it is used by touch). */
+    setQuiet(on) {
+        if (this.quiet === !!on) return;
+        this.quiet = !!on;
+        if (this.focusTarget) this._restyle(this.focusTarget);
         this._placeRing();
     }
     _record(node) {

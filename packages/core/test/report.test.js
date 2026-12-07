@@ -175,6 +175,82 @@ describe('report: redaction', () => {
         // a short login is masked only as a whole word: ordinary words keep their letters
         assert.strictEqual(scrub('login ab, about tab'), 'login [REDACTED], about tab');
     });
+    it('a short login that is part of common words: keys, codes and our own words stay, the credential goes', () => {
+        // FIXTURE logins that are the start, or all, of words in every report; FIXTURE short password
+        ['play', 'player', 'relay', 'set', 'core', 'ui', 'ok', 'done', '17', '206'].forEach(USER => {
+            const PW = 'fk7Qz2', basic = Buffer.from(USER + ':' + PW).toString('base64');
+            const settings = { value: k => ({ 'player.resume': true, 'x.mode': 'done' }[k]), tmdbKey: () => '', parsers: () => [],
+                torrservers: () => [{ url: 'http://play:8090', user: USER, password: PW, primary: true }] };
+            const compose = (core, ui) => composeReport({ reportId: 'fixture0001', kind: 'error', version: '0.1.4', api: '1.2.0', proto: 1, now: 0,
+                error: { code: 'sources.playFailed', cause: 'ETIMEDOUT', screen: 'player', op: 'playback.prepare', title: 'The Player', message: 'player failed' },
+                app: { version: '0.1.4', screen: 'player', park: 'parked', drivingMode: 'videoForPassengers' },
+                diag: { ok: true, settings: { loaded: true, players: 1 }, net: { state: 'ok', clock: '2026-12-06T17:28:30.745Z' }, player: { ctl: 'connected', lastPrepare: { stage: 'done', code: 'ok', stages: [{ name: 'player', ms: 17 }] } } },
+                settingSpecs: { 'player.resume': { type: 'bool' }, 'x.mode': { type: 'enum' } },
+                settings: settings, logLines: core, uiLog: ui, relay: 'configured' });
+            // ordinary lines come out byte for byte, and no key or code anywhere is touched
+            const core = ['{"t":"2026-12-06T17:22:37.391Z","lvl":"INFO","name":"core.relay","msg":"stream proxy relay","method":"GET","status":206,"result":"ok","bytes":17}',
+                '{"t":"2026-12-06T17:22:37.391Z","lvl":"INFO","name":"core.playback","msg":"playback prepare done, player set","code":"ok","stage":"done","player":1,"playMs":206,"preload":"done"}',
+                '{"t":"2026-12-06T17:22:37.391Z","lvl":"INFO","name":"core.settings","msg":"settings changed","keys":["playback.drivingMode","player.resume"]}'];
+            const ui = ['17:25:58 I player: connected (0.1.4)', '17:26:01 I media audio: playFile a-1.aac', '17:26:01 W core: timeout', '17:27:16 I ui: the HMI was touched outside our claims'];
+            const r = compose(core, ui);
+            assert.deepStrictEqual(r.payload.logs, { core: core, ui: ui }, USER);
+            assert.strictEqual(r.body.indexOf('[REDACTED]'), -1, USER + ': ' + r.body);
+            // leaks: user and password in every position where they can be the credential
+            const leaks = ['http://' + USER + ':' + PW + '@nas.fake.invalid/x', 'Authorization: Basic ' + basic, 'raw ' + basic, 'login ' + USER, 'user=' + USER + '&p=1',
+                'password ' + PW, 'tried ' + PW + ', refused', 'x%20' + PW + '%20y', 'a\n' + PW, '//' + USER + ':' + PW + '@h', 'pair<' + USER + ':' + PW + '>', JSON.stringify({ user: USER, p: PW })];
+            const bad = compose(leaks.map(l => JSON.stringify({ t: 'x', lvl: 'WARN', name: 'core', msg: l, note: l, err: { message: l, stack: l } })).concat(leaks), leaks);
+            const left = new RegExp(PW + '|' + basic.replace(/[+=/]/g, '\\$&') + '|(login |user=|//|user\\W+)' + USER + '\\b');
+            bad.payload.logs.core.concat(bad.payload.logs.ui).forEach(l => assert.ok(!left.test(l), USER + ' leaked: ' + l));
+            // a server's free text in an unknown field: the login as a whole word goes, the word it starts stays
+            const note = JSON.parse(compose(['{"t":"x","msg":"m","note":"no account ' + USER + ' here, ' + USER + 'ground"}'], []).payload.logs.core[0]).note;
+            assert.strictEqual(note, 'no account [REDACTED] here, ' + USER + 'ground');
+            checkWithRelay(bad.body);
+        });
+    });
+    it('long secrets are masked everywhere, also inside words and JSON keys; short ones with symbols too; numeric passwords', () => {
+        const settings = { value: () => undefined, tmdbKey: () => '', parsers: () => [{ url: PARSER_URL, apiKey: FAKE_PARSER_KEY }], torrservers: () => [{ url: TS_URL, user: 'p#w!', password: '4815162' }] };
+        const o = {};
+        o['x' + FAKE_PARSER_KEY + 'y'] = 'z' + FAKE_PARSER_KEY;
+        const r = composeReport({ reportId: 'fixture0001', kind: 'manual', version: '0', api: '1', proto: 1, now: 0, settings: settings, diag: { settings: o }, relay: 'none',
+            uiLog: ['sound: state=' + FAKE_PARSER_KEY, 'ap#w!b'], logLines: [JSON.stringify(Object.assign({ code: FAKE_PARSER_KEY, msg: 'm' + FAKE_PARSER_KEY, n: 4815162, note: 'pin 4815162' }, o))] });
+        [FAKE_PARSER_KEY, 'p#w!', '4815162'].forEach(x => assert.strictEqual(r.body.indexOf(x), -1, 'leaked ' + x));
+    });
+    it('error.detail and error.cause that are one word: a short password or a host goes, codes stay', () => {
+        const settings = { value: () => '', parsers: () => [], torrservers: () => [{ url: 'http://fakenas:8090', user: 'fkuser', password: 'fkpw12' }] };
+        const err = e => composeReport({ reportId: 'r', kind: 'error', version: '0', api: '1', proto: 1, now: 0, diag: {}, settings: settings, error: e }).payload.error;
+        const a = err({ code: 'x', message: 'm', detail: 'fkpw12', cause: 'fkpw12' }), b = err({ code: 'x', message: 'down', detail: 'fakenas', cause: 'fakenas' });
+        assert.ok(JSON.stringify([a, b]).indexOf('fkpw12') < 0 && JSON.stringify([a, b]).indexOf('fakenas') < 0, JSON.stringify([a, b]));
+        const c = err({ code: 'network', message: 'm', detail: 'open_timeout', cause: 'ECONNREFUSED' });
+        assert.deepStrictEqual([c.cause, c.message], ['ECONNREFUSED', 'm [open_timeout]']);
+    });
+    it('a one-label host name is masked as a host, not inside our own words and keys', () => {
+        const scrub = scrubber([], ['torrserver', 'torrserver:8090', 'nas']);
+        assert.strictEqual(scrub.strong('torrservers'), 'torrservers');
+        assert.strictEqual(scrub.ui('12:00:00 W nasty torrserver error'), '12:00:00 W nasty torrserver error');
+        assert.strictEqual(scrub('getaddrinfo ENOTFOUND nas'), 'getaddrinfo ENOTFOUND [lan]');
+        assert.strictEqual(scrub.ui('getaddrinfo ENOTFOUND torrserver'), 'getaddrinfo ENOTFOUND [lan]');
+        assert.ok(!/torrserver|nas/.test(scrub('GET http://torrserver:8090/echo then http://nas/x')));
+    });
+    it('the sound summary (last UI lines) survives any short login, the trimming and the relay schema', () => {
+        const head = 'sound: state=playing opens=9 cold=2 rot=7 rotFail=0 stalls=0 recov=0 rebuf=1 holes=0 gapMs last/avg/max=180/190/410 ahead=240/210 clock ok=900 repeat=3 far=0 budget=0 file=1 time=0 state=2 back=120ms events=800 polls=40 route=connected lost=0';
+        const sound = [];
+        for (let k = 0; k < 2; k++) {
+            sound.push(head);
+            for (let i = 1; i <= 12; i++) sound.push('snd a-' + i + ' rot len=86000 lead=86000 size=2064K reply=OK first=180ms gap=210ms total=86016 last=83490/86016 mp=PLAY end=rotated');
+        }
+        const ui = [], core = [];
+        for (let i = 0; i < 54; i++) ui.push('12:00:00 I filler ' + i + ' ' + 'ж'.repeat(300));
+        for (let i = 0; i < 200; i++) core.push('{"t":"x","msg":"filler","note":"' + 'ж'.repeat(250) + '"}');
+        ['rot', 'play', 'ok', '86000', 'state', 'sound', 'cold', 'lead'].forEach(USER => {
+            const r = composeReport({ reportId: 'fixture0001', kind: 'manual', version: '0', api: '1', proto: 1, now: 0, diag: {}, relay: 'none', uiLog: ui.concat(sound), logLines: core,
+                settings: { value: () => undefined, tmdbKey: () => '', parsers: () => [], torrservers: () => [{ url: TS_URL, user: USER, password: '' }] } });
+            assert.strictEqual(r.truncated, true);
+            assert.deepStrictEqual(r.payload.logs.ui.slice(-sound.length), sound, USER);
+            checkWithRelay(r.body);
+        });
+        // a live log line that only starts like the summary is ordinary text
+        assert.strictEqual(scrubber(['fk7Qz2'], []).ui('12:00:00 W sound: refused fk7Qz2'), '12:00:00 W sound: refused [REDACTED]');
+    });
     it('IPv6 addresses (bare, bracketed, with port) and host names marked as hosts are reduced', () => {
         const scrub = scrubber([], ['jackett.fake-home.invalid']);
         // '2001:db8:1::77:8090' is itself a valid address (the port is ambiguous): the whole run goes
@@ -275,7 +351,8 @@ describe('report: preview and send over core.sock', () => {
         assert.deepStrictEqual(doc.status.services.torrservers, [{ primary: true, scheme: 'http', host: 'lan', port: 8090, authSet: true }]);
         assert.strictEqual(doc.status.settings.tmdbKeySource, 'builtin');
         assert.strictEqual(doc.status.options['player.resume'], true);
-        assert.strictEqual(doc.status.options['tmdb.apiBase'], 'default');
+        assert.ok(!('tmdb.apiBase' in doc.status.options) && !('tmdb.imageBase' in doc.status.options));
+        assert.strictEqual(doc.status.options['tmdb.dns'], 'auto');
         assert.ok(!('tmdb.key' in doc.status.options) && !('parsers' in doc.status.options));
         assert.strictEqual(doc.status.reportRelay, 'configured');
         assert.ok(doc.status.storage && typeof doc.status.storage.history === 'number');

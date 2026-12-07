@@ -98,12 +98,12 @@ describe('Core with a built-in key: MOCK TMDB, diag, no key in any log line (ADR
         sink = createMemorySink();
         core = createCore({
             stateDir: path.join(dir, 'state'), socketPath: path.join(dir, 'core.sock'), allowAnyPeer: true, version: '0.1.1-test',
-            http: createNodeHttpAdapter({ map: { 'https://tmdb.fixture.invalid': tmdb.origin } }),
+            http: createNodeHttpAdapter({ map: { 'https://api.themoviedb.org': tmdb.origin } }),
             log: createLogger({ name: 'core', level: 'TRACE', sink: sink }), builtinTmdbKey: KEY
         });
         await core.start();
         c = await connectCore({ path: path.join(dir, 'core.sock'), strict: true });
-        await c.call('settings.set', { values: { 'tmdb.apiBase': 'https://tmdb.fixture.invalid/3', 'tmdb.language': 'en-US' } });
+        await c.call('settings.set', { values: { 'tmdb.language': 'en-US' } });
     });
     after(async () => {
         if (c) c.close();

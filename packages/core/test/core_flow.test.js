@@ -50,7 +50,7 @@ describe('core end to end (mock TMDB/Jackett/TorrServer, fake player-ctl)', () =
         });
         await ctlServer.listen();
         sink = createMemorySink();
-        const http2 = createNodeHttpAdapter({ map: { 'https://tmdb.fixture.invalid': tmdb.origin, 'https://img.fixture.invalid': imgOrigin } });
+        const http2 = createNodeHttpAdapter({ map: { 'https://api.themoviedb.org': tmdb.origin, 'https://image.tmdb.org': imgOrigin } });
         core = createCore({
             stateDir: path.join(dir, 'state'), socketPath: path.join(dir, 'core.sock'), allowAnyPeer: true, http: http2, version: '0.1.0-test',
             playerCtlPath: ctlPath, pollMs: 5, preloadIntervalMs: 5, preloadStallMs: 3000,
@@ -79,7 +79,7 @@ describe('core end to end (mock TMDB/Jackett/TorrServer, fake player-ctl)', () =
 
     it('settings: the user configures TMDB, a parser and a TorrServer; settings.test probes each', async () => {
         await c.call('settings.set', { values: {
-            'tmdb.key': TMDB_KEY, 'tmdb.apiBase': 'https://tmdb.fixture.invalid/3', 'tmdb.imageBase': 'https://img.fixture.invalid/t/p', 'tmdb.language': 'en-US',
+            'tmdb.key': TMDB_KEY, 'tmdb.language': 'en-US',
             parsers: [{ entryId: 'jk1', type: 'jackett', name: 'FIXTURE Jackett', url: jackett.origin, apiKey: JACKETT_KEY, enabled: true, priority: 0 }],
             torrservers: [{ entryId: 'ts1', name: 'FIXTURE TS', url: ts.origin, user: TS_USER, password: TS_PASS, primary: true }]
         } });

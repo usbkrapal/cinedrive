@@ -29,16 +29,22 @@
 // once when session.open fails, when the TorrServer changes, and on close(). The next successful prepare
 // does not end it: the old session may still be reading until the UI opens the new one. It ends
 // RELAY_GRACE_MS after that prepare, or when one more prepare succeeds.
+// 0.1.5, a Core restart during a film: a `ready` reply names the torrent (`release`: infohash, title) and, for a
+// relayed one, this run of Core (`relayRun`). The UI gives `release` + fileIndex back; they stand in for a sourceId
+// this run does not know. Only that torrent is opened, without a preload (the player already plays and buffers itself).
+// It is gone (`expired`) when TorrServer dropped it and it came through a keyed link, or its file list does not come.
 
+const crypto = require('crypto');
 const { createTorrServerClient } = require('../providers/torrserver/torrserver_client');
 const { videoFiles } = require('../providers/torrserver/torrserver_files');
+const { parseEpisode } = require('../providers/common/release_title');
 const { normalizeInfohash } = require('../providers/common/infohash');
 const { Collection } = require('../storage/collection');
 const { connectPlayerCtl, newSessionToken } = require('../player_client/player_ctl_client');
 const { ipcError } = require('../ipc/ipc_server');
 const { toIpcError } = require('./core_errors');
 const { itemKey } = require('./library');
-const { needsKeyedConsent } = require('../selection/selection_engine');
+const { needsKeyedConsent, episodeRange } = require('../selection/selection_engine');
 const { childSource } = require('../providers/common/cancel');
 const { PLAYED_MS } = require('../selection/selection_history');
 const api = require('../core_api/schemas');
@@ -53,6 +59,7 @@ const CTL_CONNECT_MS = 3000;        // connect + hello on player-ctl.sock during
 const CTL_CALL_MS = 5000;           // each player-ctl request during prepare (session.open, revoke)
 const HANDOFF_MS = 14000;           // all player-ctl work after the work budget (Core's 15 s reserve)
 const RELAY_GRACE_MS = SESSION_TTL_MS + 30000;      // the replaced session's relay token; the UI must open the new session within its TTL
+const RESUME_FILES_MS = 40000;      // a release opened again: the wait for its file list
 const TAIL_BYTES = 2 * 1048576;     // mp4 moov-at-end: warm the last 2 MiB
 const TAIL_MS = 20000;
 const TITLE_BYTES = 512;            // session.open title limit in native/player main.c (bytes)
@@ -85,6 +92,7 @@ function createPlayback(opts) {
     const ownership = new Collection({ dir: opts.stateDir, name: 'torrents', schema: 1, budget: 1000, clock: opts.clock, log: log.child('store'), validate: v => !!v && typeof v === 'object' });
     const hashes = new Map();           // sourceId -> infohash
     const lastPrepared = new Map();     // itemKey -> {result, recorded}
+    const runId = crypto.randomBytes(8).toString('hex');
     let ts = null, tsSig = null, ctl = null, ctlState = 'unknown', ctlConnecting = null, caps = { hevc: false }, playerVersion = '';
     let playerHw = null, lastPrepare = null, lastPlayerError = null;
     const tails = new Set();            // in-flight tail prefetches (cancelled on close)
@@ -174,6 +182,12 @@ function createPlayback(opts) {
         return r;
     }
 
+    /** The source, or after a Core restart what the UI still knows of it. */
+    function recordOrRelease(a) {
+        if (!a.release || a.fileIndex === undefined || sources.get(a.sourceId)) return record(a.sourceId);
+        return { resumed: true, result: { uri: { infohash: a.release.infohash } }, media: { tmdbType: a.item.tmdbType, tmdbId: a.item.tmdbId, title: a.release.title } };
+    }
+
     async function ensureTorrent(rec, sid, a, ctx, deadline) {
         const consent = a.consentKeyedLink === true || settings.value('torrserver.keyedLinkConsent') === true;
         if (needsKeyedConsent(rec.result) && !consent) throw ipcError('consent_required', 'keyed_link');
@@ -188,11 +202,17 @@ function createPlayback(opts) {
             ctx.event('playback.progress', ev);
         };
         const opt = { signal: ctx.signal };
+        const waitFiles = (cl, h) => cl.waitForFiles(h, { signal: ctx.signal, intervalMs: opts.pollMs === undefined ? 2000 : opts.pollMs, tries: 45, deadline: deadline, onStatus: s => progress('metadata', s) });
         try {
-            const known = hashes.get(sid);
+            const known = a.release ? a.release.infohash : hashes.get(sid);
             if (known) {
                 const st = await c.get(known, opt);
                 if (st && Array.isArray(st.file_stats) && st.file_stats.length) return { hash: known, st: st, client: c, entry: entry };
+                if (rec.resumed) {
+                    if (!st && a.release.keyed) throw ipcError('expired', 'release');
+                    deadline = Math.min(deadline, Date.now() + (opts.resumeFilesMs || RESUME_FILES_MS));
+                    if (st) return { hash: known, st: await waitFiles(c, known), client: c, entry: entry };       // on the server, not loaded: asking loads it
+                }
             }
             progress('adding');
             const u = rec.result.uri || {};
@@ -200,14 +220,15 @@ function createPlayback(opts) {
                 title: rec.media.title, category: rec.media.tmdbType === 'tv' ? 'tv' : 'movie', allowKeyedTorrentUrl: consent }, opt);
             const hash = normalizeInfohash(added.hash);
             if (!hash) throw ipcError('upstream', 'torrserver');
+            if (a.release && hash !== a.release.infohash) throw ipcError('expired', 'release');       // the tracker replaced it: other files
             hashes.set(sid, hash);
             while (hashes.size > 2000) hashes.delete(hashes.keys().next().value);
             if (Array.isArray(added.file_stats) && added.file_stats.length) return { hash: hash, st: added, client: c, entry: entry };
             progress('metadata', added);
-            const st = await c.waitForFiles(hash, { signal: ctx.signal, intervalMs: opts.pollMs === undefined ? 2000 : opts.pollMs, tries: 45, deadline: deadline, onStatus: s => progress('metadata', s) });
-            return { hash: hash, st: st, client: c, entry: entry };
+            return { hash: hash, st: await waitFiles(c, hash), client: c, entry: entry };
         } catch (e) {
             if (e && e.ipcCode) throw e;
+            if (rec.resumed && e && (e.code === 'NOT_FOUND' || (e.code === 'TIMEOUT' && /metadata/.test(String(e.message))))) throw ipcError('expired', 'release');
             if (e && e.code === 'TIMEOUT') throw ipcError('timeout', 'torrent metadata');
             throw toIpcError(e, 'torrserver:' + entry.entryId);
         }
@@ -231,15 +252,23 @@ function createPlayback(opts) {
     }
     const publicFile = f => { const o = Object.assign({}, f); delete o.path; return o; };
 
-    /** The one file to play, or null when the user must choose. */
-    function suggest(files, item) {
+    /**
+     * The one file to play, or null when the user must choose. A single video whose name says another episode is not
+     * suggested (the next episode must not repeat the last one), unless the release title names the wanted one.
+     * @param {string} [titleEpisode] SourceResult.episode
+     */
+    function suggest(files, item, titleEpisode) {
         const vids = files.filter(f => f.isVideo && !SAMPLE.test(f.path));
         if (!vids.length) return null;
         if (item && item.episode !== undefined) {
             let m = vids.filter(f => f.episode === item.episode && f.season === (item.season === undefined ? 1 : item.season));
-            if (m.length !== 1) m = vids.filter(f => f.episode === item.episode);
+            // the number alone counts only while the files do not tell seasons apart: S02E09 is not S01E09
+            if (m.length !== 1 && vids.every(f => f.season === vids[0].season)) m = vids.filter(f => f.episode === item.episode);
             if (m.length === 1) return m[0];
             if (vids.length > 1) return null;
+            const t = episodeRange(titleEpisode), f = episodeRange(parseEpisode(String(vids[0].path).split('/').pop()));
+            const named = t && t[0] === item.episode && t[1] === item.episode, double = f && item.episode >= f[0] && item.episode <= f[1];
+            if (vids[0].episode > 0 && !named && !double) return null;
         }
         if (vids.length === 1) return vids[0];
         if (!item || item.episode === undefined) {
@@ -257,7 +286,7 @@ function createPlayback(opts) {
         const list = fileList(t.st, rec.media.tmdbType === 'tv');
         const out = { sourceId: a.sourceId, files: list.map(publicFile) };
         const item = rec.want && rec.want.episode !== undefined ? { tmdbType: 'tv', tmdbId: rec.media.tmdbId, season: rec.want.season, episode: rec.want.episode } : null;
-        const s = suggest(list, item);
+        const s = suggest(list, item, rec.result.episode);
         if (s) out.suggested = s.fileIndex;
         return out;
     }
@@ -295,7 +324,7 @@ function createPlayback(opts) {
     }
 
     async function prepareTimed(a, ctx, tr) {
-        const rec = record(a.sourceId);
+        const rec = recordOrRelease(a);
         if (a.item.tmdbType !== rec.media.tmdbType || a.item.tmdbId !== rec.media.tmdbId) throw ipcError('bad_args', 'item: does not match the source');
         const deadline = budget();
         const t = await ensureTorrent(rec, a.sourceId, a, ctx, deadline);
@@ -309,13 +338,13 @@ function createPlayback(opts) {
             if (!file) throw ipcError('not_found', 'fileIndex');
             if (!file.isVideo) throw ipcError('no_video', 'fileIndex');
         } else {
-            file = suggest(list, a.item);
+            file = suggest(list, a.item, rec.result.episode);
             if (!file) return { status: 'choose_file', files: list.map(publicFile) };
         }
         tr.stage = 'preload';
-        tr.tail = prefetchTail(t, file, ctx.signal);
+        tr.tail = rec.resumed ? null : prefetchTail(t, file, ctx.signal);
         // Preload (bounded). A stall or error here does not stop playback: the player buffers too.
-        try {
+        if (!rec.resumed) try {
             await t.client.preload(t.hash, file.fileIndex, {
                 signal: ctx.signal, fileName: file.path, stallMs: opts.preloadStallMs || 15000, intervalMs: opts.preloadIntervalMs, deadline: deadline,
                 onProgress: p => {
@@ -399,10 +428,13 @@ function createPlayback(opts) {
         rotateRelay(proxied ? proxied.token : null);
         tr.mark('open');
         tr.stage = 'done';
-        lastPrepared.set(itemKey(a.item), { result: rec.result, recorded: false });
+        lastPrepared.set(itemKey(a.item), { result: rec.result, recorded: rec.resumed === true });
         while (lastPrepared.size > 50) lastPrepared.delete(lastPrepared.keys().next().value);
         log.info('playback session opened', { sourceId: a.sourceId, fileIndex: file.fileIndex });          // never the URL or the token
-        return { status: 'ready', session: session, expiresInMs: SESSION_TTL_MS, startMs: startMs, file: publicFile(file) };
+        const out = { status: 'ready', session: session, expiresInMs: SESSION_TTL_MS, startMs: startMs, file: publicFile(file), release: { infohash: t.hash, title: text(rec.media.title, 512) || 'CINEDRIVE' } };
+        if (rec.resumed ? a.release.keyed : needsKeyedConsent(rec.result)) out.release.keyed = true;
+        if (proxied) out.relayRun = runId;
+        return out;
     }
 
     /** Closes the current ctl connection (or `which` if it is the current one) so the next call reconnects. */
@@ -457,7 +489,7 @@ function createPlayback(opts) {
             endAllRelays();
             if (ctl) { try { ctl.close(); } catch (e) { /* ignore */ } } ctl = null;
         },
-        files: files, prepare: prepare,
+        files: files, prepare: prepare, runId: runId,
         onProgressSaved: (item, posMs) => {
             const lp = lastPrepared.get(itemKey(item));
             if (!lp || lp.recorded || posMs < PLAYED_MS || !history) return;

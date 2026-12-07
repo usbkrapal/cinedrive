@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 'use strict';
 // Contract tests: TMDB client against the MOCK TMDB server (FIXTURE data). The client requires an HTTPS
-// base, so the test transport maps the fake origin https://tmdb.fixture.invalid to the loopback mock.
+// host, so the test transport maps https://api.themoviedb.org to the loopback mock.
 const assert = require('assert');
 const { describe, it, before, after } = require('../../../test/run');
 const { startMock } = require('../../../tests/contract/mock_servers');
@@ -12,7 +12,7 @@ const { createCancelSource } = require('../common/cancel');
 
 const KEY = 'FIXTURE-tmdb-v3-key';
 const TOKEN = 'eyJGSVhUVVJFIn0.FIXTUREpayload.fakeSignature';
-const FAKE = 'https://tmdb.fixture.invalid';
+const FAKE = 'https://api.themoviedb.org';
 
 function rejects(p, code) {
     return p.then(() => { throw new Error('expected rejection ' + code); }, e => { assert.strictEqual(e.code, code, e.message); return e; });
@@ -28,14 +28,14 @@ describe('contract: TMDB client', () => {
         const map = {};
         map[FAKE] = mock.origin;
         map['https://other.fixture.invalid'] = other.origin;
-        return createTmdbClient(Object.assign({ credential: KEY, apiBaseUrl: FAKE + '/3', language: 'ru-RU' }, extra || {}),
+        return createTmdbClient(Object.assign({ credential: KEY, language: 'ru-RU' }, extra || {}),
             Object.assign({ http: createNodeHttpAdapter({ map: map }), log: (l, m, f) => lines.push(l + ' ' + m + ' ' + JSON.stringify(f)), sleep: () => Promise.resolve() }, deps || {}));
     };
 
-    it('needs a user key; defaults to the official API host; custom bases must be HTTPS', () => {
+    it('needs a user key; defaults to the official API host; an address option is ignored', () => {
         assert.throws(() => createTmdbClient({ credential: '' }, { http: createNodeHttpAdapter() }), e => e.code === 'CONFIG');
         assert.strictEqual(createTmdbClient({ credential: KEY }, { http: createNodeHttpAdapter() }).apiBase, OFFICIAL_API_BASE);
-        assert.throws(() => createTmdbClient({ credential: KEY, apiBaseUrl: 'http://127.0.0.1:1/3' }, { http: createNodeHttpAdapter() }), e => e.code === 'CONFIG');
+        assert.strictEqual(createTmdbClient({ credential: KEY, apiBaseUrl: 'https://evil.fixture.invalid/3' }, { http: createNodeHttpAdapter() }).apiBase, OFFICIAL_API_BASE);
     });
 
     it('v3 key goes in api_key, with language; no Authorization header', () => {
@@ -196,8 +196,41 @@ describe('contract: TMDB client', () => {
         });
     });
 
-    it('image URLs: user image base must be HTTPS', () => {
-        assert.strictEqual(createImageUrlBuilder({ imageBaseUrl: 'https://img.fixture.invalid/t/p/' }).url('/a.jpg', 'still', 300), 'https://img.fixture.invalid/t/p/w300/a.jpg');
-        assert.throws(() => createImageUrlBuilder({ imageBaseUrl: 'http://img.fixture.invalid' }), e => e.code === 'CONFIG');
+    it('image URLs: an image base option is ignored (ADR-0031)', () => {
+        assert.strictEqual(createImageUrlBuilder({ imageBaseUrl: 'https://img.fixture.invalid/t/p/' }).url('/a.jpg', 'still', 300), 'https://image.tmdb.org/t/p/w300/a.jpg');
+    });
+
+    it('redirects of every kind to another host, port or to http are refused and nothing is sent there', async () => {
+        for (const to of ['https://other.fixture.invalid/3/configuration', 'http://api.themoviedb.org/3/configuration', 'https://api.themoviedb.org:8443/3/configuration',
+            'https://api.themoviedb.org@other.fixture.invalid/3/', '//other.fixture.invalid/3/', 'https://image.tmdb.org/3/']) {
+            other.reset();
+            mock.override({ match: /\/configuration$/, status: 307, redirect: to, times: 1 });
+            const e = await make().configuration().then(() => null, x => x);
+            assert.ok(e && (e.code === 'REDIRECT' || e.code === 'HTTP'), to + ' ' + (e && e.code));
+            assert.strictEqual(other.requests.length, 0, to);
+            mock.clearOverrides();
+        }
+    });
+});
+
+describe('TMDB transport lock (tmdb_hosts.js, ADR-0031)', () => {
+    const { onlyHost, API_HOST, IMAGE_HOST } = require('../tmdb/tmdb_hosts');
+    it('only https://<exact host>:443 passes; anything else is refused before the transport', async () => {
+        const sent = [];
+        const h = onlyHost({ request: o => { sent.push(o); return Promise.resolve({ status: 200, headers: {}, body: Buffer.alloc(0) }); } }, API_HOST);
+        for (const u of ['http://api.themoviedb.org/3/x', 'https://api.themoviedb.org.evil.invalid/3/x', 'https://evil.invalid/api.themoviedb.org', 'https://api.themoviedb.org:444/3/x',
+            'https://u:p@api.themoviedb.org/3/x', 'https://api.themoviedb.org@evil.invalid/', 'https://www.themoviedb.org/3/x', 'https://image.tmdb.org/3/x', 'https://127.0.0.1/3/x', 'https://api.themoviedb.org./3/x', '', undefined]) {
+            const e = await h.request({ url: u }).then(() => null, x => x);
+            assert.ok(e && e.code === 'EHTTP', String(u));
+        }
+        assert.strictEqual(sent.length, 0);
+        await h.request({ url: 'https://api.themoviedb.org/3/x', followRedirects: true, ca: 'FIXTURE', agent: {}, lookup: () => {}, rejectUnauthorized: false });
+        assert.deepStrictEqual(sent, [{ followRedirects: false, url: 'https://api.themoviedb.org/3/x' }]);
+        assert.throws(() => onlyHost({}, 'evil.invalid'), TypeError);
+        assert.ok(onlyHost({}, IMAGE_HOST));
+    });
+    it('an answer whose final URL is another host is refused', async () => {
+        const h = onlyHost({ request: () => Promise.resolve({ status: 200, url: 'https://evil.invalid/' }) }, API_HOST);
+        assert.strictEqual((await h.request({ url: 'https://api.themoviedb.org/3/x' }).then(() => ({}), x => x)).code, 'EHTTP');
     });
 });

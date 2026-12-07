@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 'use strict';
 // FAKE helpers for packages/platform tests: a manual clock and a FAKE kit-style signal source
-// (watch/proxy/call/on/onAvailable/hasNative) with a scriptable AudioManager and MediaPlayer.
+// (watch/onAvailable/hasNative), and the emulated AudioManager + MediaPlayer for the sound tests.
 // All ids and names are synthetic test values.
+
+const { createEmuMediaPlayer } = require('../emu_media_player');
 
 /** Manual clock: now(), setInterval/clearInterval/setTimeout/clearTimeout, advance(ms). */
 function fakeClock(start) {
@@ -64,72 +66,10 @@ function fakeSignals(opts) {
 }
 
 /**
- * FAKE SOME/IP with an AudioManager (CommandControl) and a MediaPlayer. State is in `car`;
- * calls are recorded in `car.calls` as 'method' or 'method:arg'.
+ * The emulated AudioManager + MediaPlayer (emu_media_player.js) as the kit's signals. State is in `car`;
+ * calls are recorded in `car.calls` as 'method' or 'method:arg'. Files are 60 s long unless opts.lengthOf.
  */
-function fakeSomeip(opts) {
-    opts = opts || {};
-    const car = {
-        sources: opts.sources || [{ sourceID: 901, name: 'OAPGenericMedia' }, { sourceID: 902, name: 'FAKE_Tuner' }],
-        sinks: opts.sinks || [{ sinkID: 1024, name: 'MediaSink_Front' }],
-        connections: opts.connections || [],
-        nextConn: 50,
-        calls: [],
-        connectReply: opts.connectReply || null,
-        connectedAfter: opts.connectedAfter || 0,   // getListMainConnections calls until CS_CONNECTED
-        listCalls: 0,
-        time: { elapsed: 0, total: 1 },
-        timeListeners: [],
-        available: opts.available !== false,
-        mpAvailable: opts.mpAvailable !== false
-    };
-    const am = { kind: 'am' }, mp = { kind: 'mp', getValue: (f) => { car.calls.push('getValue:' + f); return Promise.resolve(f === 'currentItemTime' ? car.time : null); } };
-    const s = {
-        car: car,
-        hasNative: () => false,
-        proxy(iface, inst) {
-            if (iface === 'org.genivi.am.commandinterface.CommandControl' && inst === '1') return Promise.resolve(am);
-            if (iface === 'de.bmw.infotainment.entertainment.mediaplayer.MediaPlayer' && inst === 'OapGenericMedia') return Promise.resolve(mp);
-            return Promise.reject(new Error('FAKE: no ' + iface));
-        },
-        onAvailable(px, fn) {
-            const a = px === am ? car.available : car.mpAvailable;
-            if (px === am) car.amAvail = fn; else car.mpAvail = fn;
-            if (a) fn(true);
-            return Promise.resolve();
-        },
-        on(px, name, fn) { if (px === mp && name === 'currentItemTime') car.timeListeners.push(fn); return Promise.resolve(); },
-        call(px, method, params) {
-            car.calls.push(method + (params && params.button ? ':' + params.button + '/' + params.action : params && params.path ? ':' + params.path : params && params.newTimeElapsed !== undefined ? ':' + params.newTimeElapsed : params && params.mainConnectionID ? ':' + params.mainConnectionID : ''));
-            if (px === am) {
-                if (method === 'getListMainSources') return Promise.resolve({ listMainSources: car.sources });
-                if (method === 'getListMainSinks') return Promise.resolve({ listMainSinks: car.sinks });
-                if (method === 'getListMainConnections') {
-                    car.listCalls++;
-                    return Promise.resolve({ listConnections: car.connections.map(c => Object.assign({}, c, { connectionState: c.connectionState || (car.listCalls > car.connectedAfter ? 'CS_CONNECTED' : 'CS_CONNECTING') })) });
-                }
-                if (method === 'connect') {
-                    if (car.connectReply) return Promise.resolve(car.connectReply);
-                    const id = car.nextConn++;
-                    car.connections.push({ mainConnectionID: id, sourceID: params.sourceID, sinkID: params.sinkID });
-                    return Promise.resolve({ mainConnectionID: id, amError: 'E_OK' });
-                }
-                if (method === 'disconnect') {
-                    const n = car.connections.length;
-                    car.connections = car.connections.filter(c => c.mainConnectionID !== params.mainConnectionID);
-                    return Promise.resolve({ amError: n === car.connections.length ? 'E_NON_EXISTENT' : 'E_OK' });
-                }
-            }
-            if (px === mp) {
-                if (method === 'playFile') { car.time = { elapsed: 0, total: 1 }; return Promise.resolve({}); }
-                if (method === 'setTime' || method === 'sendButtonEvent') return Promise.resolve({});
-            }
-            return Promise.reject(new Error('FAKE: unknown method ' + method));
-        },
-        tick(elapsed, total) { car.time = { elapsed: elapsed, total: total }; car.timeListeners.forEach(fn => fn(car.time)); }
-    };
-    return s;
-}
+function fakeSomeip(opts) { return createEmuMediaPlayer(Object.assign({ lengthOf: () => 60000 }, opts || {})); }
 
 const flush = () => new Promise(r => setImmediate(r));
 async function flushAll(n) { for (let i = 0; i < (n || 5); i++) await flush(); }

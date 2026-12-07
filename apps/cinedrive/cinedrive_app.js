@@ -29,10 +29,11 @@ const kit = require('./screen_kit');
 const { createScreens } = require('./screens');
 const { withCleared, save: saveSettings } = require('./settings_model');
 const { createUiLog } = require('./ui_log');
+const { createFullScreen } = require('./full_screen');
 
 // Fallback only: the running version is the manifest's (ctx.spec.version, app.json). Kept equal to app.json
 // by apps/cinedrive/test/app.test.js, so a release bump changes package.json, app.json and this together.
-const APP_VERSION = '0.1.3';
+const APP_VERSION = '0.1.5';
 const MAIN = 'MAIN';
 const FRONT_CCU = 'de.bmw.infotainment.controlelements.FrontCCU';
 const SETTINGS = 'SETTINGS';            // the kit's settings screen (tracked by the kit when the app has settings)
@@ -63,7 +64,7 @@ function unconfigured(values) {
 
 /**
  * @param {object} ctx the kit's ctx (ui, settings, log, spec, signals)
- * @param {{RenderClient: Function}} kitObjs
+ * @param {{RenderClient: Function, process?: Object}} kitObjs process: the real one, only from main.js
  * @param {{link?: object, timers?: object, now?: function(): number, env?: object, core?: object,
  *   connectCore?: Function, connectPlayer?: Function, gate?: object, readFile?: Function}} [opts]
  *   tests: a fake link, fake timers, a connected core client, a fake park gate
@@ -101,7 +102,7 @@ function start(ctx, kitObjs, opts) {
     app.rowCache = new Map();      // rowId -> last good page (offline display)
     app.lang = 'ru';
     app.t = strings.translator('ru');
-    app.fmt = { time: strings.formatTime, size: strings.formatSize };
+    app.fmt = { time: strings.formatTime, size: bytes => strings.formatSize(bytes, app.lang) };
     app.pendingCount = 0;
     app.VIDEO_ID = VIDEO_ID;
     const waiters = [];
@@ -130,6 +131,7 @@ function start(ctx, kitObjs, opts) {
     app.host = host;
     app.images = images;
     app.link = link;
+    app.full = createFullScreen(app);     // «Видео на весь экран» (ADR-0030)
     app.idle = () => new Promise(resolve => {
         const check = () => {
             if (app.pendingCount || app.pics.inflight) {
@@ -249,17 +251,22 @@ function start(ctx, kitObjs, opts) {
     };
     app.openSection = id => {
         const top = host.nav.top();
-        if (top && top.screen.section === id) return;
+        const toContent = () => { const s = host.topScreen(); host.focus.toContent(s && s.initialFocus); host.invalidate(); };
+        if (top && top.screen.section === id) {            // the section on screen once more: to its top
+            if (top.root) top.root.walk(n => { if (n.kind === 'scroll' && n.props.direction === 'y' && n.key !== 'rail') { n.state.touched = true; ui.scrollBy(n, -n.state.scroll); } });
+            host.invalidate();
+            return;
+        }
         // a screen opened from that section (Details from Фильмы): back to the section screen, keeping its state
         const es = host.nav.entries;
         for (let i = es.length - 1; i >= 0; i--) {
             if (!es[i].screen.section) continue;
-            if (es[i].screen.section === id) { while (host.nav.depth > i + 1) host.nav.pop(); host.invalidate(); return; }
+            if (es[i].screen.section === id) { while (host.nav.depth > i + 1) host.nav.pop(); toContent(); return; }
             break;
         }
         while (host.nav.depth > 1) host.nav.pop();
         if (id !== 'home') host.push(screens.section(id));
-        host.invalidate();
+        toContent();
     };
     // «Сообщить разработчику» (ADR-0028): the preview screen; never while moving
     app.openReport = a => {
@@ -317,6 +324,7 @@ function start(ctx, kitObjs, opts) {
         const values = fromCore(withCleared(ev.values, ev.keys));       // a changed key missing from values is null now
         Object.keys(values).forEach(k => { app.settings[k] = values[k]; });
         if (values['ui.language']) app.setLanguage(values['ui.language']);
+        if ((ev.keys || []).indexOf('tmdb.dns') >= 0) app.pics.resetBackoff();      // pictures that failed are asked again
         app.drive.update(values);
         flushOff();
         app.emit('settings', app.settings, ev.keys || []);
@@ -336,6 +344,14 @@ function start(ctx, kitObjs, opts) {
         app.listeners('drive').forEach(fn => { try { fn(d, parked); } catch (e) { log.error('drive listener: ' + (e && e.stack || e)); } });
         app.refreshTop();
     });
+
+    // MainApp ends the app: the kit exits 200 ms after 'shutdown'. The MediaPlayer holds up to 90 s of film sound
+    // and does not need us to play it, so PAUSE and disconnect leave now.
+    const soundOff = () => { try { if (app.mediaAudio && app.mediaAudio.shutdown) app.mediaAudio.shutdown(); } catch (e) { log.warn('sound off: ' + (e && e.message || e)); } };
+    if (ctx.app && ctx.app.on) ctx.app.on('shutdown', soundOff);
+    // SIGTERM without 'shutdown': the same, then the signal does what it always did. Nothing helps against SIGKILL.
+    const proc = kitObjs && kitObjs.process;
+    if (proc) proc.once('SIGTERM', () => { soundOff(); timers.setTimeout(() => proc.kill(proc.pid, 'SIGTERM'), app.mediaAudio ? 150 : 0); });
 
     host.attach();
     host.push(screens.home());

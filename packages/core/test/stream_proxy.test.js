@@ -10,6 +10,8 @@ const { makeFakeCert } = require('../../networking/test/fake_tls');
 const { createLogger, createMemorySink } = require('../../log/log');
 const { createStreamProxy } = require('../stream_proxy');
 
+/** Monotonic ms: a VM's wall clock may step back (Docker on the laptop: about 127 ms every 10 s). */
+const monoMs = () => { const t = process.hrtime(); return t[0] * 1000 + t[1] / 1e6; };
 const AUTH = 'Basic ' + Buffer.from('fixture-user:FIXTURE-fake-password').toString('base64');
 const SIZE = 1048576 + 333;
 const MEDIA = Buffer.alloc(SIZE);
@@ -120,11 +122,11 @@ function rawConn(port, text) {
 }
 
 function waitFor(cond, ms) {
-    const end = Date.now() + (ms || 3000);
+    const end = monoMs() + (ms || 3000);
     return new Promise((resolve, reject) => {
         (function poll() {
             if (cond()) { resolve(); return; }
-            if (Date.now() > end) { reject(new Error('condition not met in time')); return; }
+            if (monoMs() > end) { reject(new Error('condition not met in time')); return; }
             setTimeout(poll, 20);
         })();
     });
@@ -225,10 +227,10 @@ describe('core/stream_proxy: https TorrServer relayed to the http-only player', 
 
     it('slow upstream headers are waited for (headerTimeoutMs)', async () => {
         const r = await reg('/slow?ms=1500');
-        const t0 = Date.now();
+        const t0 = monoMs();
         const res = await get(r.url, { headers: { range: 'bytes=0-' } });
         assert.strictEqual(res.status, 206);
-        assert.ok(Date.now() - t0 >= 1400);
+        assert.ok(monoMs() - t0 >= 1400);
         assert.strictEqual(res.body.length, SIZE);
     });
 

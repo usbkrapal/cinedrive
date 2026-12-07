@@ -5,6 +5,7 @@
 const ui = require('../../packages/ui');
 const kit = require('./screen_kit');
 const U = require('./screen_util');
+const SM = require('./settings_model');
 
 /** TMDB key line (ADR-0026): built-in / stored by an earlier install / none in this build; a damaged
  *  key file (tmdbKeyError) is named as such, not as "no key". */
@@ -61,6 +62,8 @@ function netLines(app, s, opts) {
         let d = n.dnsSource === 'lease' ? app.t('diag.names.lease', { n: n.dnsServers || 0 }) : app.t('diag.names.system');
         if (n.lease === true && n.leaseUpdated) d += ' · ' + app.t('diag.lease', { v: app.t('diag.leaseUpdated', { v: leaseText(n.leaseUpdated) }) });
         else if (n.lease != null) d += ' · ' + app.t('diag.lease', { v: app.t(n.lease ? 'common.yes' : 'common.no') });
+        // 1.3: TMDB names asked elsewhere (the switch «Другой DNS для TMDB»), or why that failed
+        if (n.tmdbDns && n.tmdbDns.mode === 'quad9' && SM.dnsText(app, n.tmdbDns)) d += ' · TMDB: ' + SM.dnsText(app, n.tmdbDns).replace(/^DNS: /, '');
         out.push(d);
     }
     if (n.dnsError && cause(n.dnsError.cause)) out.push(app.t('diag.dnsError', { c: cause(n.dnsError.cause), time: stamp(n.dnsError.at) }));
@@ -104,6 +107,7 @@ function netTestText(app, r) {
     if (!d.ok && !h.ok && !h.ms && !h.cause) parts.push(app.t('diag.netSkipped'));
     else parts.push(h.ok ? app.t('diag.netHttps', { r: ok, status: h.status || '', ms: h.ms || 0 }).replace(/ {2,}/g, ' ')
         : app.t('diag.netHttpsFail', { r: fail, c: cause(h.cause) || (h.status ? 'HTTP ' + h.status : ''), ms: h.ms || 0 }).replace(/ {2,}/g, ' ') + (h.tls ? ' TLS' : ''));
+    if (cause(d.quad9Cause)) parts.push(app.t('dns.quad9Fail', { c: d.quad9Cause }));
     let s = parts.join(' · ');
     if (r.clockSuspect === true) s += ' · ' + app.t('net.clock');
     else if (!d.ok && d.source !== 'literal') s += ' · ' + app.t('net.dnsHint');
@@ -140,7 +144,7 @@ function diagScreen(app) {
         out.push(['diag.ui', app.t('diag.park') + ': ' + (app.drive.parked() ? 'parked' : 'moving/unknown') + ' (' + app.drive.reason() + ') · video ' + d.video + ' · audio ' + d.audio + ' · ' + d.reason, 0]);
         const s = m.s.data;
         if (s) {
-            out.push(['diag.ui', app.t('diag.player') + ': player-ctl ' + s.player.ctl, 0]);
+            out.push(['diag.ui', app.t('diag.player') + ': player-ctl ' + s.player.ctl + ' · full screen ' + app.full.state(), 0]);
             if (s.runtime) out.push(['diag.system', app.t('diag.runtime', { node: String(s.runtime.node).slice(0, 32), openssl: String(s.runtime.openssl).slice(0, 32) }), 0]);
             out.push(['diag.core', s.version + ' · proto ' + s.proto + ' · api ' + s.api + ' · ' + s.platform + ' · up ' + s.uptimeS + ' s', 1]);
             out.push(['diag.core', 'settings ' + (s.settings.loaded ? 'ok' : 'error ' + (s.settings.error || '')) + ' · tmdb key ' + keySource(s.settings) + ' · parsers ' + s.settings.parsers + ' · torrservers ' + s.settings.torrservers, 1]);

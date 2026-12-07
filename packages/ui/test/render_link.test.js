@@ -99,9 +99,13 @@ describe('RenderLink on the kit RenderClient (fake renderer socket)', () => {
         const { RenderClient } = require(KIT_RENDERD);
         const RenderLink = createRenderLinkClass(RenderClient);
         link = new RenderLink('cinedrive', quiet, { socket: sockPath });
+        let errors = 0;
+        link.on('renderError', () => errors++);
         link.on('ready', screen => {
             try {
                 assert.deepStrictEqual(screen, { w: 1920, h: 720 });
+                link._data(Buffer.from([103, 0, 0, 0, 4, 0, 0, 0, 70, 65, 75, 69]));        // ERROR "FAKE"
+                assert.strictEqual(errors, 1, 'ERROR is reported');
                 assert.strictEqual(link.native, true);
                 assert.deepStrictEqual(link.xready.appArea, { x: 108, y: 82, w: 1790, h: 638 });
                 link.place({ x: 0, y: 0, w: 1920, h: 720, scale: 1, ox: 0, oy: 0 });

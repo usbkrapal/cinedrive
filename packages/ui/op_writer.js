@@ -5,7 +5,7 @@
 // op 18 is the native/iterio picture form `x y w h r id` (not the kit recorder's upstream image form).
 // Written from the protocol table (facts), not copied from the kit's record.js.
 
-const OP = Object.freeze({ CLEAR: 1, RECT: 2, GRAD: 3, RRECT: 4, RSTROKE: 5, CARD: 6, LINE: 9, GLYPHS: 11, CLIP: 13, NOCLIP: 14, ALPHA: 16, PICTURE: 18, VIDEO: 19 });
+const OP = Object.freeze({ CLEAR: 1, RECT: 2, GRAD: 3, RRECT: 4, RSTROKE: 5, CARD: 6, ARC: 8, LINE: 9, GLYPHS: 11, CLIP: 13, NOCLIP: 14, QUAD: 15, ALPHA: 16, PICTURE: 18, VIDEO: 19 });
 
 const colorCache = new Map();
 /**
@@ -88,6 +88,19 @@ class OpWriter {
         this._grow(7); this._u(OP.LINE); this._f(xa); this._f(ya); this._f(xb); this._f(yb); this._f(width); this._u(color(c));
         return this;
     }
+    /** Ring sector between radii r0 and r1, degrees clockwise from 12 o'clock, round caps. */
+    arc(cx, cy, r0, r1, a0, a1, c) {
+        this._grow(12); this._u(OP.ARC); this._f(cx); this._f(cy); this._f(r0); this._f(r1); this._f(a0); this._f(a1); this._u(color(c));
+        this._u(1); this._u(0); this._f(0); this._f(0);        // flags: round caps, no colour ramp
+        return this;
+    }
+    /** Convex quad with anti-aliased edges; p: [x0, y0, ... x3, y3]. */
+    quad(p, c) {
+        this._grow(10); this._u(OP.QUAD);
+        for (let i = 0; i < 8; i++) this._f(p[i]);
+        this._u(color(c));
+        return this;
+    }
     /**
      * One GLYPHS run: quads is a flat array of (x y w h u0 v0 u1 v1) per glyph, uv in atlas px.
      * @param {number} atlasId @param {string|number} c @param {number[]} quads
@@ -132,7 +145,7 @@ class OpWriter {
 }
 
 /** Fixed word counts per op (GRAD/CARD/GLYPHS are variable). */
-const FIXED = { 1: 2, 2: 6, 4: 7, 5: 8, 9: 7, 13: 5, 14: 1, 16: 2, 18: 7, 19: 7 };
+const FIXED = { 1: 2, 2: 6, 4: 7, 5: 8, 8: 12, 9: 7, 13: 5, 14: 1, 15: 10, 16: 2, 18: 7, 19: 7 };
 const NAMES = {};
 Object.keys(OP).forEach(k => { NAMES[OP[k]] = k; });
 
@@ -168,6 +181,8 @@ function disassemble(u) {
             break;
         }
         case OP.LINE: a.push(num(f[i + 1]), num(f[i + 2]), num(f[i + 3]), num(f[i + 4]), 'w' + num(f[i + 5]), col(u[i + 6])); break;
+        case OP.ARC: for (let k = 1; k < 7; k++) a.push(num(f[i + k])); a.push(col(u[i + 7])); break;
+        case OP.QUAD: for (let k = 1; k < 9; k++) a.push(num(f[i + k])); a.push(col(u[i + 9])); break;
         case OP.GLYPHS: {
             const k = u[i + 3];
             a.push('atlas=' + u[i + 1], col(u[i + 2]), 'n=' + k);

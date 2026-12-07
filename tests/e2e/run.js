@@ -17,15 +17,15 @@
 // Every step asserts on the app's screens, the op stream, Core answers and the player's state; the
 // report lists each step with ok/FAIL and its evidence. Exit code 0 only when every step passed.
 //
-// One test-only shortcut: TMDB is official-host-only and the UI has no field for its base URL, so the
-// run points `tmdb.apiBase` / `tmdb.imageBase` at the HTTPS MOCK through Core's settings.set before the UI
-// starts (Core validates them as for any user). Everything else goes through the UI.
+// One test-only shortcut: Core asks TMDB only at its official hosts (ADR-0031), so Core is started with
+// dev/tmdb_mock_preload.js, which sends those requests to the HTTPS MOCK. Everything else goes through the UI.
 const fs = require('fs'), os = require('os'), path = require('path'), assert = require('assert');
 const ui = require('../../packages/ui');
 const app = require('../../apps/cinedrive/cinedrive_app');
 const { FakeLink, fakeClock } = require('../../packages/ui/test/fake_link');
 const { connectCore } = require('../../packages/core_api/core_client');
 const driveLock = require('../../packages/platform/drive_lock');
+const { createEmuMediaAudio } = require('../../packages/platform/media_audio_emu');
 const mgvf = require('../../dev/mgvf/mgvf');
 const yuv = require('../../dev/mgvf/yuv');
 const { encodePng } = require('../../packages/ui/png_codec');
@@ -72,12 +72,14 @@ function kitCtx(warns) {
 }
 
 /** The REAL app on a FAKE link; helpers to drive it like a user (press = focus + activate). */
-function startUi(env, gate) {
+function startUi(env, gate, mediaDir) {
     const warns = [], clk = fakeClock(), link = new FakeLink({});
     // keep only the newest frame: a long run would otherwise hold thousands of frames
     const sendFrame = link.sendFrame.bind(link);
     link.sendFrame = function (w) { link.sent = link.sent.filter(m => m.type !== 'frame'); return sendFrame(w); };
     const platform = { name: 'e2e', createDriveLock: lo => driveLock.create(lo) };
+    // the real player makes sound files: the real adapter plays them on the EMULATED MediaPlayer (real timers)
+    if (mediaDir) platform.createMediaAudio = () => createEmuMediaAudio({ mediaDir: mediaDir });
     const r = app.start(kitCtx(warns), {}, { link: link, timers: clk.timers, now: clk.now, env: env, gate: gate, platform: platform });
     link.becomeReady();
     // count Core calls by name and their error codes (evidence for the report)
@@ -194,14 +196,13 @@ async function main() {
     };
     try {
         servers = await startServers({ dir: dir, mediaFile: o.media, certDir: o.certDir || undefined });
-        stack = await startStack({ dir: dir, certFile: servers.certFile, tmdbKey: KEYS.tmdb, playerBin: o.playerBin || undefined, nodeBin: o.nodeBin || undefined });
+        stack = await startStack({ dir: dir, certFile: servers.certFile, tmdbOrigin: servers.tmdbOrigin, tmdbKey: KEYS.tmdb, playerBin: o.playerBin || undefined, nodeBin: o.nodeBin || undefined });
         console.log('# player: ' + stack.kind + (o.playerBin ? ' (' + o.playerBin + ')' : ' (dev/fake_player.js)') + ', core: services/cinedrive-core/main.js, node ' + process.version);
         const M = servers.mocks;
         admin = await connectCore({ path: stack.paths.core, version: 'e2e' });
-        await admin.call('settings.set', { values: { 'tmdb.apiBase': servers.tmdbApiBase, 'tmdb.imageBase': servers.tmdbImageBase } });
 
         const gate = fakeGate();
-        u = startUi(stack.env, gate);
+        u = startUi(stack.env, gate, stack.kind === 'real' ? stack.paths.media : null);
 
         await step('first run: the wizard opens (nothing configured)', async () => {
             await u.until(() => u.top() && u.top().id === 'wizard', 10000, 'wizard');
@@ -248,6 +249,21 @@ async function main() {
             return { cards: rows.length, sample: rows.slice(0, 3), images: u.link.sent.filter(m => m.type === 'image').length, glyphRuns: u.text() };
         });
         let openedKey = '';
+        await step('filter: posters without typing; preset «Аниме-сериалы» asks TMDB for Japanese TV animation; the choice is kept in Core', async () => {
+            u.press('rail:filter'); await u.until(() => u.top().id === 'filter' && u.find('flt:c0'), 10000, 'posters of the filter');
+            const found = u.find('flt:count').props.text;
+            u.press('flt:preset:anime');
+            const asked = () => M.tmdb.requests.filter(r => r.path === '/3/discover/tv').pop();
+            await u.until(() => asked() && !u.top().model.searching, 10000, 'the preset is searched for');
+            const q = asked().query;
+            assert.strictEqual(q.with_original_language, 'ja');
+            assert.ok(/(^|,)16(,|$)/.test(q.with_genres), 'with_genres ' + q.with_genres);
+            u.press('rail:home'); await u.until(() => u.top().id === 'home', 5000, 'home');
+            let saved = null;
+            for (let i = 0; i < 50 && (!saved || saved.type !== 'animeSeries'); i++) { await u.settle(1); saved = (await admin.call('settings.get', {})).values['catalog.filter']; }
+            assert.strictEqual(saved && saved.type, 'animeSeries');
+            return { found: found, genres: q.with_genres, saved: saved.type };
+        });
         await step('search: «General» typed on the keyboard, results grid', async () => {
             u.press('rail:search'); await u.until(() => u.top().id === 'search', 5000, 'search');
             u.press('search:field'); await u.settle();
@@ -269,13 +285,11 @@ async function main() {
             await u.until(() => u.find('det:title') && u.find('det:title').props.text, 5000, 'title');
             return { screen: u.top().id, title: u.find('det:title').props.text };
         });
-        await step('sources: «Смотреть», then «Выбрать вручную»: sources through the configured Jackett, with verdicts', async () => {
+        await step('sources: «Смотреть» lists the sources and starts nothing: sources through the configured Jackett, with verdicts', async () => {
             u.press('det:watch');
-            await u.until(() => u.top().id === 'sources' && u.find('src:manual'), 20000, 'sources with «Выбрать вручную»');
-            u.press('src:manual');
             await u.until(() => u.top().id === 'sources' && u.keys(/^src:\d+$/).length > 0, 20000, 'source rows');
             await u.until(() => u.top().model.status === 'done', 20000, 'search done');
-            assert.strictEqual(u.top().id, 'sources', 'autoplay stayed off after «Выбрать вручную»');
+            assert.strictEqual(u.top().id, 'sources', 'nothing starts by itself after «Смотреть»');
             const list = Array.from(u.top().model.byId.values());
             return { sources: list.length, verdicts: list.slice(0, 5).map(s => s.verdict && s.verdict.level), jackettCalls: M.jackett.requests.length };
         });
@@ -298,6 +312,13 @@ async function main() {
                 assert.strictEqual(fi.status, 'frame', 'MGVF frame from the real player');
                 assert.ok(fi.meanY > 16, 'not a black picture');
                 ev.mgvf = fi;
+                // sound: a finished file on the EMULATED MediaPlayer, together with the picture
+                await u.until(() => u.a.soundStats.snapshot().state === 'playing', 10000, 'sound playing');
+                await wait(1500);
+                const st = await (await u.a.player.ensure()).status(), car = u.a.mediaAudio.emu, h = car.heard(), f = car.car.opened[car.car.opened.length - 1];
+                assert.ok(h && f.size === fs.statSync(f.path).size, 'the opened sound file is finished');
+                ev.sound = { opens: car.car.opened.length, lenMs: Math.round(f.lenMs), clock: st.clock, lines: u.a.soundStats.summaryLines() };
+                assert.ok(u.a.soundStats.snapshot().stats.clock.ok > 0, 'the player takes the clock: ' + JSON.stringify(ev.sound));
             }
             return ev;
         });
@@ -308,6 +329,7 @@ async function main() {
             pausedAt = pl.model.posMs;
             await wait(1200); await u.settle();
             assert.ok(Math.abs(pl.model.posMs - pausedAt) < 300, 'position held: ' + pausedAt + ' -> ' + pl.model.posMs);
+            if (u.a.mediaAudio) assert.strictEqual(u.a.mediaAudio.emu.heard(), null, 'no sound while paused');
             return { state: pl.model.state, posMs: pl.model.posMs };
         });
         await step('park gate: resume, then the car «moves» in mode «Пауза»: op 19 gone, paused, message', async () => {

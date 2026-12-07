@@ -5,7 +5,7 @@
 // the app area. Framing: u32 type, u32 length, payload padded to 4 bytes, little endian.
 // Written from the protocol facts (LICENSE_AUDIT class D for kit/renderd), no renderer code copied.
 
-const T = Object.freeze({ ATLAS: 4, FRAME: 7, CLAIM: 9, IMAGE: 10, DROP_IMAGE: 11, FPS: 12, VIDEO: 13, DROP_VIDEO: 14, X_READY: 0x4d520101 });
+const T = Object.freeze({ ATLAS: 4, FRAME: 7, CLAIM: 9, IMAGE: 10, DROP_IMAGE: 11, FPS: 12, VIDEO: 13, DROP_VIDEO: 14, ERROR: 103, X_READY: 0x4d520101 });
 const LIMITS = Object.freeze({ maxMessage: 24 << 20, maxPicture: 1024, maxAtlasSide: 4096, maxClaims: 16 });
 
 /** A framed message: header + payload, padded to 4 bytes. */

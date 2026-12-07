@@ -21,6 +21,10 @@ typedef struct {
 int cd_aac_parse_asc(const uint8_t *asc, size_t len, cd_aac_cfg *out, const char **why);
 /* True when buf starts with an ADTS sync word (packets already framed, e.g. some MKV muxers). */
 int cd_adts_is_framed(const uint8_t *buf, size_t len);
+/* Length of one AAC packet in microseconds: 1024 samples per raw data block at the CORE rate (so it is
+ * right for HE-AAC too). `framed`: the packet is ADTS, its headers say the rate and the blocks; otherwise
+ * one raw frame of cfg. 0 when unknown. */
+int64_t cd_aac_packet_us(const cd_aac_cfg *cfg, int framed, const uint8_t *buf, size_t len);
 /* Writes the 7-byte ADTS header (no CRC) for one raw AAC frame of payload_len bytes. */
 int cd_adts_header(uint8_t out[CD_ADTS_HDR], const cd_aac_cfg *cfg, size_t payload_len);
 

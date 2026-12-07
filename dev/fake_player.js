@@ -6,24 +6,38 @@
 // dev/mgvf/fake_writer.js). It never fetches the session URL. Development and tests only.
 //
 //   node dev/fake_player.js [--sock PATH] [--ctl PATH] [--shm-dir DIR] [--name cinedrive]
-//                           [--size 1280x720] [--fps 30] [--duration-ms N] [--step-ms N] [--quiet]
+//                           [--size 1280x720] [--fps 30] [--duration-ms N] [--step-ms N] [--audio SET] [--quiet]
 //   sock     player.sock (UI);   default $CINEDRIVE_PLAYER_SOCK, else <os tmp>/cinedrive-fake/player.sock
 //   ctl      player-ctl.sock (Core); default $CINEDRIVE_PLAYER_CTL_SOCK, else <os tmp>/cinedrive-fake/player-ctl.sock
 //   shm-dir  where mgu-video-<name> is written; default $CINEDRIVE_SHM_DIR, else <repo>/.dev/shm (emulator mapping)
+//   audio    the FIXTURE tracks `info` lists (AUDIO below; no sound is made): none (default), several, one, unplayable,
+//            default-ac3, titles; also $CINEDRIVE_FAKE_AUDIO. Picked like the real player: the asked one, else the first AAC one in audioLangs' order, else the first AAC one;
+//            without one the session fails with unsupported_audio_codec after `info`
 //   duration-ms  length of every fake title (default 600000); step-ms  delay of each startup state (default 60)
 //
 // Implemented: hello, open {session}, play, pause, seek {ms|deltaMs}, stop, video {on}, clock, offset,
-// suspend, resume, status, quit; events state (with from, flags), flags, info, video, time (4/s),
-// error. No audio (info.audio = [], no audioFile events). selectAudio/audioPlayer/stats ->
+// audioCut (always no_audio/none), rebuffer (applied: false), suspend, resume, status, quit; events state (with from, flags), flags, info, video, time (4/s),
+// error. No sound. selectAudio/audioPlayer/stats ->
 // not_implemented, as in the PoC. Video frames are written only while video is on (park gate).
 
 const os = require('os'), path = require('path');
 const mgvf = require('./mgvf/mgvf');
 const { Pattern } = require('./mgvf/pattern');
 const P = require('../packages/player_client/player_schemas');
+const { langCode } = require('../packages/providers/common/lang_codes');
 const { createFakeServer, fakeError } = require('./lib/fake_jsonl_server');
 
 const VERSION = '0.1.0-fake';
+const track = (index, lang, codec, channels, def) => ({ index: index, codec: codec, channels: channels, default: def === true, lang: lang });
+const AUDIO = {
+    none: [],
+    several: [track(1, 'rus', 'aac', 2, true), track(2, 'rus', 'ac3', 6), track(3, 'ukr', 'aac', 2), track(4, 'eng', 'aac', 6), track(5, 'eng', 'dts', 6)],
+    one: [track(1, 'rus', 'aac', 2, true)],
+    unplayable: [track(1, 'rus', 'ac3', 6, true), track(2, 'eng', 'dts', 6)],
+    'default-ac3': [track(1, 'rus', 'ac3', 6, true), track(2, 'eng', 'aac', 2)],
+    titles: [track(1, 'eng', 'aac', 2, true), track(2, 'rus', 'ac3', 6), track(3, 'rus', 'aac', 2), track(4, 'rus', 'aac', 2)]
+};
+['Original', 'Дубляж 5.1', 'Дубляж [FIXTURE]', 'Многоголосый закадровый перевод студии FIXTURE, полная версия'].forEach((t, i) => { AUDIO.titles[i].title = t; });
 
 function mkdirp(dir) {
     const fs = require('fs');
@@ -39,7 +53,7 @@ function createFakePlayer(opts) {
     const durationMs = opts.durationMs > 0 ? opts.durationMs : 600000;
     const stepMs = opts.stepMs >= 0 ? opts.stepMs : 60;
     const shmDir = opts.shmDir || mgvf.defaultShmDir(process.env);
-    const name = opts.name || 'cinedrive';
+    const name = opts.name || 'cinedrive', audio = AUDIO[opts.audio || 'none'];
     const sessions = new Map();          // token -> {expiresAt, used, title, hasAuth}
     let ui = null, uiSrv = null, ctlSrv = null, writer = null, pattern = null, frameBuf = null;
     let timer = null, timeTimer = null, pending = [];
@@ -86,7 +100,7 @@ function createFakePlayer(opts) {
         if (st.videoOn && st.sawFirstFrame && (st.state === 'Playing' || st.lastFramePos !== pos())) writeFrame();
         if (st.state === 'Playing' && pos() >= durationMs) { st.posAnchor = durationMs; setState('Ended', 'eos'); emitTime(); }
     }
-    function emitTime() { emit('time', { posMs: pos(), durationMs: durationMs, bufferedMs: Math.min(durationMs, pos() + 6000) }); }
+    function emitTime() { emit('time', { posMs: pos(), durationMs: durationMs, bufferedMs: Math.min(6000, durationMs - pos()) }); }
     function startLoops() {
         stopLoops();
         timer = setInterval(tick, Math.round(1000 / fps));
@@ -112,11 +126,16 @@ function createFakePlayer(opts) {
             st.intentPlay = a.autoplay !== false;
             st.posAnchor = Math.min(durationMs, a.startMs || 0);
             st.sessionTitle = s.title;
+            const places = a.audioTrack !== undefined ? [a.audioTrack] : (a.audioLangs || []).map(l => audio.findIndex(x => x.codec === 'aac' && langCode(x.lang) === langCode(l)))
+                .concat(audio.findIndex(x => x.codec === 'aac')).filter(i => i >= 0);
+            const at = places.length ? places[0] : -1;
+            const deaf = audio.length > 0 && !(audio[at] && audio[at].codec === 'aac');
             startLoops();
             setState('Resolving');
             later(() => { setState('Connecting'); later(() => {
                 setState('Buffering');
-                emit('info', { durationMs: durationMs, container: 'fake', video: { codec: 'h264', profile: 'FAKE', w: w, h: h, fps: fps, decoder: 'sw', pixfmt: 'yuv420p' }, audio: [], subs: [] });
+                emit('info', { durationMs: durationMs, container: 'fake', video: { codec: 'h264', profile: 'FAKE', w: w, h: h, fps: fps, decoder: 'sw', pixfmt: 'yuv420p' }, audio: audio.map((x, i) => Object.assign({ selected: i === at }, x)), subs: [] });
+                if (deaf) { emit('error', { code: 'unsupported_audio_codec', retriable: false, detail: (audio[at] || audio[0]).codec }); setState('Error', 'unsupported_audio_codec'); return; }
                 later(() => setState(st.intentPlay ? 'Playing' : 'Ready'), stepMs);
             }, stepMs); }, stepMs);
             return {};
@@ -134,7 +153,6 @@ function createFakePlayer(opts) {
         seek(a) {
             if ((a.ms === undefined) === (a.deltaMs === undefined)) throw fakeError('bad_request', 'seek');
             if (['Buffering', 'Ready', 'Playing', 'Paused', 'Seeking', 'Reconnecting', 'Ended'].indexOf(st.state) < 0) throw fakeError('bad_state');
-            if (st.state === 'Ended') st.intentPlay = false;
             const target = a.ms !== undefined ? a.ms : pos() + a.deltaMs;
             if (st.state !== 'Seeking') setState('Seeking');
             st.posAnchor = Math.max(0, Math.min(durationMs, target));
@@ -153,7 +171,9 @@ function createFakePlayer(opts) {
             if (st.videoOn !== a.on) { st.videoOn = a.on; st.lastFramePos = -1; emit('flags', { flags: flags() }); }
             return {};
         },
-        clock() { return {}; },
+        clock() { return { applied: false, why: 'file' }; },
+        audioCut() { throw st.state === 'Playing' ? fakeError('no_audio', 'none') : fakeError('bad_state'); },
+        rebuffer() { if (st.state !== 'Playing') throw fakeError('bad_state'); return { applied: false }; },
         offset(a) { st.offsetMs = a.ms; return {}; },
         status() {
             return { state: st.state, posMs: pos(), durationMs: st.state === 'Idle' ? 0 : durationMs, bufferedMs: 6000, videoOn: st.videoOn, flags: flags(), frames: { shown: st.frames }, offsetMs: st.offsetMs };
@@ -186,7 +206,7 @@ function createFakePlayer(opts) {
 
     async function start() {
         uiSrv = createFakeServer({
-            path: opts.sockPath, proto: P.PROTO, version: VERSION, caps: ['sw', 'fake'], helloMode: 'reply', maxClients: 1, log: log,
+            path: opts.sockPath, proto: P.PROTO, version: VERSION, caps: ['sw', 'fake', 'audio_cut', 'audio_langs'], helloMode: 'reply', maxClients: 1, log: log,
             handle: (cmd, args) => dispatch(UI, P.COMMANDS, cmd, args),
             onReady: conn => { ui = conn; },
             onClose: conn => { if (ui === conn) { ui = null; stopSession('client_gone'); } }
@@ -212,7 +232,7 @@ function createFakePlayer(opts) {
 function parseArgs(argv, env) {
     env = env || process.env;
     const base = path.join(os.tmpdir(), 'cinedrive-fake');
-    const o = { sockPath: env.CINEDRIVE_PLAYER_SOCK || path.join(base, 'player.sock'), ctlPath: env.CINEDRIVE_PLAYER_CTL_SOCK || path.join(base, 'player-ctl.sock'), shmDir: mgvf.defaultShmDir(env), name: 'cinedrive', w: 1280, h: 720, fps: 30, durationMs: 600000, stepMs: 60, quiet: false };
+    const o = { sockPath: env.CINEDRIVE_PLAYER_SOCK || path.join(base, 'player.sock'), ctlPath: env.CINEDRIVE_PLAYER_CTL_SOCK || path.join(base, 'player-ctl.sock'), shmDir: mgvf.defaultShmDir(env), name: 'cinedrive', w: 1280, h: 720, fps: 30, durationMs: 600000, stepMs: 60, audio: env.CINEDRIVE_FAKE_AUDIO || 'none', quiet: false };
     for (let i = 0; i < argv.length; i++) {
         const a = argv[i], v = () => { if (i + 1 >= argv.length) throw new Error(a + ' needs a value'); return argv[++i]; };
         if (a === '--sock') o.sockPath = path.resolve(v());
@@ -223,12 +243,14 @@ function parseArgs(argv, env) {
         else if (a === '--fps') o.fps = Number(v());
         else if (a === '--duration-ms') o.durationMs = Number(v());
         else if (a === '--step-ms') o.stepMs = Number(v());
+        else if (a === '--audio') o.audio = v();
         else if (a === '--quiet') o.quiet = true;
         else throw new Error('unknown option ' + a);
     }
     const ne = mgvf.nameError(o.name);
     if (ne) throw new Error('--name: ' + ne);
     if (!(o.w % 2 === 0 && o.h % 2 === 0 && o.w >= 16 && o.h >= 16 && o.w <= 2048 && o.h <= 2048)) throw new Error('--size: even, 16..2048');
+    if (!Object.prototype.hasOwnProperty.call(AUDIO, o.audio)) throw new Error('--audio ' + Object.keys(AUDIO).join('|'));
     if (!(o.fps > 0 && o.fps <= 60)) throw new Error('--fps 1..60');
     if (!(o.durationMs >= 1000 && o.durationMs <= 864000000)) throw new Error('--duration-ms 1000..864000000');
     if (!(o.stepMs >= 0 && o.stepMs <= 10000)) throw new Error('--step-ms 0..10000');

@@ -13,7 +13,7 @@ const T = require('./core_api_types');
 
 const KEY_CHARS = /^[A-Za-z0-9._~+\/=-]*$/;                 // API keys, v4 JWT read tokens
 const BASE_URL = { type: 'url', allowEmpty: true, noQuery: true, noFragment: true };
-const CONSENT_VERSION = 2;                                     // ADR-0020 agreement version (2: rev 4, passengers-only Search/Settings in motion)
+const CONSENT_VERSION = 3;                                     // ADR-0020 agreement version (2: rev 4, passengers-only Search/Settings in motion; 3: rev 5, full screen covers the car's status icons)
 
 const PARSER_ITEM_FIELDS = {
     entryId: T.ENTRY_ID,
@@ -33,11 +33,26 @@ const TORRSERVER_ITEM_FIELDS = {
     primary: { type: 'bool' }                                  // exactly one primary when the list is non-empty
 };
 
+// The last choices of the section «Фильтр» (API 1.3, apps/cinedrive/filter_model.js). yearFrom / yearTo only
+// with period 'range'; 'this' / 'last' follow the calendar. No country / language = any.
+const FILTER_FIELDS = {
+    type: { type: 'enum', values: ['movies', 'series', 'cartoons', 'cartoonSeries', 'animeMovies', 'animeSeries'] },
+    genreIds: T.arr({ type: 'int', min: 1, max: 2147483647 }, 7),                          // + the animation genre = the 8 of catalog.discover
+    genreMatch: { type: 'enum', values: ['all', 'any'] },
+    period: { type: 'enum', values: ['any', 'this', 'last', 'range'] },
+    yearFrom: T.opt(T.YEAR), yearTo: T.opt(T.YEAR),
+    minRating: { type: 'enum', values: [0, 5, 6, 7, 8] },
+    country: T.opt(T.COUNTRY),
+    language: T.opt({ type: 'string', max: 3, pattern: /^[a-z]{2,3}$/ }),
+    sortBy: { type: 'enum', values: ['popularity', 'rating', 'release', 'votes'] }
+};
+
 const SETTINGS = {
     'ui.language': { group: 'ui', type: 'enum', values: ['ru', 'en'], default: 'ru' },
     'tmdb.key': { group: 'tmdb', type: 'string', max: 512, pattern: KEY_CHARS, secret: true, default: '' },
-    'tmdb.apiBase': Object.assign({ group: 'tmdb', httpsOnly: true, default: '' }, BASE_URL),
-    'tmdb.imageBase': Object.assign({ group: 'tmdb', httpsOnly: true, default: '' }, BASE_URL),
+    // ADR-0031: no setting names a TMDB address; `dns` only chooses who is asked for the official hosts'
+    // addresses: auto = like every other name (ADR-0027), quad9 = Quad9 (packages/networking/quad9_dns.js)
+    'tmdb.dns': { group: 'tmdb', type: 'enum', values: ['auto', 'quad9'], default: 'auto' },
     'tmdb.language': { group: 'tmdb', type: 'enum', values: ['ru-RU', 'en-US'], default: 'ru-RU' },
     'parsers': { group: 'sources', type: 'array', max: 8, of: { type: 'object', fields: PARSER_ITEM_FIELDS }, default: [] },
     'parser.timeoutS': { group: 'sources', type: 'enum', values: [15, 30, 60, 90, 120], default: 15 },
@@ -47,8 +62,9 @@ const SETTINGS = {
     'player.resume': { group: 'player', type: 'bool', default: true },
     'player.autoNext': { group: 'player', type: 'bool', default: true },
     'player.seekStepS': { group: 'player', type: 'enum', values: [5, 10, 15, 30, 60], default: 10 },
-    'player.audioLang': { group: 'player', type: 'enum', values: ['auto', 'ru', 'en', 'original'], default: 'auto' },
+    'player.audioLang': { group: 'player', type: 'enum', values: ['auto', 'ru', 'en', 'original', 'any'], default: 'auto' },
     'player.maxResolution': { group: 'player', type: 'enum', values: ['720p', '1080p', '2160p'], default: '1080p' },
+    'player.fullScreen': { group: 'player', type: 'bool', default: true },                  // ADR-0030
     'player.allowHevc': { group: 'player', type: 'bool', default: false },                  // ADR-0003: gated
     'playback.drivingMode': { group: 'playback', type: 'enum', values: ['pause', 'audioOnly', 'videoForPassengers'], default: 'pause' },
     // Stored with Core's clock; settings.set accepts {version: N} (accept) or {version: 0} (revoke);
@@ -58,6 +74,11 @@ const SETTINGS = {
         fields: { version: { type: 'int', min: 1, max: 1000 }, acceptedAt: T.opt(T.EPOCH_MS) }
     },
     'playback.vimArmed': { group: 'playback', type: 'bool', default: false },
+    // optional: a Core without it (before 1.3) still gives a valid settings.get
+    'catalog.filter': {
+        group: 'catalog', type: 'object', optional: true, fields: FILTER_FIELDS,
+        default: { type: 'movies', genreIds: [], genreMatch: 'all', period: 'any', minRating: 0, sortBy: 'popularity' }
+    },
     'cache.maxMB': { group: 'cache', type: 'enum', values: [32, 64, 128, 256, 512], default: 128 }
 };
 

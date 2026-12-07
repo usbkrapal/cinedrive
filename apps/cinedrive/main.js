@@ -10,7 +10,7 @@ const app = require('./cinedrive_app');
 mgu.run({
     start(ctx) {
         try {
-            app.start(ctx, { RenderClient: RenderClient });
+            app.start(ctx, { RenderClient: RenderClient, process: process });
         } catch (e) {
             // never let the UI process die (an unexpected exit wipes the app's data, MGU_COMPATIBILITY §6)
             if (ctx && ctx.log) ctx.log.error('CINEDRIVE start failed: ' + (e && e.stack || e));

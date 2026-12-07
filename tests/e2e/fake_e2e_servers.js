@@ -59,8 +59,7 @@ async function startServers(o) {
     return {
         mocks: s,
         certFile: tls.certFile,
-        tmdbApiBase: s.tmdb.origin + '/3',
-        tmdbImageBase: s.tmdb.origin + '/t/p',
+        tmdbOrigin: s.tmdb.origin,
         close: async () => { for (const k of Object.keys(s)) await s[k].close(); }
     };
 }

@@ -20,7 +20,8 @@ Core ──player-ctl.sock── session.open {session, url, auth?, title, ttlMs
 Core ◀── reply ok ── player
 UI ◀── {status:'ready', session, startMs, file} ── Core
 UI ──player.sock── open {session, startMs, autoplay, audioRoute} ──▶ player
-UI ◀── state / info / video / audioFile / time / error events ── player
+UI ◀── state / info / video / time / error events ── player
+UI ──player.sock── audioCut / clock / rebuffer (the film's sound on the car's MediaPlayer, §2.3) ──▶ player
 ```
 
 - The UI never sees the stream URL, the infohash or the TorrServer credentials.
@@ -45,25 +46,28 @@ closed), `hello {proto:1}` first (else reply `hello_required`), replies
 
 | Command | Args | Notes |
 |---|---|---|
-| `open` | `session` (32 hex), `startMs?` 0..864e6, `autoplay?` (true), `audioTrack?` 0..63, `audioRoute?` `mediaplayer` | **no `url`** |
+| `open` | `session` (32 hex), `startMs?` 0..864e6, `autoplay?` (true), `audioTrack?` 0..63, `audioLangs?` (0.1.5), `audioRoute?` `mediaplayer` | **no `url`**; `audioTrack` is the n-th audio stream (0-based position in `info.audio`), not `info.audio[].index`. `audioLangs`: wanted languages in order (≤ 8), sent without `audioTrack` when `hello.caps` has `audio_langs`; the player picks the track at open (PLAYER.md §4.3) |
 | `play`, `pause`, `stop`, `suspend`, `resume`, `status`, `quit` | – | state table PLAYER.md §6 |
 | `seek` | exactly one of `ms` / `deltaMs` | |
 | `video` | `on` bool | the UI's park gate; default off (fail closed) |
-| `clock` | `elapsedMs`, `monoMs`, `fileId?` | car MediaPlayer master clock (ADR-0004). With `fileId` (sent by the media audio bridge when the adapter knows the file), `elapsedMs` is the time inside that audio file and a tick for a file the player deleted on a seek is ignored (PLAYER.md §5) |
+| `clock` | `elapsedMs`, `monoMs`, `fileId?` | `elapsedMs`: raw MediaPlayer time inside the `audioCut` file, `monoMs`: when it was true. Reply `{applied, why?, driftMs?}`; `why` in check order: `state time file repeat far budget` (PLAYER.md §5) |
+| `audioCut` | `aheadMs?` 0..5000 (200), `minMs?` 0..60000 (3000) | 0.1.4, see §2.3 |
+| `rebuffer` | – | 0.1.4: the sound is about to run out. `{applied: true}`: state `Buffering`, reason `audio_low`; `false`: the picture has enough, or end of input |
 | `offset` | `ms` −500..500 | A/V offset |
 
 Events (validated by the client, malformed ones dropped with a `bad_event` 'error' only if the UI
 listens): `state {state, from?, reason?, flags?}`, `flags {flags:{videoGated, reconnecting,
 degraded}}`, `info {durationMs?, container?, video?, audio[], subs?}`, `video {w, h, path, matrix,
-range?, fill?}`, `audioFile {fileId, path, startMs, final?}`, `audioAppend {fileId, untilMs,
-closed?, final?}`, `time {posMs, durationMs?, bufferedMs?}`, `error {code, retriable?, detail?}`
-(re-emitted as `playerError`, never as EventEmitter `error`). Unknown events are ignored.
+range?, fill?}`, `time {posMs, durationMs?, bufferedMs?}`, `error {code, retriable?, detail?}`
+(re-emitted as `playerError`, never as EventEmitter `error`). Unknown events are ignored. `audioFile` and
+`audioAppend` came from players up to 0.1.3; they still pass the contract and nothing uses them.
 `durationMs` is left out when the container has no duration (the `status` reply has `null`); the
 client also drops a `-1` from a 0.1.0 player instead of dropping the whole event.
 
 Error codes: PLAYER.md §7 (`bad_json bad_request unknown_cmd not_implemented bad_state
 hello_required bad_url auth source_refused source_gone network unsupported_video_codec
-unsupported_audio_codec decoder_init out_of_memory internal bad_media`) plus **`bad_session`**.
+unsupported_audio_codec decoder_init out_of_memory internal bad_media`) plus **`bad_session`**, and for `audioCut`
+`short_audio` and `no_audio` (detail `none` | `ahead` | `end`).
 `source_refused` = HTTP 403 (TorrServer: file larger than its `MaxSize`); the UI names that limit.
 
 **Event order and `Resolving` (0.1.3).** The real player writes the `open` reply straight to the
@@ -84,9 +88,10 @@ session tokens are lost, so the UI must ask Core for a new session). Core's `war
 `sources.find`) sends ctl `status` (1.5 s) on an open connection to refresh the capabilities. Details:
 PLAYER.md.
 
-**`expired` after a Core restart.** `playback.prepare` and the session behind it die with Core, and so
-does an https relay token. The UI's «Повторить» then answers `expired`; `screen_player.js` closes the
-player (saving the position) and opens Sources for the same item with autoplay and an explicit `startMs`.
+**After a Core restart** an https relay token is gone. The UI opens the same release again by itself
+(`player_outage.js`, ADR-0029 «Core restart during a film»), and so does «Повторить». Only when that release is
+gone (`expired`) `screen_player.js` closes the player (saving the position) and opens Sources for the same item,
+without autoplay and with an explicit `startMs`.
 
 **Relay token life (ADR-0029).** For an https TorrServer the `url` of `session.open` is a loopback
 URL. The token of the previous session ends 90 s after the next session opens (or at the next prepare);
@@ -115,6 +120,29 @@ The client only transports the gate. The UI decides: `video(true)` only with a f
 sends `pause` on leaving the parked state; mode `audioOnly` sends `video(false)` and keeps playing.
 The UI also removes op 19 within one frame of the gate closing. **Unverified on car.**
 
+### 2.3 Sound (`packages/platform/media_audio_bridge.js`, ADR-0004 revision 2)
+
+`audioCut` replies `{fileId, path, startMs, untilMs, dueMonoMs, posMs, bytes, final}`: a closed ADTS file that
+never changes, from the film position + `aheadMs` to the newest sound read. `startMs` / `untilMs` are film
+times, `dueMonoMs` is when the film clock reaches `startMs`, `final` = it holds the film's last sound (`minMs`
+does not apply there). The client checks the shape (`bad_reply`). Errors: `bad_state` (not Playing, or detail
+`stale`), `short_audio`, `no_audio`, `internal` (detail `audio_write` | `audio_file`; the film goes on).
+
+`bindAudioToPlayer(audio, player, {onError, onRouteLost, onSound, log, previous})` returns `{unbind, snapshot,
+idle, summaryLines, sessionLines}`. Sound is wanted only in state `Playing`; every other state silences the car
+at once. `onSound({state})`: `off starting playing recovering failed none`. `unbind()` always releases the
+car's audio route. `summaryLines()`: up to 12 `snd a-N …` file lines and one `sound: …` line per session, the
+previous session first; no paths.
+
+Start time of a file: the adapter narrows it down from several readings (`clock {monoMs, errMs, sync}`). The bridge
+learns `aheadMs` from it and sends only ticks whose difference is larger than the reading error. A third
+correction in one file, or `budget` answers, mean that the car's clock runs wrong: no more ticks for that file and the
+sound is cut again at the picture; after two such files no ticks in this session.
+
+Short sound: `rebuffer`; when not applied the film goes on and the bridge asks for a cut again (at once, every
+0.5 s for 2 s, then every 2 s). Old player
+(`unknown_cmd`): the film plays with the «Без звука» notice.
+
 ## 3. `player-ctl.sock` (Core side)
 
 Same framing; `hello {proto:1, app:"cinedrive-core"}` first (else `error proto` + close).
@@ -138,11 +166,11 @@ only the field name into `bad_args` details. `newSessionToken()` makes the token
   to `<shm-dir>/mgu-video-<name>` only while `video(true)`: frame counter = position x fps; one
   frame on a seek while paused. `video` event path `/dev/shm/mgu-video-<name>` (the emulator maps it
   to `.dev/shm`).
-- No audio: `info.audio = []`, no `audioFile` events. `selectAudio`, `audioPlayer`, `stats` →
+- No audio: `info.audio = []`, `audioCut` → `no_audio` / `none`, `rebuffer` → `applied: false`. `selectAudio`, `audioPlayer`, `stats` →
   `not_implemented` (as the PoC). It accepts and drops the session URL and credentials and never
   connects anywhere.
 
 ## 5. Unverified
 
-- MediaPlayer audio route, clock re-anchoring, MGVF on the car's renderer, uid/peer checks on the
+- The 0.1.4 sound path (§2.3), clock corrections, uid/peer checks on the
   car: all UNKNOWN until checked by a human on the car (tests/hardware/PLAYER_CHECKLIST.md).

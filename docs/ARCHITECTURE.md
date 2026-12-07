@@ -204,7 +204,7 @@ title|size|tracker (API_COMPATIBILITY §5.4) → default sort seeders descending
    `session.open {session, url, headers:{Authorization}, title}` on `player-ctl.sock`, and returns the
    random 128-bit `session` token to the UI. The token is valid for 60 s and for one `open`.
 4. UI sends `open {session, ...}` on `player.sock`. The player resolves, probes, and emits `info`,
-   `video`, `audioFile` events. The UI performs AudioManager connect + MediaPlayer `playFile`/`setTime`,
+   `video` events. The UI performs AudioManager connect + `audioCut` + MediaPlayer `playFile`,
    forwards `currentItemTime` as `clock`, and draws op 19 only while the park gate is open.
 5. On `time` events the UI throttles `library.timecode.set` to Core (every 10 s and on pause/stop).
 
@@ -315,8 +315,8 @@ Write order: fill slot `(slot+1) % nslot`, store `slot`, then `seq+1` (VERIFIED,
 
 ### 7.4 Audio (ADR-0004)
 
-MVP: AAC tracks remuxed to rotating ADTS files in `/run/cinedrive-media`; the UI drives MediaPlayer.
-Master clock is audio (`clock` lines from the UI). Non-AAC tracks: `unsupported_audio_codec` in
+AAC tracks are remuxed to finished ADTS files in `/run/cinedrive-media`, cut on request; the UI drives MediaPlayer.
+The player's own clock is the master; `clock` lines from the UI correct it within limits (ADR-0004 revision 2). Non-AAC tracks: `unsupported_audio_codec` in
 release builds until the legal review allows transcoding.
 
 ### 7.5 Network

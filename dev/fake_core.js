@@ -31,7 +31,7 @@
 // one source per provider needs the keyed-link consent (ADR-0016) before playback.files.
 // Every reply and event is checked against the contract before it is sent (a fake bug -> internal).
 
-const fs = require('fs'), os = require('os'), path = require('path');
+const crypto = require('crypto'), fs = require('fs'), os = require('os'), path = require('path');
 const api = require('../packages/core_api/schemas');
 const S = api.settings;
 const { createFakeServer, fakeError } = require('./lib/fake_jsonl_server');
@@ -40,7 +40,7 @@ const { sourcesFor } = require('./fake_core/fixture_sources');
 const images = require('./fake_core/fake_images');
 const { connectPlayerCtl, newSessionToken } = require('../packages/player_client/player_ctl_client');
 
-const VERSION = '0.1.3-fake';
+const VERSION = '0.1.5-fake';
 const NET_FAULTS = {
     none: null,
     dns: { kind: 'dns', cause: 'ENOTFOUND' },
@@ -115,17 +115,23 @@ function createFakeCore(opts) {
     const sources = new Map();          // sourceId -> record
     let ctl = null, server = null, netSince = clock();
     const fault = NET_FAULTS[opts.netFault || 'none'] || null;
+    // 1.3 «Другой DNS для TMDB» (ADR-0031): with quad9 a dns / unreachable fault is gone for TMDB; opts.quad9Fails: Quad9
+    // does not answer. Nothing is asked anywhere.
+    const onQuad9 = () => stored['tmdb.dns'] === 'quad9';
+    const tmdbFault = () => (fault && onQuad9() && !opts.quad9Fails && (fault.kind === 'dns' || fault.kind === 'unreachable') ? null : fault);
+    const tmdbDns = () => (!onQuad9() ? null : opts.quad9Fails ? { mode: 'quad9', used: 'system', cause: 'ETIMEOUT' } : { mode: 'quad9', used: 'quad9_doh' });
     // error reports (1.2): previews by reportId (15 min, last 4), results of report.send, the offline queue
     const reportMode = REPORT_MODES.indexOf(opts.reportRelay) >= 0 ? opts.reportRelay : 'configured';
     const reports = { previews: new Map(), results: new Map(), queue: [], seq: 0 };
     /** net.state body (contract 1.1 fields included). */
     function netView() {
+        const fault = tmdbFault();
         if (!fault || !tmdbOn()) return { state: tmdbOn() ? 'ok' : 'unknown', tmdb: tmdbOn() ? 'ok' : 'unknown', since: netSince, cached: false };
         const v = { state: 'offline', tmdb: 'offline', since: netSince, cached: !!fault.cached, reason: fault.kind, cause: fault.cause };
         if (fault.clockSuspect) v.clockSuspect = true;
         return v;
     }
-    const failsNow = () => !!(fault && !fault.cached);
+    const failsNow = () => !!(tmdbFault() && !tmdbFault().cached);
 
     function publicView(v) {
         const out = {};
@@ -201,7 +207,7 @@ function createFakeCore(opts) {
     function libraryCards(rowId) {
         if (rowId === 'bookmarks') return Array.from(bookmarks.values()).reverse().map(b => byKey.get(titleKey(b.v))).filter(Boolean);
         if (rowId === 'history') return historyList().map(h => byKey.get(titleKey(h.item))).filter(Boolean);
-        return continueList(40).map(h => byKey.get(titleKey(h.item))).filter(Boolean);
+        return continueList(50).map(h => byKey.get(titleKey(h.item))).filter(Boolean);
     }
     function progressOf(it) {
         const p = progress.get(itemKey(it));
@@ -262,6 +268,7 @@ function createFakeCore(opts) {
             const after = publicView(stored);
             const diff = Object.keys(S.SETTINGS).filter(k => JSON.stringify(before[k]) !== JSON.stringify(after[k]) || (S.SETTINGS[k].secret && keys.indexOf(k) >= 0));
             if (diff.length && server) server.broadcast('settings.changed', { keys: diff, values: after });
+            if (fault && diff.indexOf('tmdb.dns') >= 0) { netSince = clock(); if (server) server.broadcast('net.state', netView()); }
             return { values: after, changed: diff };
         },
         'settings.test': async (a, ctx) => {
@@ -274,7 +281,8 @@ function createFakeCore(opts) {
             };
             if (a.kind === 'tmdb') {
                 if (!tmdbOn()) { out.status = 'not_configured'; delete out.latencyMs; return out; }
-                return fault ? failTest() : out;
+                if (tmdbDns()) out.dns = tmdbDns();
+                return tmdbFault() ? failTest() : out;
             }
             const list = a.kind === 'parser' ? stored.parsers : stored.torrservers;
             const e = (list || []).filter(x => x.entryId === a.entryId)[0];
@@ -383,9 +391,14 @@ function createFakeCore(opts) {
         'catalog.genres': (a) => { needTmdb(); return { tmdbType: a.tmdbType, genres: cat.genres.map(g => ({ id: g[0], name: g[lang() === 'en' ? 2 : 1] })) }; },
         'catalog.discover': async (a, ctx) => {
             needTmdb();
+            const problem = api.discoverProblem(a);
+            if (problem) throw fakeError('bad_args', problem);
             await sleep(latency, ctx.signal);
+            const today = new Date(clock()).toISOString().slice(0, 10), has = m => g => m.genreIds.indexOf(g) >= 0;
             let list = (a.tmdbType === 'movie' ? cat.movies : cat.shows).filter(m =>
-                (!a.genreIds || a.genreIds.every(g => m.genreIds.indexOf(g) >= 0)) && (a.year === undefined || m.year === a.year) &&
+                (!a.genreIds || !a.genreIds.length || (a.genreMatch === 'any' ? a.genreIds.some(has(m)) : a.genreIds.every(has(m)))) &&
+                (a.yearFrom === undefined || m.year >= a.yearFrom) && (a.yearTo === undefined || m.year <= a.yearTo) && m.voteCount >= (a.minVotes || 0) &&
+                (a.originCountry === undefined || m.originCountry === a.originCountry) && (!a.releasedOnly || m.releaseDate <= today) && (a.year === undefined || m.year === a.year) &&
                 (a.minRating === undefined || m.rating >= a.minRating) && (a.originalLanguage === undefined || m.originalLanguage === a.originalLanguage));
             const by = { popularity: (x, y) => y.popularity - x.popularity, rating: (x, y) => y.rating - x.rating, release: (x, y) => y.releaseDate < x.releaseDate ? -1 : 1, votes: (x, y) => y.voteCount - x.voteCount }[a.sortBy];
             list = list.slice().sort(by);
@@ -404,7 +417,7 @@ function createFakeCore(opts) {
             if (!parsers.length) throw fakeError('not_configured', 'parsers');
             const searchId = ctx.id;
             const st = parsers.map(p => ({ providerId: p.entryId, type: p.type, name: p.name, status: 'pending', count: 0 }));
-            const prefs = { allowHevc: stored['player.allowHevc'], maxResolution: stored['player.maxResolution'] };
+            const prefs = { allowHevc: stored['player.allowHevc'], maxResolution: stored['player.maxResolution'], audioLang: stored['player.audioLang'] === 'auto' ? stored['ui.language'] : stored['player.audioLang'] };
             const all = m.tmdbId % 7 === 0 ? {} : sourcesFor(m, a, parsers, prefs);
             const timers = [];
             let finished = false, total = 0;
@@ -456,6 +469,8 @@ function createFakeCore(opts) {
         'playback.prepare': async (a, ctx) => {
             const rec = sourceRecord(a.sourceId);
             checkTorrent(rec, a);
+            const infohash = crypto.createHash('sha1').update('FIXTURE ' + a.sourceId).digest('hex');
+            if (a.release && a.release.infohash !== infohash) throw fakeError('expired', 'release');
             ctx.event('playback.progress', { sourceId: a.sourceId, stage: 'adding' });
             await sleep(latency, ctx.signal);
             let file;
@@ -480,7 +495,7 @@ function createFakeCore(opts) {
             const so = { session: session, url: 'http://fake-torrserver.invalid:8090/stream/fake?index=' + file.fileIndex + '&play', title: a.title || rec.media.originalTitle, ttlMs: api.LIMITS.sessionTtlMs };
             if (ts.user || ts.password) so.auth = { user: ts.user || '', password: ts.password || '' };
             try { await c.openSession(so); } catch (e) { throw fakeError('player_down', e.code); }
-            return { status: 'ready', session: session, expiresInMs: api.LIMITS.sessionTtlMs, startMs: startMs, file: clone(file) };
+            return { status: 'ready', session: session, expiresInMs: api.LIMITS.sessionTtlMs, startMs: startMs, file: clone(file), release: { infohash: infohash, title: a.title || rec.media.originalTitle } };
         },
         'library.bookmark.add': (a) => {
             const k = titleKey(a.item), v = { tmdbType: a.item.tmdbType, tmdbId: a.item.tmdbId, title: a.title };
@@ -508,7 +523,8 @@ function createFakeCore(opts) {
             const k = itemKey(a.item), tk = titleKey(a.item), m = byKey.get(tk);
             progress.set(k, { posMs: a.posMs, durationMs: a.durationMs, t: clock() });
             const prev = history.get(tk) || {};
-            const h = { item: { tmdbType: a.item.tmdbType, tmdbId: a.item.tmdbId }, last: clone(a.item), title: a.title || prev.title || (m ? m.title : tk), watchedAt: clock() };
+            const kept = a.posMs < 30000 && prev.last && itemKey(prev.last) !== k && (progress.get(itemKey(prev.last)) || { posMs: 0 }).posMs >= 30000;       // as packages/core/library.js
+            const h = { item: { tmdbType: a.item.tmdbType, tmdbId: a.item.tmdbId }, last: kept ? prev.last : clone(a.item), title: a.title || prev.title || (m ? m.title : tk), watchedAt: clock() };
             const poster = a.posterPath || prev.posterPath || (m && m.posterPath), year = a.year || prev.year || (m && m.year);
             if (poster) h.posterPath = poster;
             if (year) h.year = year;
@@ -535,6 +551,7 @@ function createFakeCore(opts) {
                         clock: new Date(clock()).toISOString(), clockBehind: !!(fault && fault.clockSuspect), buildFloor: '2026-12-06' };
                     if (n.reason) { o.reason = n.reason; o.cause = n.cause; o.errors.tmdb = { kind: n.reason, cause: n.cause, at: netSince }; }
                     if (n.clockSuspect) o.clockSuspect = true;
+                    if (tmdbDns()) o.tmdbDns = tmdbDns();
                     return o;
                 })(),
                 runtime: { node: process.version.slice(0, 32), openssl: String(process.versions.openssl || '').slice(0, 32) },
@@ -547,8 +564,10 @@ function createFakeCore(opts) {
         },
         'diag.net': async (a, ctx) => {
             await sleep(latency, ctx.signal);
+            const fault = tmdbFault(), q = tmdbDns();
             if (fault && fault.kind === 'dns') return { target: a.target, dns: { ok: false, ms: 5, source: 'system', addresses: 0, cause: fault.cause }, https: { ok: false, ms: 0 } };
             const out = { target: a.target, dns: { ok: true, ms: 5, source: 'system', addresses: 4 }, https: { ok: true, ms: 40, status: 401 } };
+            if (q) { out.dns.source = q.used; if (q.cause) out.dns.quad9Cause = q.cause; }
             if (fault) {
                 out.https = { ok: false, ms: 40, cause: fault.cause };
                 if (fault.kind === 'tls') out.https.tls = true;

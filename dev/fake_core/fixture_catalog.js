@@ -32,6 +32,9 @@ const SENT = [
     'Это вымышленное описание для тестов интерфейса.'
 ];
 
+// [origin country, original language] by position; some animation titles are Japanese (the «Аниме» types)
+const ORIGIN = [['US', 'en'], ['GB', 'en'], ['FR', 'fr'], ['RU', 'ru'], ['US', 'en']];
+
 /** Deterministic PRNG (mulberry32). */
 function rng(seed) {
     let a = seed >>> 0;
@@ -71,9 +74,10 @@ function build(seed) {
     for (let i = 0; i < 80; i++) {
         const id = MOVIE_BASE + i, t = titleOf(i, 0), year = 1950 + (i * 13) % 75;
         const g = [GENRES[i % GENRES.length][0], GENRES[(i * 5 + 3) % GENRES.length][0]].filter((v, j, a) => a.indexOf(v) === j);
+        const org = i % 12 === 10 ? ['JP', 'ja'] : ORIGIN[i % ORIGIN.length];
         movies.push({
             tmdbType: 'movie', tmdbId: id, title: t.ru + (i >= 15 ? ' ' + (i + 1) : ''), originalTitle: t.en + (i >= 15 ? ' ' + (i + 1) : ''),
-            originalLanguage: 'en', year: year, releaseDate: year + '-0' + (1 + i % 9) + '-15', runtimeMin: 80 + (i * 17) % 70,
+            originalLanguage: org[1], originCountry: org[0], year: year, releaseDate: year + '-0' + (1 + i % 9) + '-15', runtimeMin: 80 + (i * 17) % 70,
             genreIds: g, overview: i === 3 ? overview(r, 60) : overview(r, 2 + i % 3), tagline: i % 3 ? '' : 'Вымышленный слоган ' + (i + 1),
             rating: Math.round((4 + r() * 5.5) * 10) / 10, voteCount: Math.floor(r() * 20000), certification: ['0+', '6+', '12+', '16+', '18+'][i % 5],
             status: 'Released', posterPath: '/fake_poster_m' + id + '.png', backdropPath: '/fake_backdrop_m' + id + '.png',
@@ -97,8 +101,9 @@ function build(seed) {
             }
             seasons.push({ season: s, name: 'Сезон ' + s, overview: overview(r, 2), airDate: (year + s - 1) + '-09-01', posterPath: '/fake_poster_t' + id + '_s' + s + '.png', episodes: episodes });
         }
+        const org = i % 12 === 3 ? ['JP', 'ja'] : ORIGIN[i % ORIGIN.length];
         shows.push({
-            tmdbType: 'tv', tmdbId: id, title: t.ru + ' (сериал)', originalTitle: t.en + ' (series)', originalLanguage: 'en', year: year,
+            tmdbType: 'tv', tmdbId: id, title: t.ru + ' (сериал)', originalTitle: t.en + ' (series)', originalLanguage: org[1], originCountry: org[0], year: year,
             releaseDate: year + '-09-01', runtimeMin: 45, genreIds: [GENRES[(i + 2) % GENRES.length][0]], overview: overview(r, 3),
             tagline: '', rating: Math.round((5 + r() * 4.5) * 10) / 10, voteCount: Math.floor(r() * 9000), certification: '16+',
             status: i % 3 ? 'Returning Series' : 'Ended', posterPath: '/fake_poster_t' + id + '.png', backdropPath: '/fake_backdrop_t' + id + '.png',

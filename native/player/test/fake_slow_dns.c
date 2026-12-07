@@ -3,7 +3,9 @@
  * for host names ending in ".fixture-slow-dns.invalid", like a dead resolver. Every other name goes
  * to the real getaddrinfo. Used by integration.py (slow_dns_does_not_block_control).
  * While the file named by FAKE_PREAD_HANG_ARM exists, every pread() first sleeps FAKE_PREAD_HANG_MS:
- * a session thread stuck outside the decoder (abandoned_sessions_restart_the_process). */
+ * a session thread stuck outside the decoder (abandoned_sessions_restart_the_process).
+ * While FAKE_WRITE_HANG_ARM exists, every write() of 1000 bytes or more first sleeps
+ * FAKE_WRITE_HANG_MS: a slow audio file write (cut_stale_when_the_state_changes). */
 #include <dlfcn.h>
 #include <netdb.h>
 #include <stdlib.h>
@@ -38,4 +40,15 @@ ssize_t pread(int fd, void *buf, size_t n, off_t off)
         usleep((useconds_t)atoi(ms) * 1000u);
     }
     return real ? real(fd, buf, n, off) : -1;
+}
+
+typedef ssize_t (*write_fn)(int, const void *, size_t);
+
+ssize_t write(int fd, const void *buf, size_t n)
+{
+    static write_fn real;
+    const char *arm = n >= 1000 ? getenv("FAKE_WRITE_HANG_ARM") : NULL, *ms = getenv("FAKE_WRITE_HANG_MS");
+    if (!real) real = (write_fn)dlsym(RTLD_NEXT, "write");
+    if (arm && ms && access(arm, F_OK) == 0) usleep((useconds_t)atoi(ms) * 1000u);
+    return real ? real(fd, buf, n) : -1;
 }

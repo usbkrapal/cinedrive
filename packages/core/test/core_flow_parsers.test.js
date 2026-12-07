@@ -44,14 +44,14 @@ describe('core end to end with Jackett + Prowlarr + JacRed (mocks, fake player-c
         sink = createMemorySink();
         core = createCore({
             stateDir: path.join(dir, 'state'), socketPath: path.join(dir, 'core.sock'), allowAnyPeer: true, version: '0.1.0-test',
-            http: createNodeHttpAdapter({ map: { 'https://tmdb.fixture.invalid': tmdb.origin } }),
+            http: createNodeHttpAdapter({ map: { 'https://api.themoviedb.org': tmdb.origin } }),
             playerCtlPath: ctlPath, pollMs: 5, preloadIntervalMs: 5, preloadStallMs: 3000,
             log: createLogger({ name: 'core', level: 'DEBUG', sink: sink })
         });
         await core.start();
         c = await connectCore({ path: path.join(dir, 'core.sock'), strict: true });
         await c.call('settings.set', { values: {
-            'tmdb.key': TMDB_KEY, 'tmdb.apiBase': 'https://tmdb.fixture.invalid/3',
+            'tmdb.key': TMDB_KEY, 
             parsers: [
                 { entryId: 'jk', type: 'jackett', name: 'FIXTURE Jackett', url: jackett.origin, apiKey: JACKETT_KEY, enabled: true, priority: 0 },
                 { entryId: 'pr', type: 'prowlarr', name: 'FIXTURE Prowlarr', url: prowlarr.origin, apiKey: PROWLARR_KEY, enabled: true, priority: 1 },

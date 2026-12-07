@@ -61,7 +61,7 @@ describe('focus and navigation', () => {
             assert.strictEqual(h.top().id, 'search');
             assert.strictEqual(h.top().model.query, 'сев');
             assert.deepStrictEqual(h.app.searchHistory, ['сев']);
-            assert.strictEqual(h.host.focus.currentKey, 'search:field', 'focus back where it was');
+            assert.strictEqual(h.host.focus.currentKey, 'search:c0', 'the knob goes on with the first result');
         } finally { await h.stop(); }
     });
 });
@@ -209,6 +209,22 @@ describe('playback and the park gate (ADR-0020)', () => {
             h.host.refresh(h.top());
             assert.ok(h.find('src:manual'), '«Выбрать вручную» during the search');
             assert.ok(/сам/.test(h.find('src:status').props.text), h.find('src:status').props.text);
+        } finally { await h.stop(); }
+    });
+    it('Смотреть and Продолжить in details open the list of sources and start nothing by themselves', async function () {
+        const h = await startHarness({ player: true });
+        try {
+            for (const resume of [false, true]) {
+                h.app.open('details', { tmdbType: 'movie', tmdbId: 900003 }); await h.settle(); await wait(30); await h.settle();
+                h.top().watch(resume); await h.settle();
+                assert.strictEqual(h.top().id, 'sources');
+                assert.ok(!h.find('src:manual'), 'no automatic start to turn off');
+                for (let i = 0; i < 30 && h.top().model.status !== 'done'; i++) { await wait(20); await h.settle(); }
+                await wait(80); await h.settle();
+                assert.strictEqual(h.top().id, 'sources');
+                assert.ok(h.top().model.byId.size > 0 && !h.top().model.prep);
+                while (h.host.nav.depth > 1) h.host.nav.pop();
+            }
         } finally { await h.stop(); }
     });
     it('a keyed tracker link asks for consent once; a two-part release shows the file picker', async function () {
