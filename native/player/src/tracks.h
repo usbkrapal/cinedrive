@@ -33,12 +33,15 @@ int cd_langs_parse(const char *raw, size_t len, cd_lang out[CD_LANGS_MAX]);
 typedef struct {
     cd_lang lang;
     cd_track_kind kind;
-    int playable;           /* 0 no, 1 right codec but a configuration that will be refused, 2 yes */
+    int playable;           /* 0 no, 1 right codec but a configuration that will be refused, 2 yes, turned into
+                               AAC (docs/PLAYER.md §4.3a), 3 yes, AAC copied as it is */
 } cd_track;
 
-/* The track to open when the user named none: for each wanted language in turn the first playable dubbing,
- * else the first playable track; without a match the first playable track of any language. EXTRA tracks are
- * never picked, unless the file has nothing else. Returns the place in t, or -1. */
+/* The track to open when the user named none: for each wanted language in turn the best playable track of
+ * that language: a dubbing before any other, and within the same kind AAC (copied) before a track that is
+ * turned into AAC, else the first; the language always counts more than the codec (a Russian AC-3 beats an
+ * English AAC). Without a match the first AAC track of any language, else the first playable one. EXTRA
+ * tracks are never picked, unless the file has nothing else. Returns the place in t, or -1. */
 int cd_track_pick(const cd_track *t, int n, const cd_lang *want, int nwant);
 
 #endif

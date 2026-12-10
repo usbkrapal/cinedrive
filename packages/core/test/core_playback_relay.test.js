@@ -104,6 +104,19 @@ describe('core playback: an https TorrServer is relayed to the http-only player 
         [CRED.pass, HASH, /\/s\/([0-9a-f]{64})/.exec(s.sent[0].url)[1]].forEach(x => assert.ok(all.indexOf(x) < 0, 'leaked a secret'));
     });
 
+    it('ADR-0034: setting torrserver.tls12 pins the relay to TLS 1.2 (prepare log and the relay line say so)', async function () {
+        this.timeout(15000);
+        const entry = { entryId: 'ts-relay', url: origin, user: CRED.user, password: CRED.pass };
+        const s = make('tls12', { settings: { primaryTorrServer: () => entry, value: k => (k === 'torrserver.tls12' ? true : undefined) } });
+        assert.strictEqual((await s.pb.prepare(args, ctx())).status, 'ready');
+        const r = await get(s.sent[0].url, 'bytes=0-');
+        assert.strictEqual(r.status, 206);
+        for (let i = 0; i < 50 && !s.lines.some(l => l.msg === 'stream proxy relay'); i++) await wait(20);
+        const rel = s.lines.filter(l => l.msg === 'stream proxy relay').pop();
+        assert.strictEqual(rel.f.tls, 'TLSv1.2');
+        assert.strictEqual(s.lines.filter(l => l.msg === 'playback prepare').pop().f.tls12, true);
+    });
+
     it('the next prepare keeps the replaced session readable; the next but one ends it at once', async function () {
         this.timeout(15000);
         const s = make('rotate');

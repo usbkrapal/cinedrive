@@ -1,7 +1,8 @@
-# ADR-0004: Audio path — BMW MediaPlayer with AAC passthrough; transcoding behind a legal gate; PCM experimental
+# ADR-0004: Audio path — BMW MediaPlayer with AAC passthrough; other codecs turned into AAC (revision 3); PCM experimental
 
 - Status: Proposed
-- Date: 2026-12-05; revision 2: 2026-12-06 (0.1.4, after the first playback on the car)
+- Date: 2026-12-05; revision 2: 2026-12-06 (0.1.4, after the first playback on the car); revision 3:
+  2026-12-09 (0.1.6, the owner's decision on non-AAC sound)
 - Related: [PLAYER_RESEARCH.md](../PLAYER_RESEARCH.md) D5-D7; [LICENSE_AUDIT.md](../LICENSE_AUDIT.md) §3.1
 
 ## Context
@@ -36,7 +37,9 @@
 
 - Many torrent releases with only AC-3/DTS audio will not have sound in the MVP. This is stated in the
   UI (codec shown on the sources screen when known) and in release notes.
-- No encoder ships until legal review; patent exposure is limited to decoders used.
+- ~~No encoder ships until legal review; patent exposure is limited to decoders used.~~ Superseded by
+  revision 3 and [ADR-0033](0033-non-aac-sound.md) (0.1.6): FFmpeg's native AAC encoder ships, the only encoder,
+  with the audio decoders listed there; the patent position is the owner's, not legal advice.
 - Rotation gaps of the MediaPlayer file model remain (media-client reports short gaps).
 
 ## Alternatives considered
@@ -110,3 +113,45 @@ and on SIGTERM, PAUSE and disconnect are sent at once; 200 ms (150 ms) must be e
 **Unverified on car:** method calls sent beside the kit's queue; that the length at open is the only cause; reopening on a live connection without
 `setTime`; ADTS `total`/`elapsed` accuracy; HE-AAC and multichannel; the real gaps. The emulated MediaPlayer
 copies what references report, not BMW's code.
+
+## Revision 3 (0.1.6): non-AAC sound is turned into AAC in the player
+
+The decision with its licence and patent basis and the app's side (track list, Source Selection, error texts):
+[ADR-0033](0033-non-aac-sound.md).
+
+**What happened.** On the car (0.1.5, reported by the owner) films whose only sound is AC-3 were refused with
+`player.error:unsupported_audio_codec [ac3]`. Many releases carry only AC-3, E-AC-3 or DTS.
+
+**Owner's decision (2026-12-09).** Films with AC-3, E-AC-3, DTS and the other common non-AAC codecs must play in
+the next release. Approved: the FFmpeg decoders that need, FFmpeg's native AAC encoder and libswresample, all
+LGPL-2.1 parts of the FFmpeg already shipped. No GPL, nonfree or version3 parts, still no network protocols and
+no other encoder. Patents: the owner's note is that AC-3 and DTS (core) patents have expired; this is the owner's
+call, recorded here, not legal advice (LICENSE_AUDIT §3.1 is superseded for these components).
+
+**Decision.**
+
+1. The path to the car does not change: finished ADTS AAC files played by BMW MediaPlayer, cut by `audioCut`,
+   rotated as in revision 2; every rule of revision 2 (silence state machine, calls, driving, ADR-0020) stays as
+   it is. The UI does not know whether a file was copied or made.
+2. AAC tracks are copied as before. A track in AC-3, E-AC-3, DTS (the core, also of DTS-HD MA/HRA), TrueHD, MP3,
+   MP2, Opus, Vorbis, FLAC or PCM (and AAC that ADTS cannot carry) is decoded in the player, mixed to stereo,
+   resampled to 48 kHz and encoded as AAC-LC at 160 kbit/s by its own thread; the AAC packets go into the
+   same store as copied ones, with the film time of their first sound, so cuts, rotation, the clock and seeks
+   work unchanged (docs/PLAYER.md §4.3a). The compile-time flag `CD_AUDIO_TRANSCODE` of revision 1 is dropped.
+3. Stereo: the decoder's own downmix where it has one (AC-3/E-AC-3 with the mix levels the stream carries),
+   else libswresample with centre and surrounds at -3 dB, no LFE (ITU-R BS.775,
+   A/52 Lo/Ro) and the matrix scaled so that no sum exceeds full scale: no clipping, at the cost of a lower level
+   than the front channels had.
+4. 160 kbit/s fixed: FFmpeg's encoder needs more bits than the best AAC encoders for the same quality; 128 kbit/s
+   is its usual stereo setting, 160 leaves room for dense film sound; more buys nothing audible in a car and
+   costs tmpfs and RAM (1.2 MB per minute; the 16 MiB store holds about 14 minutes). The encoder's CPU barely
+   depends on the bitrate.
+5. Track choice by language first, codec second: a Russian AC-3 beats an English AAC; within one language a
+   dubbing first, then AAC (copied) before a track that is turned into AAC.
+6. `info.audio[]` gets `playable` and `transcode`; `hello.caps` gets `audio_transcode`. A codec outside the list
+   is still refused with `unsupported_audio_codec`.
+
+**Consequences.** Some CPU for the sound (measured on the desk, docs/PLAYER.md §4.3a; not measured on the car),
+more code in the release binary, two more FFmpeg libraries' worth of patent surface (owner's decision). The
+picture never waits for the sound thread. **Unverified on car:** the CPU on the Apollo Lake, the sound of the
+made AAC through MediaPlayer, the level after the downmix in the cabin.

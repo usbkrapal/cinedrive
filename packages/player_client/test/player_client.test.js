@@ -213,3 +213,48 @@ describe('player_client: robustness', () => {
         assert.strictEqual(parseArgs([], { CINEDRIVE_PLAYER_SOCK: '/tmp/p.sock' }).sockPath, '/tmp/p.sock');
     });
 });
+
+describe('player_client: non-AAC sound (ADR-0033) through the FAKE player', () => {
+    /** One session with the FIXTURE track set `audio`: the hello caps, the `info` tracks, the state it ends in, the error. */
+    async function run(audio, more, open) {
+        const dir = tmp.mkdtemp('cd-pc-');
+        const player = createFakePlayer(Object.assign({ sockPath: path.join(dir, 'p.sock'), ctlPath: path.join(dir, 'pc.sock'), shmDir: path.join(dir, 'shm'), w: 64, h: 48, fps: 20, stepMs: 2, durationMs: 1500, audio: audio }, more || {}));
+        await player.start();
+        const ctl = await connectPlayerCtl({ path: path.join(dir, 'pc.sock') }), p = await connectPlayer({ path: path.join(dir, 'p.sock') });
+        try {
+            const s = newSessionToken(), errors = [];
+            await ctl.openSession({ session: s, url: 'http://fake-torrserver.invalid/stream/fake?index=1&play', ttlMs: 60000 });
+            p.on('playerError', e => errors.push(e.code + ' ' + (e.detail || '')));
+            await p.open(Object.assign({ session: s }, open || {}));
+            await waitFor(() => ['Playing', 'Error'].indexOf(p.snapshot().state) >= 0);
+            return { caps: p.hello.caps, ctlCaps: ctl.hello.caps, audio: p.snapshot().info.audio, state: p.snapshot().state, errors: errors };
+        } finally { p.close(); ctl.close(); await player.stop(); tmp.rmrf(dir); }
+    }
+    const pick = r => r.audio.filter(x => x.selected).map(x => x.index);
+
+    it('AC-3, DTS, E-AC-3 only: the cap, playable + transcode on every track, the Russian AC-3 plays', async () => {
+        const r = await run('ac3-only', null, { audioLangs: ['ru'] });
+        assert.ok(r.caps.indexOf('audio_transcode') >= 0 && r.ctlCaps.indexOf('audio_transcode') >= 0);
+        assert.deepStrictEqual(r.audio.map(x => [x.codec, x.playable, x.transcode]), [['ac3', true, true], ['dts', true, true], ['eac3', true, true]]);
+        assert.deepStrictEqual([r.state, pick(r), r.errors], ['Playing', [1], []]);
+    });
+    it('the language before the codec: a Russian AC-3 over an English AAC; within a language AAC first', async () => {
+        assert.deepStrictEqual(pick(await run('default-ac3', null, { audioLangs: ['ru'] })), [1]);
+        assert.deepStrictEqual(pick(await run('several', null, { audioLangs: ['en'] })), [4]);
+        const t = await run('titles', null, { audioLangs: ['ru'] });
+        assert.deepStrictEqual([pick(t), t.audio[1].transcode, t.audio[2].transcode], [[3], true, false]);
+    });
+    it('a codec still not supported: not playable, the session fails naming it', async () => {
+        const r = await run('unplayable');
+        assert.deepStrictEqual(r.audio.map(x => [x.codec, x.playable]), [['wmav2', false], ['cook', false]]);
+        assert.deepStrictEqual([r.state, r.errors], ['Error', ['unsupported_audio_codec wmav2']]);
+    });
+    it('legacy-audio: a 0.1.5 player, AAC only, no new fields and no cap', async () => {
+        const r = await run('ac3-only', { legacyAudio: true });
+        assert.ok(r.caps.indexOf('audio_transcode') < 0);
+        assert.ok(r.audio.every(x => !('playable' in x) && !('transcode' in x)));
+        assert.deepStrictEqual([r.state, r.errors], ['Error', ['unsupported_audio_codec ac3']]);
+        assert.strictEqual(parseArgs(['--legacy-audio', '--audio', 'ac3-only'], {}).legacyAudio, true);
+        assert.strictEqual(parseArgs([], { CINEDRIVE_FAKE_LEGACY_AUDIO: '1' }).legacyAudio, true);
+    });
+});

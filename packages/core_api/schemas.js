@@ -19,7 +19,7 @@ const T = require('./core_api_types');
 const S = require('./core_api_settings');
 
 const PROTO = 1;                    // major: a mismatch closes the connection (error "proto")
-const API_VERSION = '1.3.0';        // semver of this table; minor = additive (new methods/fields)
+const API_VERSION = '1.4.0';        // semver of this table; minor = additive (new methods/fields)
 // 1.1: settings.test status `dns` + cause/clockSuspect, error code `dns`, net.state cached/reason/
 // cause/clockSuspect, diag.status net details + runtime, diag.net (docs/CORE_API.md §2.1, §9)
 // 1.2: error reports (ADR-0028): report.preview / report.send / report.pending, event
@@ -29,7 +29,9 @@ const API_VERSION = '1.3.0';        // semver of this table; minor = additive (n
 // settings.test (dns), diag.status (net.tmdbDns) and diag.net (dns.source, dns.quad9Cause); library.continue.list up to 50
 // 1.3: catalog.discover genreMatch / yearFrom / yearTo / minVotes / originCountry / releasedOnly,
 // setting catalog.filter (section «Фильтр», docs/CORE_API.md §5)
-const CAPS = ['settings', 'catalog', 'image', 'sources', 'playback', 'library', 'diag', 'cancel', 'report', 'api/1.0', 'api/1.1', 'api/1.2', 'api/1.3'];
+// 1.4 (ADR-0034): library.progress.save `durable` (false: the periodic save while playing, no fsync on
+// Core's loop); diag.status `relay` (https relay process, TLS, gaps, Core loop stalls); setting torrserver.tls12
+const CAPS = ['settings', 'catalog', 'image', 'sources', 'playback', 'library', 'diag', 'cancel', 'report', 'api/1.0', 'api/1.1', 'api/1.2', 'api/1.3', 'api/1.4'];
 
 const LIMITS = {
     maxLineBytes: 65536,            // ARCHITECTURE §4.1: a longer line closes the connection
@@ -102,6 +104,23 @@ const PB_PREPARE = obj({
     retried: opt({ type: 'bool' }),
     relay: opt({ type: 'bool' }),                              // https TorrServer through Core's relay (ADR-0029)
     stages: arr(obj({ name: { type: 'enum', values: ['torrent', 'preload', 'ctl', 'open'] }, ms: PB_STAGE_MS }), 8)
+});
+// 1.4 diag.status.relay (ADR-0034): the https relay process and what blocks event loops; codes, counts, timings only
+const MS_INT = { type: 'int', min: 0, max: 86400000 };
+const COUNT = { type: 'int', min: 0, max: 1000000000 };
+const STALLS = obj({ count: COUNT, maxMs: MS_INT, lastMs: opt(MS_INT), lastAgoS: opt({ type: 'int', min: 0, max: 31536000 }) });
+const RELAY_DIAG = obj({
+    mode: { type: 'enum', values: ['child', 'core'] },          // its own process, or inside Core (fallback / 0.1.5 way)
+    why: opt({ type: 'enum', values: ['start_failed', 'restart_failed', 'crashes', 'off'] }),
+    restarts: COUNT, relays: { type: 'int', min: 0, max: 64 }, rssMB: opt({ type: 'int', min: 0, max: 65536 }),
+    tls12: opt({ type: 'bool' }),                                // setting torrserver.tls12
+    last: opt(obj({ result: { type: 'string', max: 24, pattern: /^[a-z_]{1,24}$/ }, status: { type: 'int', min: 0, max: 999 },
+        bytes: { type: 'int', min: 0, max: Number.MAX_SAFE_INTEGER }, ms: MS_INT, maxGapMs: MS_INT, kbps: COUNT,
+        tls: opt({ type: 'string', max: 16, pattern: /^[A-Za-z0-9.]{1,16}$/ }), cipher: opt({ type: 'string', max: 64, pattern: /^[A-Za-z0-9_-]{1,64}$/ }),
+        resumed: { type: 'bool' }, agoS: { type: 'int', min: 0, max: 31536000 } })),
+    loop: STALLS,                                                // Core's event loop: 'loop stall' > 500 ms
+    relayLoop: STALLS,                                           // the relay process's loop
+    slowSaves: obj({ count: COUNT, maxMs: MS_INT })              // library.progress.save > 200 ms
 });
 const PB_HW = obj({ ok: { type: 'bool' }, reason: opt(T.text(64)), api: opt(T.text(16)), h264: opt(T.text(16)), hevc: opt(T.text(16)),
     openTimeouts: opt({ type: 'int', min: 0, max: 1000000 }) });   // > 0: hardware open hung, software only
@@ -282,6 +301,7 @@ const METHODS = {
             fileIndex: opt({ type: 'int', min: 1, max: 100000 }),
             item: T.ITEM,                                 // what is being played (progress/history key)
             title: opt(T.text(512)),                      // for the player's display/logs (no URL)
+            posterPath: opt(T.IMAGE_PATH),                // 0.1.6: the car's media display (player.carInfo), additive
             startMs: opt(T.MS),                           // absent = Core's stored progress if player.resume
             consentKeyedLink: { type: 'bool', default: false },
             release: opt(T.RELEASE)                       // 0.1.5: from an earlier reply; with fileIndex it stands in for a sourceId Core no longer knows
@@ -320,7 +340,8 @@ const METHODS = {
     },
     'library.progress.save': {
         summary: 'store position of a movie/episode (UI: every 10 s and on pause/stop); updates history',
-        args: { item: T.ITEM, posMs: T.MS, durationMs: T.MS, title: opt(T.text(512)), posterPath: opt(T.IMAGE_PATH), year: opt(T.YEAR) },
+        // 1.4: durable false = the periodic save while playing: written without fsync (ADR-0034); default true
+        args: { item: T.ITEM, posMs: T.MS, durationMs: T.MS, title: opt(T.text(512)), posterPath: opt(T.IMAGE_PATH), year: opt(T.YEAR), durable: opt({ type: 'bool' }) },
         reply: obj({ key: { type: 'string', max: 64 }, watched: { type: 'bool' } }),
         events: ['library.changed']
     },
@@ -374,7 +395,8 @@ const METHODS = {
                 version: opt(T.text(64)), hw: opt(PB_HW), lastPrepare: opt(PB_PREPARE),
                 lastPlayerError: opt(obj({ code: PB_CODE, op: T.text(32), at: T.EPOCH_MS })) }),
             // 1.2 (ADR-0028): is a report relay built in; reports waiting in the offline queue
-            reportRelay: opt(RELAY_STATE), reportsPending: opt({ type: 'int', min: 0, max: 5 })
+            reportRelay: opt(RELAY_STATE), reportsPending: opt({ type: 'int', min: 0, max: 5 }),
+            relay: opt(RELAY_DIAG)                          // 1.4 (ADR-0034)
         })
     },
     'diag.net': {

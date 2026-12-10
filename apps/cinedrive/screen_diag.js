@@ -114,6 +114,29 @@ function netTestText(app, r) {
     return { text: s, ok: !!(d.ok && h.ok) };
 }
 
+/** «3 (до 1.8 с)» / «0» for a stall counter of diag.status.relay */
+function stallText(app, st) {
+    if (!st || !(st.count > 0)) return '0';
+    return app.t('diag.relay.stall', { n: st.count, s: (st.maxMs / 1000).toFixed(1) });
+}
+
+/** diag.status.relay (1.4, ADR-0034) -> one line: where the https relay runs, the last relay's TLS and
+ *  pacing, event-loop stalls of Core and of the relay process. No URLs, tokens or secrets exist there. */
+function relayText(app, r) {
+    if (!r) return null;
+    const parts = [app.t('diag.relay.' + (r.mode === 'child' ? 'child' : 'core'))];
+    if (r.restarts > 0) parts.push(app.t('diag.relay.restarts', { n: r.restarts }));
+    if (r.rssMB > 0) parts.push(r.rssMB + ' MB');
+    if (r.tls12) parts.push('TLS 1.2');
+    const l = r.last;
+    if (l) {
+        parts.push(app.t('diag.relay.last', { tls: [l.tls, l.cipher].filter(Boolean).join(' ') || 'http', kbps: l.kbps | 0, gap: ((l.maxGapMs | 0) / 1000).toFixed(1) }));
+        if (l.resumed) parts.push(app.t('diag.relay.resumed'));
+    }
+    parts.push(app.t('diag.relay.stalls', { core: stallText(app, r.loop), relay: stallText(app, r.relayLoop), saves: r.slowSaves ? r.slowSaves.count | 0 : 0 }));
+    return parts.join(' · ');
+}
+
 function diagScreen(app) {
     const m = { s: { status: 'idle' }, net: null };
     const scr = { id: 'diag', initialFocus: 'diag:refresh', model: m };
@@ -146,6 +169,9 @@ function diagScreen(app) {
         if (s) {
             out.push(['diag.ui', app.t('diag.player') + ': player-ctl ' + s.player.ctl + ' · full screen ' + app.full.state(), 0]);
             if (s.runtime) out.push(['diag.system', app.t('diag.runtime', { node: String(s.runtime.node).slice(0, 32), openssl: String(s.runtime.openssl).slice(0, 32) }), 0]);
+            // 1.4 (ADR-0034): the https relay and event-loop stalls, left column (the right one is full on the car)
+            const rt = relayText(app, s.relay);
+            if (rt) out.push(['diag.relay', rt, 0]);
             out.push(['diag.core', s.version + ' · proto ' + s.proto + ' · api ' + s.api + ' · ' + s.platform + ' · up ' + s.uptimeS + ' s', 1]);
             out.push(['diag.core', 'settings ' + (s.settings.loaded ? 'ok' : 'error ' + (s.settings.error || '')) + ' · tmdb key ' + keySource(s.settings) + ' · parsers ' + s.settings.parsers + ' · torrservers ' + s.settings.torrservers, 1]);
             out.push(['diag.core', 'storage ' + (s.storage.readOnly ? 'read-only' : 'ok') + ' · bookmarks ' + s.storage.bookmarks + ' · history ' + s.storage.history + ' · progress ' + s.storage.progress + ' · cache ' + app.fmt.size(s.cache.imageBytes + s.cache.jsonBytes) + ' / ' + app.fmt.size(s.cache.maxBytes), 1]);
@@ -188,4 +214,4 @@ function diagScreen(app) {
     return scr;
 }
 
-module.exports = { keySource: keySource, netLines: netLines, errorLines: errorLines, leaseText: leaseText, netTestText: netTestText, diagScreen: diagScreen };
+module.exports = { keySource: keySource, netLines: netLines, errorLines: errorLines, leaseText: leaseText, netTestText: netTestText, relayText: relayText, diagScreen: diagScreen };

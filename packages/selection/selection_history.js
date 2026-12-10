@@ -6,8 +6,10 @@
 // (the "-GROUP" suffix of the release title), never links, hashes or titles of what was watched
 // beyond that short label. Later results from the same tracker/group get a small score bonus.
 //
-//   const h = createSelectionHistory({ dir, clock, log });  h.open();
-//   h.record(result);  h.bonus(result) -> 0..90;  h.close()
+//   const h = createSelectionHistory({ dir, clock, log, compactGate? });  h.open();
+//   h.record(result, {durable?});  h.bonus(result) -> 0..90;  h.maintain();  h.close()
+// record(r, {durable: false}) while a film plays: no fsync on Core's loop (ADR-0034); maintain() fsyncs it
+// once no film plays.
 
 const { Collection } = require('../storage/collection');
 
@@ -33,16 +35,18 @@ function keysOf(r) {
 function createSelectionHistory(opts) {
     const coll = new Collection({
         dir: opts.dir, name: 'playok', schema: 1, budget: 500, clock: opts.clock, log: opts.log ? opts.log.child('store') : null,
+        compactGate: typeof opts.compactGate === 'function' ? opts.compactGate : null,
         validate: v => !!v && Number.isInteger(v.n) && v.n >= 0
     });
     return {
         open: () => coll.open(),
         close: () => coll.close(),
-        record: r => {
+        record: (r, o) => {
             if (coll.readOnly) return false;
+            const w = { durable: !(o && o.durable === false) };
             keysOf(r).forEach(k => {
                 const prev = coll.get(k);
-                coll.put(k, { n: Math.min(1000, (prev ? prev.n : 0) + 1) });
+                coll.put(k, { n: Math.min(1000, (prev ? prev.n : 0) + 1) }, w);
             });
             return true;
         },
@@ -55,6 +59,7 @@ function createSelectionHistory(opts) {
             });
             return b;
         },
+        maintain: () => coll.maintain(),
         size: () => coll.size
     };
 }

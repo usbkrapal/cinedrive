@@ -16,7 +16,7 @@ the user's own TorrServer. Video only while parked. No content is included.
 | Process | Runtime | Code | Job |
 |---|---|---|---|
 | `cinedrive` OAP app (UI) | MainApp Node 8, app uid | `apps/cinedrive/` + `packages/*` (flattened, ADR-0010) | screens, focus/input, retained scene → mgu-render, park gate, car audio (MediaPlayer) |
-| `cinedrive-core` | system `/usr/bin/node` (Node 8), own internet uid | `services/cinedrive-core` + `packages/*` | settings + secrets, storage (JSON-lines, ADR-0005), TMDB, providers, TorrServer control, images |
+| `cinedrive-core` | system `/usr/bin/node` (Node 8), own internet uid | `services/cinedrive-core` + `packages/*` | settings + secrets, storage (JSON-lines, ADR-0005), TMDB, providers, TorrServer control, images; forks its https relay process `relay_main.js` (same uid, ADR-0034) |
 | `cinedrive-playerd` | native C11, own internet uid + `video` | `native/player` (release 0.1.0, ADR-0023) | HTTP Range, demux, HW/SW decode, MGVF frames (op 19), ADTS audio files |
 | `cinedrive-d.service` | root supervisor | `services/supervisor` + `native/launcher` + `native/peer_uid` (ADR-0024) | dirs, sockets, MGVF file, uid discovery, privilege drop, restarts |
 
@@ -189,7 +189,7 @@ Emulator patches: put a module in `dev/emu_patches/*.js` exporting `apply(staged
 | [0001](docs/adr/0001-runtime-split.md) | Node 8 UI app + Node 8 Core tool + native C player |
 | [0002](docs/adr/0002-renderer.md) | mgu-render/1, layer mode, retained scene in the app |
 | [0003](docs/adr/0003-player-decode-path.md) | MSDK HW first, libavcodec SW fallback, HEVC gated |
-| [0004](docs/adr/0004-audio-path.md) | BMW MediaPlayer + AAC passthrough; transcoding behind legal gate |
+| [0004](docs/adr/0004-audio-path.md) | BMW MediaPlayer + AAC passthrough; revision 3 (0.1.6): non-AAC sound turned into AAC-LC in the player (ADR-0033) |
 | [0005](docs/adr/0005-storage.md) | JSON-lines log + snapshots in Core's state dir |
 | [0006](docs/adr/0006-license.md) | MIT; LGPL FFmpeg subset; clean-room for copyleft references |
 | [0007](docs/adr/0007-provider-model-no-preset-sources.md) | User-configured parsers and TorrServer, no preset sources |
@@ -214,3 +214,5 @@ Emulator patches: put a module in `dev/emu_patches/*.js` exporting `apply(staged
 | [0030](docs/adr/0030-full-screen-film.md) | Film over the whole 1920x720 display, parked and in armed mode 3 in motion; BMW's strip shows with the controls; the left column is never claimed; setting `player.fullScreen`, automatic fallbacks |
 | [0031](docs/adr/0031-tmdb-official-host-and-dns.md) | TMDB only at its official hosts, no address setting; mocks through `dev/tmdb_mock_preload.js`; switch «Другой DNS для TMDB» (Quad9) for the TMDB hosts only |
 | [0032](docs/adr/0032-back-key.md) | Proposed, no code in the release: BMW's BACK or arrow as one step back, pause on leaving the app |
+| [0033](docs/adr/0033-non-aac-sound.md) | 0.1.6, owner's decision: AC-3, E-AC-3, DTS and other common non-AAC sound plays (LGPL FFmpeg decoders + native AAC encoder, stereo AAC to MediaPlayer as before); cap `audio_transcode`, `info.audio[].playable`; Selection ranks such releases as playable |
+| [0034](docs/adr/0034-https-relay-process-and-lazy-progress-fsync.md) | https film without stops: periodic progress saves without fsync (`durable: false`, API 1.4), compactions wait while playing; the https relay in its own Node process (fallback: in Core); loop-stall and TLS diagnostics; setting «TLS 1.2 для TorrServer» |

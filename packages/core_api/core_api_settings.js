@@ -59,12 +59,16 @@ const SETTINGS = {
     'torrservers': { group: 'torrserver', type: 'array', max: 4, of: { type: 'object', fields: TORRSERVER_ITEM_FIELDS }, default: [] },
     'torrserver.saveToDb': { group: 'torrserver', type: 'bool', default: false },
     'torrserver.keyedLinkConsent': { group: 'torrserver', type: 'bool', default: false },   // ADR-0016
+    // ADR-0034: «TLS 1.2 для TorrServer»: the https relay offers only TLS 1.2 (Node 8 + OpenSSL 1.1.1 with Go TLS 1.3, unproven)
+    'torrserver.tls12': { group: 'torrserver', type: 'bool', default: false },
     'player.resume': { group: 'player', type: 'bool', default: true },
     'player.autoNext': { group: 'player', type: 'bool', default: true },
     'player.seekStepS': { group: 'player', type: 'enum', values: [5, 10, 15, 30, 60], default: 10 },
     'player.audioLang': { group: 'player', type: 'enum', values: ['auto', 'ru', 'en', 'original', 'any'], default: 'auto' },
     'player.maxResolution': { group: 'player', type: 'enum', values: ['720p', '1080p', '2160p'], default: '1080p' },
     'player.fullScreen': { group: 'player', type: 'bool', default: true },                  // ADR-0030
+    // 0.1.6, experimental: title and poster for the car's media display (car_media_tag.js, docs/PLAYER.md §4.3)
+    'player.carInfo': { group: 'player', type: 'bool', default: false },
     'player.allowHevc': { group: 'player', type: 'bool', default: false },                  // ADR-0003: gated
     'playback.drivingMode': { group: 'playback', type: 'enum', values: ['pause', 'audioOnly', 'videoForPassengers'], default: 'pause' },
     // Stored with Core's clock; settings.set accepts {version: N} (accept) or {version: 0} (revoke);

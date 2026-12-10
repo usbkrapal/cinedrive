@@ -171,17 +171,18 @@ int cd_track_pick(const cd_track *t, int n, const cd_lang *want, int nwant)
         if (t[i].kind != CD_TK_EXTRA) only_extra = 0;
 #define USABLE(i, min) (t[i].playable >= (min) && (t[i].kind != CD_TK_EXTRA || only_extra))
     for (w = 0; w < nwant; w++) {
-        int first = -1;
+        int best = -1, best_score = -1;
         if (!want[w].c[0]) continue;
         for (i = 0; i < n; i++) {
+            int score;
             if (!USABLE(i, 2) || strcmp(t[i].lang.c, want[w].c) != 0) continue;
-            if (t[i].kind == CD_TK_DUB) return i;
-            if (first < 0) first = i;
+            score = (t[i].kind == CD_TK_DUB) * 2 + (t[i].playable >= 3);
+            if (score > best_score) { best = i; best_score = score; }
         }
-        if (first >= 0) return first;
+        if (best >= 0) return best;
     }
     /* level 1: the refusal then names the configuration */
-    for (level = 2; level >= 1; level--)
+    for (level = 3; level >= 1; level--)
         for (i = 0; i < n; i++)
             if (USABLE(i, level)) return i;
 #undef USABLE

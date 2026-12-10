@@ -8,7 +8,7 @@
 //   CINEDRIVE_PLATFORM    mgu (default) | emu
 //   CINEDRIVE_APP_UID     the app's uid, the only accepted peer            required on mgu
 //   CINEDRIVE_LOG_LEVEL   TRACE..FATAL (default INFO)
-//   CINEDRIVE_VERSION     reported in hello/diag.status (default 0.1.5)
+//   CINEDRIVE_VERSION     reported in hello/diag.status (default 0.1.6)
 //   CINEDRIVE_IMG_DIR     decoded pictures for the UI (default <state>/img; on mgu /run/cinedrive/img,
 //                         group A, prepared by the supervisor)
 //   CINEDRIVE_CACHE_DIR   TMDB JSON cache (default <state>/cache)
@@ -20,6 +20,9 @@
 //                         system resolver. The launcher rebuilds the environment on the car.
 //   CINEDRIVE_REPORT_URL  desk/emulator/e2e only: the error-report relay (https) used when this tree has
 //                         no report_relay.json (ADR-0028). On the car only the package file counts.
+//   CINEDRIVE_RELAY_PROCESS  0 = relay https films inside Core, as 0.1.5 did (desk comparisons only;
+//                         default: the relay process ./relay_main.js, ADR-0034). On the car the launcher
+//                         builds the environment, so there it is always the process (or Core's fallback).
 //   CINEDRIVE_TMDB_KEY    desk/emulator/e2e only: a TMDB key used like the built-in one when this tree
 //                         has no tmdb_builtin_key.json (ADR-0026). On the car the launcher rebuilds the
 //                         environment, so there the key comes only from the package file.
@@ -123,7 +126,7 @@ function main() {
         checkPeer: checkPeer,
         allowAnyPeer: false,            // never from main: every connection goes through checkPeer
         log: log,
-        version: env.CINEDRIVE_VERSION || '0.1.5',
+        version: env.CINEDRIVE_VERSION || '0.1.6',
         platform: platform,
         imgDir: env.CINEDRIVE_IMG_DIR || undefined,
         cacheDir: env.CINEDRIVE_CACHE_DIR || undefined,
@@ -132,7 +135,8 @@ function main() {
         builtinTmdbKey: builtin.key,
         builtinTmdbKeyError: builtin.error,  // diag.status tmdbKeyError: a damaged key file, not 'no key'
         reportRelayUrl: relay.url,
-        logRing: logRing
+        logRing: logRing,
+        relayProcess: env.CINEDRIVE_RELAY_PROCESS !== '0'
     });
     let stopping = false;
     const shutdown = sig => {

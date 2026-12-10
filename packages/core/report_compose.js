@@ -32,7 +32,8 @@
 // - library contents or watch history: only counts (diag.status). The title of the failing item
 //   is kept when the UI passes it (the user sees it in the preview);
 // - stream URLs, session or relay tokens: `status.player` is a whitelist of codes, flags and timings
-//   (playerPart), and its strings also lose every hex run of 32 or more characters.
+//   (playerPart), and its strings also lose every hex run of 32 or more characters. `status.relay`
+//   (ADR-0034: relay process, TLS protocol/cipher, gaps, loop stalls) is a whitelist too (relayPart).
 // Size: body <= MAX_BODY_BYTES; the oldest log lines go first (core log down to its newest 50 lines,
 // UI log down to 20 or to the sound summary, then the rest) until it fits,
 // and the preview reply (the body as a JSON string) stays under the IPC line limit.
@@ -434,6 +435,33 @@ function playerPart(dp, info, scrub) {
     return out;
 }
 
+/**
+ * `status.relay` (1.4, ADR-0034): where the https relay runs, the last relay's TLS facts and pacing, and
+ * event-loop stalls (Core, relay process) and slow progress saves. Copied field by field from
+ * diag.status.relay: codes, counts and timings only, never a URL, token or header.
+ */
+function relayPart(r) {
+    if (!r || typeof r !== 'object') return null;
+    const n = v => (typeof v === 'number' && isFinite(v) && v >= 0 ? Math.floor(v) : 0);
+    const code = (v, re) => (typeof v === 'string' && re.test(v) ? v : null);
+    const stalls = s => {
+        const o = { count: n(s && s.count), maxMs: n(s && s.maxMs) };
+        if (s && s.lastMs > 0) { o.lastMs = n(s.lastMs); o.lastAgoS = n(s.lastAgoS); }
+        return o;
+    };
+    const out = { mode: r.mode === 'child' ? 'child' : 'core', restarts: n(r.restarts), relays: n(r.relays), tls12: r.tls12 === true,
+        loop: stalls(r.loop), relayLoop: stalls(r.relayLoop), slowSaves: { count: n(r.slowSaves && r.slowSaves.count), maxMs: n(r.slowSaves && r.slowSaves.maxMs) } };
+    const why = code(r.why, /^[a-z_]{1,24}$/);
+    if (why) out.why = why;
+    if (r.rssMB > 0) out.rssMB = n(r.rssMB);
+    const l = r.last;
+    if (l && typeof l === 'object') {
+        out.last = { result: code(l.result, /^[a-z_]{1,24}$/) || 'error', status: n(l.status), bytes: n(l.bytes), ms: n(l.ms), maxGapMs: n(l.maxGapMs),
+            kbps: n(l.kbps), tls: code(l.tls, /^[A-Za-z0-9.]{1,16}$/), cipher: code(l.cipher, /^[A-Za-z0-9_-]{1,64}$/), resumed: l.resumed === true, agoS: n(l.agoS) };
+    }
+    return out;
+}
+
 function byteLen(s) { return Buffer.byteLength(s, 'utf8'); }
 
 /**
@@ -464,6 +492,7 @@ function composeReport(input) {
         storage: d.storage || null,
         cache: d.cache || null,
         player: playerPart(d.player, player, scrub),
+        relay: relayPart(d.relay),
         reportRelay: input.relay === 'configured' ? 'configured' : 'none'
     };
     const coreLines = (input.logLines || []).slice(-CORE_LOG_LINES).map(l => cut(scrub.line(l), LOG_LINE_CHARS));
@@ -522,7 +551,7 @@ function composeReport(input) {
     return { payload: payload, body: body, bytes: byteLen(body), truncated: truncated, logLines: logs.core.length, uiLines: logs.ui.length };
 }
 
-module.exports = {
+module.exports = { relayPart: relayPart,
     composeReport: composeReport, scrubber: scrubber, hostKind: hostKind, addressSummary: addressSummary,
     settingsSecrets: settingsSecrets, settingsHosts: settingsHosts,
     REPORT_SCHEMA: REPORT_SCHEMA, REPORT_KIND: REPORT_KIND, ORIGINS: ORIGINS, MAX_BODY_BYTES: MAX_BODY_BYTES, CORE_LOG_LINES: CORE_LOG_LINES, UI_LOG_LINES: UI_LOG_LINES

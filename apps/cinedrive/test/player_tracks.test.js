@@ -45,7 +45,7 @@ async function film(o, fn) {
         c.emit('state', { state: 'Resolving' });
         c.emit('info', { durationMs: DUR, audio: o.audio, subs: [] });
         c.emit('video', { path: '/dev/shm/mgu-video-cinedrive' });
-        if (o.error) { c.emit('playerError', { code: o.error }); c.emit('state', { state: 'Error' }); } else c.emit('state', { state: 'Playing' });
+        if (o.error) { c.emit('playerError', { code: o.error, detail: o.detail }); c.emit('state', { state: 'Error' }); } else c.emit('state', { state: 'Playing' });
         c.emit('time', { posMs: 600000, durationMs: DUR, bufferedMs: 6000 });
         await h.settle();
         const t = {
@@ -351,5 +351,56 @@ describe('the language setting picks the track', () => {
         assert.strictEqual(T.choose(THREE, null), null);
         assert.deepStrictEqual(['ru', 'en'].map(l => T.wantedLang({ 'ui.language': l })), ['ru', 'en']);
         assert.deepStrictEqual(['any', 'original', 'ru'].map(v => T.wantedLang({ 'ui.language': 'en', 'player.audioLang': v })), [null, 'original', 'ru']);
+    });
+});
+
+// ADR-0033: the 0.1.6 player sends playable + transcode with every track and turns AC-3, DTS ... into AAC itself
+describe('a 0.1.6 player: AC3, E-AC3, DTS tracks play', () => {
+    const made = (index, lang, codec, more) => tr(index, lang, codec, Object.assign({ playable: true, transcode: true, channels: 6 }, more || {}));
+    const MIXED = [made(1, 'rus', 'ac3', { selected: true, default: true }), made(2, 'eng', 'dts'), tr(3, 'eng', 'aac', { playable: true, transcode: false }), made(4, 'ukr', 'eac3', { channels: 8 })];
+    const caps = ['sw', 'audio_cut', 'audio_langs', 'audio_transcode'];
+    it('the list: not greyed, a number, codec and channels plainly, a mark; «Найти другую озвучку» stays', () => film({ audio: MIXED, caps: caps }, t => {
+        assert.ok(!t.open(), 'a Russian AC-3 that plays is no news');
+        t.tapKey('pl:audio');
+        assert.deepStrictEqual([0, 1, 2, 3].map(i => [t.text('pl:track' + i + ':name'), t.text('pl:track' + i + ':info')]), [
+            ['Русский', 'Дорожка 1 · AC3 · 5.1'], ['Английский', 'Дорожка 2 · DTS · 5.1'], ['Английский', 'Дорожка 3 · AAC · стерео'], ['Украинский', 'Дорожка 4 · E-AC3 · 7.1']]);
+        const text = t.h.host.theme.colors.text;
+        [0, 1, 2, 3].forEach(i => assert.strictEqual(t.h.find('pl:track' + i + ':name').props.color, text, 'not greyed: ' + i));
+        assert.deepStrictEqual([0, 1, 2, 3].map(i => !!t.h.find('pl:track' + i + ':mark:dot')), [true, false, false, false]);
+        assert.strictEqual(t.focus(), 'pl:track0');
+        assert.ok(t.h.find('pl:list:find'));
+    }));
+    it('a DTS track from the list: the same file from the same place, by its place', () => film({ audio: MIXED, caps: caps }, async t => {
+        t.tapKey('pl:audio'); t.tapKey('pl:track1'); await t.h.settle();
+        assert.strictEqual(t.toast(), '');
+        assert.deepStrictEqual([t.prepared.length, t.c.opens[1].audioTrack, t.c.opens[1].startMs], [1, 1, 600000]);
+    }));
+    it('«Язык озвучки»: a player without audio_langs gets the Russian AC-3 by the app\'s own choice', () => film({ audio: [tr(1, 'eng', 'aac', { selected: true, default: true, playable: true }), made(2, 'rus', 'ac3')], caps: ['sw', 'audio_cut'] }, t => {
+        assert.deepStrictEqual([t.c.opens.length, t.c.opens[1].audioTrack], [2, 1]);
+        assert.ok(!t.open());
+    }));
+    it('a codec still not supported: greyed, the message and the error name it in Russian and in English', async () => {
+        const WMA = [tr(1, 'rus', 'wmav2', { default: true, playable: false, transcode: false }), tr(2, 'eng', 'cook', { playable: false })];
+        await film({ audio: WMA, caps: caps, error: 'unsupported_audio_codec', detail: 'wmav2' }, t => {
+            assert.strictEqual(t.text('pl:list:msg'), 'Этот файл не воспроизвести: звук WMA, RealAudio пока не поддерживается. Найдите другую озвучку.');
+            assert.strictEqual(t.text('pl:track0:info'), 'WMA · стерео · пока не поддерживается');
+            t.input({ press: 'long' });
+            assert.strictEqual(t.text('pl:status'), 'Ошибка воспроизведения: плеер не умеет воспроизводить звук WMA');
+        });
+        await film({ audio: WMA, caps: caps, error: 'unsupported_audio_codec', detail: 'wmav2', set: { 'ui.language': 'en' } }, t => {
+            t.input({ press: 'long' });
+            assert.strictEqual(t.text('pl:status'), 'Playback error: the player cannot play WMA sound');
+        });
+        // a fault of a codec the player knows is no "cannot play"
+        await film({ audio: [made(1, 'rus', 'ac3', { default: true })], caps: caps, error: 'unsupported_audio_codec', detail: 'ac3 decoder_init' }, t => {
+            if (t.open()) t.input({ press: 'long' });
+            assert.strictEqual(t.text('pl:status'), 'Ошибка воспроизведения: кодек звука не поддерживается');
+        });
+    });
+    it('pure: playable from the player when it says so, else AAC only; codec names', () => {
+        assert.deepStrictEqual([{ codec: 'ac3', playable: true }, { codec: 'ac3' }, { codec: 'aac', playable: false }, { codec: 'aac' }, {}].map(T.playable), [true, false, false, true, true]);
+        assert.deepStrictEqual(['ac3', 'eac3', 'dts', 'truehd', 'pcm_s24le', 'wmav2', 'xyz'].map(c => T.codecName({ codec: c })), ['AC3', 'E-AC3', 'DTS', 'TrueHD', 'PCM', 'WMA', 'XYZ']);
+        assert.strictEqual(T.choose(MIXED.map(x => Object.assign({}, x, { selected: x.index === 3 })), 'ru').index, 1);
+        assert.ok(P.validateEvent('info', { audio: MIXED }).value.audio.every(x => x.playable === true), 'the client keeps the fields');
     });
 });

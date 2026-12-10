@@ -23,7 +23,10 @@
   `--enable-version3`. If linked statically into `playerd`, publish CINEDRIVE's full source and build
   scripts with each release so users can relink; ship FFmpeg source tarball, version, hash and
   configure line with each release.
-- No encoders in release builds until legal review (ADR-0004).
+- No encoders in release builds until legal review (ADR-0004). Revision (2026-12-09, ADR-0004 revision 3): the
+  owner approved FFmpeg's native AAC encoder, libswresample and the LGPL decoders for AC-3, E-AC-3, DTS, TrueHD,
+  MP3, MP2, Opus, Vorbis, FLAC, PCM and AAC; still LGPL-2.1 only, no other encoder, no protocols. Licence and patent
+  basis: ADR-0033.
 - The GPL emulator parts are dev tools, run as separate programs and never shipped in the app.
 - Fonts (OFL) and icons (MIT/ISC) ship with their licence texts; generated atlases inherit the font
   licence.

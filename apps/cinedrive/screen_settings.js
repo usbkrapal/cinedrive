@@ -155,6 +155,9 @@ function settingsScreen(app, args) {
         if (list.length < 4) p.add(ui.Button({ key: 'set:ts:add', label: app.t('settings.ts.add'), variant: 'primary', alignSelf: 'start', onPress: guard(() => app.open('editTs', { item: null })) }, t));
         p.add(kit.choiceRow(ctx, 'set:ts:db', app.t('settings.ts.saveToDb'), onOff(v('torrserver.saveToDb')), guard(() => set({ 'torrserver.saveToDb': !v('torrserver.saveToDb') }))));
         p.add(kit.choiceRow(ctx, 'set:ts:keyed', app.t('settings.ts.keyedConsent'), onOff(v('torrserver.keyedLinkConsent')), guard(() => set({ 'torrserver.keyedLinkConsent': !v('torrserver.keyedLinkConsent') }))));
+        // ADR-0034: an https TorrServer whose film stops every few seconds; the next film uses it
+        p.add(kit.choiceRow(ctx, 'set:ts:tls12', app.t('settings.ts.tls12'), onOff(v('torrserver.tls12')), guard(() => set({ 'torrserver.tls12': !v('torrserver.tls12') }))));
+        p.add(kit.para(ctx, 'set:ts:tls12Hint', app.t('settings.ts.tls12Hint'), { width: paneW(ctx), style: ctx.theme.type.secondary }));
     }
     function setMode(mode) {
         // off first and always, even when this UI already shows «Пауза» (a mode-3 save may still be on its way)
@@ -177,6 +180,9 @@ function settingsScreen(app, args) {
         p.add(kit.choiceRow(ctx, 'set:pl:hevc', app.t('settings.player.allowHevc'), onOff(v('player.allowHevc')), guard(() => set({ 'player.allowHevc': !v('player.allowHevc') }))));
         const full = !!app.settings && app.settings['player.fullScreen'] === true;       // an older Core without the key: off
         p.add(kit.choiceRow(ctx, 'set:pl:full', app.t('settings.player.fullScreen'), onOff(full), guard(() => set({ 'player.fullScreen': !full }))));
+        // experimental, off: title and poster on the car's media display (docs/PLAYER.md §4.3); an older Core without the key: off
+        const carInfo = !!app.settings && app.settings['player.carInfo'] === true;
+        p.add(kit.choiceRow(ctx, 'set:pl:carInfo', app.t('settings.player.carInfo'), onOff(carInfo), guard(() => set({ 'player.carInfo': !carInfo }))));
         // «Воспроизведение в движении» (ADR-0020)
         p.add(ui.Text({ key: 'set:drive:title', text: app.t('settings.drive.title'), style: t.type.secondaryStrong, color: t.colors.text }));
         const mode = v('playback.drivingMode');

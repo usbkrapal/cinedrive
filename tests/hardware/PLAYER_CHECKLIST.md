@@ -43,7 +43,8 @@ Record for every session:
 - [ ] glibc on the unit: `ldd --version` (expect 2.27, MGU_COMPATIBILITY).
 - [ ] On the **laptop**, for the release binary (`dist/cinedrive-playerd-x86_64`, built by
       `native/player/release/build.sh`): `sh native/player/release/audit_elf.sh dist/cinedrive-playerd-x86_64`
-      passes (max `GLIBC_2.17` measured in Docker, ≤ 2.27 required; NEEDED libc, libdl, libm,
+      passes (max `GLIBC_2.27` since 0.1.6 — libm's `expf`/`logf`/`powf`/`log2f`/`exp2f` of the audio code;
+      0.1.5 needed 2.17; ≤ 2.27 required; NEEDED libc, libdl, libm,
       libpthread only; MSDK/libva are dlopened). The Debian dev binary (`build/docker/`) is expected
       to **fail** this (glibc 2.36): never install it on the car.
 - [ ] The SHA-256 of the binary on the unit equals the line in `cinedrive-playerd-SHA256SUMS`.

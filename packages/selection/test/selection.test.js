@@ -21,6 +21,8 @@ function ev(r, o) {
     return E.evaluate(r, Object.assign({ mode: 'auto', prefs: { maxResolution: '1080p', allowHevc: false, audioLang: 'auto', uiLanguage: 'ru' }, caps: { hevc: false }, want: movie, now: Date.parse('2026-12-01') }, o || {}));
 }
 const codes = v => v.reasons.map(r => r.code);
+// a 0.1.5 player: AAC only, no `audio_transcode` in its hello (ADR-0004 rev 2)
+const OLD = { caps: { hevc: false, audioTranscode: false } };
 
 describe('selection/engine verdicts', () => {
     it('720p H.264 AAC is ok and beats 1080p and 480p in auto', () => {
@@ -50,17 +52,17 @@ describe('selection/engine verdicts', () => {
         assert.ok(ok.reasons.some(r => r.code === 'hevc_gated' && r.detail === 'allowed'));
         assert.strictEqual(ev(src('Fixture.Movie.2020.1080p.x264.10bit.AAC-FXG')).level, 'unsupported');
     });
-    it('AV1 / Xvid / unknown codec; non-AAC audio warns (car audio is AAC only)', () => {
+    it('AV1 / Xvid / unknown codec; non-AAC audio warns with a player that takes AAC only', () => {
         assert.strictEqual(ev(src('Fixture.Movie.2020.1080p.AV1.AAC-FXG')).level, 'unsupported');
         assert.strictEqual(ev(src('Fixture.Movie.2003.DVDRip.XviD.AC3-FXG')).level, 'unsupported');
-        const dts = ev(src('Fixture.Movie.2020.1080p.BluRay.x264.DTS-FXG'));
+        const dts = ev(src('Fixture.Movie.2020.1080p.BluRay.x264.DTS-FXG'), OLD);
         assert.strictEqual(dts.level, 'warn');
         assert.ok(codes(dts).indexOf('audio_dts') >= 0);
         const unk = ev(src('Fixture Movie 2020'));
         assert.strictEqual(unk.level, 'unknown');
     });
-    it('compat mode blocks non-AAC audio and punishes unknowns; data_saver prefers small files', () => {
-        assert.strictEqual(ev(src('Fixture.Movie.2020.720p.x264.AC3-FXG'), { mode: 'compat' }).level, 'unsupported');
+    it('compat mode blocks non-AAC audio (an AAC-only player) and punishes unknowns; data_saver prefers small files', () => {
+        assert.strictEqual(ev(src('Fixture.Movie.2020.720p.x264.AC3-FXG'), Object.assign({ mode: 'compat' }, OLD)).level, 'unsupported');
         const small = src('Fixture.Movie.2020.720p.x264.AAC-FXG', { size: 1 * GiB });
         const big = src('Fixture.Movie.2020.720p.x264.AAC-FXG', { size: 9 * GiB, infohash: '3'.repeat(40) });
         assert.ok(ev(small, { mode: 'data_saver' }).score > ev(big, { mode: 'data_saver' }).score);
@@ -92,11 +94,11 @@ describe('selection/engine verdicts', () => {
         assert.ok(codes(ev(keyed)).indexOf('keyed_link') >= 0);
         assert.ok(!E.needsKeyedConsent(src('Fixture.Movie.720p')));
     });
-    it('the wanted dubbing with playable sound comes first, whatever the score; then the rest', () => {
+    it('the wanted dubbing with playable sound comes first, whatever the score; then the rest (an AAC-only player)', () => {
         const T2 = { dub: 'Фикстура (2020) 480p x264 AAC | D', quiet: 'Фикстура (2020) 1080p x264 | MVO', none: 'Fixture.Movie.2020.720p.WEB-DL.x264.AAC-FXG', eng: 'Fixture.Movie.2020.720p.ENG.x264.AAC-FXG',
             orig: 'Фикстура / Fixture (2020) 720p x264 AAC Original Eng + Sub Rus', ac3: 'Фикстура (2020) 720p x264 AC3 | D', dead: 'Фикстура (2020) 720p x264 AAC | D ', hevc: 'Фикстура (2020) 720p HEVC AAC | D' };
         const order = audioLang => Object.keys(T2).map(k => {
-            const r = src(T2[k], { seeders: k === 'dead' ? 0 : 50 }), v = ev(r, { prefs: { maxResolution: '1080p', audioLang: audioLang, uiLanguage: 'ru' } });
+            const r = src(T2[k], { seeders: k === 'dead' ? 0 : 50 }), v = ev(r, Object.assign({ prefs: { maxResolution: '1080p', audioLang: audioLang, uiLanguage: 'ru' } }, OLD));
             assert.ok(checkValue(T.VERDICT, v).ok);
             return { k: k, rank: E.rankOf(v, r, 'auto') };
         }).sort((a, b) => a.rank - b.rank).map(x => x.k);
@@ -153,7 +155,7 @@ describe('selection/engine: series releases for a movie request (screenshot 06)'
         const ep = src('Fixture.Show.S01E02.720p.WEB-DL.x264.AAC-FXG', { seeders: 5000 });
         const remux = src('Fixture.Movie.2020.1080p.BluRay.REMUX.x264.DTS-FXG', { seeders: 3, size: 30 * GiB });
         const hevc = src('Fixture.Movie.2020.1080p.WEB-DL.HEVC.AAC-FXG', { seeders: 500 });
-        const list = [ep, remux, hevc].map(r => { const v = ev(r); return { r: r, verdict: v, rank: E.rankOf(v, r, 'auto') }; });
+        const list = [ep, remux, hevc].map(r => { const v = ev(r, OLD); return { r: r, verdict: v, rank: E.rankOf(v, r, 'auto') }; });
         const by = t => list.filter(x => x.r === t)[0];
         assert.ok(by(remux).verdict.score < by(ep).verdict.score, 'the case QA found: the movie scores lower');
         assert.ok(by(remux).rank < by(ep).rank, 'still ranks first');
@@ -219,5 +221,45 @@ describe('selection/history', () => {
         const withH = ev(r, { historyBonus: x => h.bonus(x) }), without = ev(r);
         assert.ok(withH.score > without.score);
         h.close();
+    });
+});
+
+describe('selection/engine: sound the player turns into AAC (ADR-0033, cap audio_transcode)', () => {
+    const rank = (t, o, c) => { const r = src(t, o), v = ev(r, c); return { v: v, rank: E.rankOf(v, r, 'auto') }; };
+    it('AC-3, E-AC-3, DTS, TrueHD: playable, an `info` reason with detail "transcode", no warn; FLAC and MP3 no reason at all', () => {
+        [['AC3', 'audio_ac3'], ['DDP5.1', 'audio_eac3'], ['DTS-HD.MA', 'audio_dts'], ['TrueHD', 'audio_truehd']].forEach(c => {
+            const v = ev(src('Fixture.Movie.2020.1080p.BluRay.x264.' + c[0] + '-FXG'));
+            assert.strictEqual(v.level, 'ok', c[0]);
+            assert.deepStrictEqual(v.reasons.filter(r => /^audio_(ac3|eac3|dts|truehd|unknown)$/.test(r.code)).map(r => [r.code, r.severity, r.detail]), [[c[1], 'info', 'transcode']], c[0]);
+            assert.ok(checkValue(T.VERDICT, v).ok, 'fits contract v1: no new code');
+        });
+        ['FLAC', 'MP3'].forEach(c => {
+            const v = ev(src('Fixture.Movie.2020.720p.WEB-DL.x264.' + c + '-FXG'));
+            assert.strictEqual(v.level, 'ok', c);
+            assert.ok(!v.reasons.some(r => /^audio_(unknown|ac3|eac3|dts|truehd)$/.test(r.code)), c);
+        });
+        // a release that does not say caps (Core before the player's first hello): the player of this package
+        assert.strictEqual(E.evaluate(src('Fixture.Movie.2020.720p.x264.AC3-FXG'), { mode: 'auto', prefs: {}, want: movie }).level, 'ok');
+    });
+    it('compat: a minus, no longer a block; an old player (no cap) keeps the 0.1.5 rules', () => {
+        const c = ev(src('Fixture.Movie.2020.720p.x264.AC3-FXG'), { mode: 'compat' });
+        assert.strictEqual(c.level, 'warn');
+        assert.ok(c.reasons.some(r => r.code === 'audio_ac3' && r.severity === 'minus' && r.detail === 'transcode'));
+        const old = ev(src('Fixture.Movie.2020.720p.x264.AC3-FXG'), OLD);
+        assert.ok(old.reasons.some(r => r.code === 'audio_ac3' && r.severity === 'minus' && !r.detail));
+    });
+    it('the Russian dubbing in AC-3 is in the first tier; AAC stays ahead of the same release in AC-3 or DTS', () => {
+        const ac3 = rank('Фикстура (2020) 720p x264 AC3 | D'), aac = rank('Фикстура (2020) 720p x264 AAC | D'), dts = rank('Фикстура (2020) 720p x264 DTS | D');
+        const eng = rank('Fixture.Movie.2020.720p.ENG.x264.AAC-FXG');
+        assert.ok(aac.rank < ac3.rank && ac3.rank < dts.rank, [aac.rank, ac3.rank, dts.rank].join(' '));
+        assert.ok(ac3.rank < eng.rank, 'the language counts more than the codec');
+        assert.ok(ac3.rank < 25000 && dts.rank < 25000, 'first tier');
+        assert.ok(rank('Фикстура (2020) 720p x264 AC3 | D', null, OLD).rank > 25000, 'an AAC-only player: not in the first tier');
+        assert.strictEqual(E.pickAuto([ac3, eng].map(x => ({ verdict: x.v, rank: x.rank })), 'auto').rank, ac3.rank);
+    });
+    it('reason texts: what the player does, in Russian and English', () => {
+        assert.strictEqual(X.explain({ code: 'audio_ac3', severity: 'info', detail: 'transcode' }, 'ru'), 'Звук AC-3 (Dolby Digital): плеер переводит в AAC');
+        assert.strictEqual(X.explain({ code: 'audio_dts', severity: 'info', detail: 'transcode' }, 'en'), 'DTS audio: the player turns it into AAC');
+        assert.strictEqual(X.explain({ code: 'audio_dts', severity: 'minus' }, 'en'), 'DTS audio: may play without sound');
     });
 });

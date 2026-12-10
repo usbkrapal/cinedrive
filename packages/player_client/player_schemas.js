@@ -44,7 +44,8 @@ const REPLIES = {
         fileId: { type: 'int', min: 1, max: 4294967295 }, path: { type: 'string', max: 1024 },
         startMs: { type: 'int', min: -10000, max: 864000000 }, untilMs: { type: 'int', min: -10000, max: 864000000 },
         dueMonoMs: { type: 'int', min: 0, max: Number.MAX_SAFE_INTEGER }, posMs: { type: 'int', min: -10000, max: 864000000 },
-        bytes: { type: 'int', min: 0, max: Number.MAX_SAFE_INTEGER }, final: { type: 'bool' }
+        bytes: { type: 'int', min: 0, max: Number.MAX_SAFE_INTEGER }, final: { type: 'bool' },
+        tagBytes: opt({ type: 'int', min: 0, max: 65536 })          // 0.1.6: the ID3 tag in front of the sound (audioTag)
     })
 };
 
@@ -55,7 +56,9 @@ const CTL_COMMANDS = {
         url: { type: 'url', max: 2048 },                          // http/https, no userinfo
         auth: opt(obj({ user: { type: 'string', max: 128 }, password: { type: 'string', max: 256 } })),
         title: opt({ type: 'string', max: 512 }),
-        ttlMs: opt({ type: 'int', min: 1000, max: 600000 })       // default 60000 (ARCHITECTURE §5.3)
+        ttlMs: opt({ type: 'int', min: 1000, max: 600000 }),      // default 60000 (ARCHITECTURE §5.3)
+        // 0.1.6, experimental: base64 of an ID3v2.3 tag (≤ 40960 bytes) for the car's media display (cap audio_tag)
+        audioTag: opt({ type: 'string', max: 54616, pattern: /^[A-Za-z0-9+/]+={0,2}$/ })
     },
     'session.revoke': { session: SESSION },
     status: {}
@@ -68,7 +71,7 @@ const EVENTS = {
         durationMs: opt(MEDIA_MS),
         container: opt({ type: 'string', max: 32 }),
         video: opt(obj({ codec: { type: 'string', max: 32 }, profile: opt({ type: 'string', max: 64 }), w: { type: 'int', min: 0, max: 16384 }, h: { type: 'int', min: 0, max: 16384 }, fps: opt({ type: 'number', min: 0, max: 1000 }), decoder: opt({ type: 'string', max: 16 }), pixfmt: opt({ type: 'string', max: 32 }) })),
-        audio: { type: 'array', max: 64, of: obj({ index: { type: 'int', min: 0, max: 63 }, codec: { type: 'string', max: 32 }, channels: opt({ type: 'int', min: 0, max: 64 }), default: opt({ type: 'bool' }), selected: opt({ type: 'bool' }), lang: opt({ type: 'string', max: 16 }), title: opt({ type: 'string', max: 256 }) }) },   // title: since 0.1.5, at most 120 bytes
+        audio: { type: 'array', max: 64, of: obj({ index: { type: 'int', min: 0, max: 63 }, codec: { type: 'string', max: 32 }, channels: opt({ type: 'int', min: 0, max: 64 }), default: opt({ type: 'bool' }), selected: opt({ type: 'bool' }), lang: opt({ type: 'string', max: 16 }), title: opt({ type: 'string', max: 256 }), playable: opt({ type: 'bool' }), transcode: opt({ type: 'bool' }) }) },   // title: since 0.1.5, at most 120 bytes; playable, transcode: since 0.1.6 (ADR-0033)
         subs: opt({ type: 'array', max: 64, of: { type: 'object', fields: {} } })
     }),
     video: obj({ w: { type: 'int', min: 16, max: 2048 }, h: { type: 'int', min: 16, max: 2048 }, path: { type: 'string', max: 256 }, matrix: { type: 'enum', values: ['bt709', 'bt601'] }, range: opt({ type: 'enum', values: ['full', 'limited'] }), fill: opt({ type: 'bool' }) }),

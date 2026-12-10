@@ -24,8 +24,12 @@
 //   diagNetMs (tests only): {dns, https, total} overrides diag.net's time budget.
 // - playerCtlPath: the player's player-ctl.sock (CINEDRIVE_PLAYER_CTL_SOCK); without it
 //   playback.prepare answers player_down.
-// - streamProxy (tests; default packages/core/stream_proxy.js): relays an https TorrServer to the
-//   http-only player on 127.0.0.1 (ADR-0029). It listens only once an https stream is opened.
+// - streamProxy (tests; default packages/core/relay_host.js): relays an https TorrServer to the
+//   http-only player on 127.0.0.1 (ADR-0029). Since 0.1.6 the relay runs in its own Node process
+//   (services/cinedrive-core/relay_main.js, ADR-0034), started with the first https film; Core's loop
+//   (fsync, picture decoding, JSON) no longer stops a film. relayProcess: false (or
+//   CINEDRIVE_RELAY_PROCESS=0 in main.js) relays inside Core as in 0.1.5; the same happens by itself
+//   when the process cannot start.
 // - The socket is chmod'ed to opts.socketMode (default 0600) after every listen(); `checkPeer`
 //   (SO_PEERCRED) admits only the app uid. Without checkPeer every connection is refused (fail
 //   closed) unless allowAnyPeer is set.
@@ -48,10 +52,14 @@ const { createSources } = require('./core_sources');
 const { createPlayback } = require('./core_playback');
 const { createReports } = require('./core_reports');
 const { createStreamProxy } = require('./stream_proxy');
+const { createRelayHost } = require('./relay_host');
+const { createPlayActivity } = require('./play_activity');
+const { createLoopMonitor } = require('../log/loop_monitor');
 const { createCatalog } = require('../catalog/catalog_service');
 const { createJsonCache } = require('../catalog/tmdb_cache');
 const { createImageStore } = require('../images/image_store');
 const { createImageService } = require('../images/image_service');
+const { createCarMediaTag } = require('./car_media_tag');
 const { createSelectionHistory } = require('../selection/selection_history');
 const { createIpcServer } = require('../ipc/ipc_server');
 const api = require('../core_api/schemas');
@@ -103,8 +111,23 @@ function createCore(opts) {
     const builtinTmdbKey = typeof opts.builtinTmdbKey === 'string' ? opts.builtinTmdbKey.trim() : '';
     if (builtinTmdbKey) addSecret(builtinTmdbKey);
     const settings = new Settings({ dir: opts.stateDir, log: log.child('settings'), clock: clock, appUid: opts.appUid, builtinTmdbKey: builtinTmdbKey, builtinTmdbKeyError: opts.builtinTmdbKeyError });
-    const library = createLibrary({ dir: opts.stateDir, clock: clock, log: log, onChange: (what, key) => broadcast('library.changed', key ? { what: what, key: key } : { what: what }) });
-    const history = createSelectionHistory({ dir: opts.stateDir, clock: clock, log: log });
+    // ADR-0034: compactions (4 fsyncs on Core's loop) wait while a film plays or is relayed
+    const activity = createPlayActivity({ windowMs: opts.playWindowMs });
+    const library = createLibrary({ dir: opts.stateDir, clock: clock, log: log, compactGate: activity.compactGate, onChange: (what, key) => broadcast('library.changed', key ? { what: what, key: key } : { what: what }) });
+    const history = createSelectionHistory({ dir: opts.stateDir, clock: clock, log: log, compactGate: activity.compactGate });
+    // ADR-0034: once no film plays (no periodic save for 30 s, or a durable save, and no https relay open),
+    // fsync what periodic saves left in the page cache and run the compactions the gate deferred. For an
+    // https film the leave save still finds the relay open, so without this they would wait for the next
+    // film and run during it.
+    const maintainMs = opts.maintainMs > 0 ? opts.maintainMs : 10000;
+    let maintainTimer = null;
+    function maintain() {
+        if (!activity.compactGate()) return 0;
+        let n = 0;
+        try { n = library.maintain(); history.maintain(); } catch (e) { log.warn('storage maintenance failed', { code: e && e.code }); }
+        if (n) log.info('storage compacted while idle', { collections: n });
+        return n;
+    }
     const reports = createReports({ dir: opts.stateDir, http: http, relayUrl: opts.reportRelayUrl || '', clock: clock, log: log.child('report'), version: version,
         startDelayMs: opts.reportStartDelayMs, onChange: v => broadcast('report.changed', v) });
     const net = createNetState({ clock: clock, onChange: v => { broadcast('net.state', v); if (v && v.state === 'ok') reports.onNetOk(); } });
@@ -120,10 +143,57 @@ function createCore(opts) {
     let playback = null;
     const sources = createSources({ settings: settings, catalog: catalog, http: serviceHttp(http, net, 'parser'), history: history, caps: () => playback.caps(), clock: clock, log: log.child('sources') });
     // same trust rules as the TorrServer control calls: Core's http defaults carry no extra `ca`
-    const streamProxy = opts.streamProxy || createStreamProxy({ log: log.child('relay') });
+    const streamProxy = opts.streamProxy || (opts.relayProcess === false ? createStreamProxy({ log: log.child('relay') })
+        : createRelayHost({ log: log.child('relay'), env: opts.relayEnv || process.env, script: opts.relayScript }));
+    activity.setRelayBusy(() => { const st = streamProxy.stats ? streamProxy.stats() : null; return !!st && st.relays > 0; });
     playback = createPlayback({ streamProxy: streamProxy, settings: settings, sources: sources, library: library, history: history, http: serviceHttp(http, net, 'torrserver'), stateDir: opts.stateDir,
         playerCtlPath: opts.playerCtlPath, connectCtl: opts.connectCtl, version: version, clock: clock, log: log.child('playback'),
-        pollMs: opts.pollMs, preloadStallMs: opts.preloadStallMs, preloadIntervalMs: opts.preloadIntervalMs, workBudgetMs: opts.workBudgetMs });
+        pollMs: opts.pollMs, preloadStallMs: opts.preloadStallMs, preloadIntervalMs: opts.preloadIntervalMs, workBudgetMs: opts.workBudgetMs,
+        carTag: createCarMediaTag({ http: serviceHttp(tmdbHttp, net, 'images'), log: log.child('car') }) });
+
+    // ADR-0034: what blocks Core's loop (and so, in the fallback, the relay); 'loop stall' > 500 ms
+    const relayCount = () => { try { return streamProxy.stats().relays | 0; } catch (e) { return 0; } };
+    const loopMon = createLoopMonitor({ log: log.child('loop'), thresholdMs: opts.stallMs, fields: () => ({ relays: relayCount() }) });
+    const slowSaves = { count: 0, maxMs: 0 };
+    /** diag.status.relay: codes, counts and timings only (no URLs, no tokens) */
+    function relayDiag() {
+        const mono = loopMon.now();
+        const r = typeof streamProxy.diag === 'function' ? streamProxy.diag() : null;
+        let st = {};
+        try { st = streamProxy.stats() || {}; } catch (e) { st = {}; }
+        const stalls = (s, lastMs, lastAt) => {
+            const o = { count: s.count | 0, maxMs: Math.round(s.maxMs) | 0 };
+            if (lastMs > 0) { o.lastMs = Math.round(lastMs); o.lastAgoS = Math.max(0, Math.round((mono - lastAt) / 1000)); }
+            return o;
+        };
+        const lm = loopMon.stats(), ll = lm.last[lm.last.length - 1];
+        const rs = r && r.stalls ? r.stalls : { count: 0, maxMs: 0, last: null };
+        const out = {
+            mode: r ? r.mode : 'core', restarts: r ? r.restarts | 0 : 0, relays: Math.min(64, st.relays | 0),
+            loop: stalls(lm, ll ? ll.ms : 0, ll ? ll.atMs : 0),
+            relayLoop: stalls(rs, rs.last ? rs.last.ms : 0, rs.last ? rs.last.atMs : 0),
+            slowSaves: { count: slowSaves.count, maxMs: slowSaves.maxMs }
+        };
+        if (r && r.why) out.why = r.why;
+        else if (!r) out.why = 'off';
+        if (r && r.rss > 0) out.rssMB = Math.round(r.rss / 1048576);
+        out.tls12 = settings.value('torrserver.tls12') === true;
+        const last = st.last;
+        if (last) {
+            out.last = { result: /^[a-z_]{1,24}$/.test(last.result) ? last.result : 'error', status: last.status | 0, bytes: Math.max(0, Math.floor(last.bytes) || 0),
+                ms: last.ms | 0, maxGapMs: last.maxGapMs | 0, kbps: last.kbps | 0, resumed: last.resumed === true, agoS: Math.max(0, Math.round((mono - last.at) / 1000)) };
+            if (last.tls && /^[A-Za-z0-9.]{1,16}$/.test(last.tls)) out.last.tls = last.tls;
+            if (last.cipher && /^[A-Za-z0-9_-]{1,64}$/.test(last.cipher)) out.last.cipher = last.cipher;
+        }
+        return out;
+    }
+    /** a library.progress.save that took longer than 200 ms (fsync on Core's loop) */
+    function saveTook(ms, durable) {
+        if (ms <= 200) return;
+        slowSaves.count++;
+        if (ms > slowSaves.maxMs) slowSaves.maxMs = Math.round(ms);
+        log.warn('progress.save slow', { ms: Math.round(ms), durable: durable, relays: relayCount() });
+    }
 
     function applyCacheBudget() {
         const total = (settings.value('cache.maxMB') || 128) * 1048576;
@@ -147,7 +217,8 @@ function createCore(opts) {
             imageStore: imageStore, jsonCache: jsonCache, net: net, version: version, platform: opts.platform || 'emu',
             clock: clock, startedAt: startedAt, broadcast: broadcast, applyCacheBudget: applyCacheBudget, log: log,
             tmdbHttp: tmdbHttp, tmdbDns: tmdbDns, dnsStatus: dnsStatus, diagNetMs: opts.diagNetMs,
-            reports: reports, logRing: opts.logRing || null, reportSecrets: builtinTmdbKey ? [builtinTmdbKey] : []
+            reports: reports, logRing: opts.logRing || null, reportSecrets: builtinTmdbKey ? [builtinTmdbKey] : [], activity: activity,
+            relayDiag: relayDiag, saveTook: saveTook
         });
         server = createIpcServer({
             path: opts.socketPath,
@@ -165,6 +236,9 @@ function createCore(opts) {
         });
         await server.listen();
         started = true;
+        loopMon.start();
+        maintainTimer = setInterval(maintain, maintainMs);
+        if (maintainTimer.unref) maintainTimer.unref();
         playback.warmup();
         log.info('core started', { version: version, proto: PROTO, api: api.API_VERSION });
         // where names come from (no addresses): on the car 'lease' is expected once the uplink is online
@@ -175,6 +249,11 @@ function createCore(opts) {
     }
 
     async function stop() {
+        loopMon.stop();
+        // first: a relay process that gets SIGTERM with Core (systemd stops the unit) is not started again
+        const relayClosed = streamProxy.close();
+        if (maintainTimer) clearInterval(maintainTimer);
+        maintainTimer = null;
         if (server) await server.close();
         server = null;
         library.close();
@@ -182,12 +261,12 @@ function createCore(opts) {
         playback.close();
         reports.close();
         tmdbDns.changed();
-        await streamProxy.close();
+        await relayClosed;
         if (started) log.info('core stopped');
         started = false;
     }
 
-    return { start: start, stop: stop, settings: settings, library: library, net: net, imageStore: imageStore, jsonCache: jsonCache, sources: sources, playback: playback, reports: reports, PROTO: PROTO };
+    return { start: start, stop: stop, settings: settings, library: library, activity: activity, relayDiag: relayDiag, loopMonitor: loopMon, maintain: maintain, net: net, imageStore: imageStore, jsonCache: jsonCache, sources: sources, playback: playback, reports: reports, PROTO: PROTO };
 }
 
 module.exports = { createCore: createCore, PROTO: PROTO, imageBudget: imageBudget, IMG_RAM_CAP_MGU: IMG_RAM_CAP_MGU };

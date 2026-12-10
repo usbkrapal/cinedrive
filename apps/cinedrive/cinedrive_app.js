@@ -33,7 +33,7 @@ const { createFullScreen } = require('./full_screen');
 
 // Fallback only: the running version is the manifest's (ctx.spec.version, app.json). Kept equal to app.json
 // by apps/cinedrive/test/app.test.js, so a release bump changes package.json, app.json and this together.
-const APP_VERSION = '0.1.5';
+const APP_VERSION = '0.1.6';
 const MAIN = 'MAIN';
 const FRONT_CCU = 'de.bmw.infotainment.controlelements.FrontCCU';
 const SETTINGS = 'SETTINGS';            // the kit's settings screen (tracked by the kit when the app has settings)

@@ -6,6 +6,141 @@ on a car end to end; 0.1.5 has not been run on a car at all.** Car observations 
 reported by a human and marked as such. Every test result below comes from a laptop (macOS, emulator)
 or Docker (linux/amd64).
 
+## 0.1.6 (unreleased)
+
+**Not released, not run on a car.** All results come from a laptop or Docker (STATUS.md "0.1.6").
+
+### https без остановок
+
+Car report (human, 0.1.5): a film from an https TorrServer plays 5-8 s, then waits, again and again; the same film
+over plain http plays smoothly. Desk diagnosis (ADR-0034, not proven in the car): Core's single event loop stops
+for as long as a synchronous fsync takes, and with it the https relay; the position is saved every 10 s while the
+film plays, so the stops repeat. **Not run on a car.**
+
+- **No fsync on Core's loop while a film plays.** The save every 10 s goes to the page cache only
+  (`library.progress.save {durable: false}`, API 1.4); pause, stop, end, leaving the player and Core's stop still
+  write to the flash at once. Compactions of the position files wait while a film plays or is relayed. A power cut
+  while playing may resume the film up to about 40-50 s earlier than where it stopped (Linux defaults, not
+  measured on the car). Compactions put off during a film run once it has ended.
+- **The https relay runs in its own small process** (`relay_main.js`, forked by Core with the same node and user),
+  so nothing Core does (saving, decoding pictures, JSON, settings, reports) can stop a film. It listens on
+  127.0.0.1 only, gets the TorrServer's login only over a private channel, is started again on the same address if
+  it dies (the player's own reconnect then continues the film) and ends with Core. If it cannot run, Core relays
+  as before.
+- **Setting «TLS 1.2 для TorrServer»** (Settings → TorrServer, off): for an https TorrServer whose film keeps
+  stopping; the relay then uses TLS 1.2 only.
+- **Diagnostics**: `loop stall` lines when Core's or the relay's event loop is blocked for more than 0.5 s,
+  `progress.save slow` above 0.2 s, and per relay the TLS version, cipher, session reuse, the longest gap between
+  data and the average rate. The same in «Сообщить разработчику» and on the Diagnostics screen (no addresses or keys).
+- Desk proof (real TorrServer, Core, relay and player; Core's fsync slowed to 0.5-3 s, link 2 Mbit/s for a 1.57
+  Mbit/s film): see STATUS.md "0.1.6: https film without stops".
+
+### Звук AC3, E-AC3, DTS и другие
+
+(ADR-0033, owner's decision.)
+
+What the car showed with 0.1.5 (sound, owner's report): a film whose only sound was AC-3 did not start,
+`player.error:unsupported_audio_codec [ac3]`.
+
+- **The player turns the sound into AAC itself**: AC-3, E-AC-3, DTS (the core, also of DTS-HD), TrueHD, MP3, MP2,
+  Opus, Vorbis, FLAC and PCM are decoded, mixed to stereo and encoded as AAC-LC 160 kbit/s 48 kHz. AAC tracks are
+  copied as before. The way to the car does not change: finished AAC files played by BMW MediaPlayer, with every
+  silence rule for driving, calls and pauses as in 0.1.5 (ADR-0004 revision 3, docs/PLAYER.md §4.3a).
+- **Stereo only**, and quieter than the original front channels: centre and surrounds at −3 dB, no LFE, never
+  clipped. AC-3 and E-AC-3 use the mix levels the film carries.
+- **Track choice: the language first, then the codec.** A Russian AC-3 beats an English AAC; within one language a
+  dubbing first, then AAC.
+- **The audio list** («Звук» in the film): AC3, E-AC3 and DTS tracks are no longer grey; every row says number,
+  codec and channels («Дорожка 2 · AC3 · 5.1»), and any of them can be chosen. «Язык озвучки» picks them too.
+  «Найти другую озвучку» is unchanged.
+- **Sources**: «Звук AC3» instead of «Звук AC3 не играет»; such releases are no longer ranked down, so a Russian
+  dubbing in AC-3 comes first like one in AAC. Among otherwise equal releases AAC stays a little ahead (no CPU for
+  its sound). Dubbing detection is unchanged.
+- **A codec the player still cannot play is named**: «Ошибка воспроизведения: плеер не умеет воспроизводить звук
+  WMA» / "the player cannot play WMA sound"; such a track stays grey in the list.
+- With a player that cannot turn sound into AAC (0.1.5, no cap `audio_transcode`) the app and Core keep the 0.1.5
+  rules.
+
+**Release player and licences**
+
+- The release FFmpeg gains the LGPL decoders above, FFmpeg's own AAC encoder and libswresample. Still LGPL-2.1 only:
+  no GPL, nonfree or version3 parts, no network protocols, no muxers, no other encoder. The release audit checks the
+  exact component list. THIRD_PARTY_NOTICES.md and LICENSE_AUDIT §3.1 updated; the patent position is the owner's
+  decision recorded in ADR-0033 (not legal advice).
+- The stripped player grows from 3.7 to 4.9 MiB.
+- The GitHub release notes (`release/publish.py`) state the new decoders, the AAC encoder and the owner's patent
+  position (they still said "No encoder of any kind is shipped").
+- The component audit checks hwaccels and filters too and has a negative test (`test_audit.sh`) in the build.
+- **The release player needs exactly glibc 2.27** (0.1.5: 2.17): libm float functions of the audio code. The unit
+  has 2.27; "the player starts at all" is the first car check of 0.1.6 (CAR_TEST_PLAN Z0).
+
+**Fixed after review (desk)**
+
+- A start, seek or track switch on an AC-3/DTS track waits for 5 s of made AAC, not 10 s (desk: AC-3 about 0.29 s
+  instead of 0.48 s to Playing).
+- Ambisonic Opus (and any layout libswresample refuses) plays instead of being silent with a log line per packet.
+- A track that never gives sound ends in «плеер не умеет воспроизводить звук …» (the app goes back to the track
+  before) instead of a silent film.
+- A damaged Vorbis packet no longer silences the rest of the film: the decoder is opened again after errors and at
+  every seek.
+- Garbage packet times no longer overflow (the sanitizer build aborted; a release build made sound at absurd times).
+- The glibc 2.27 release test measures the sync of its AAC too (it was skipped there).
+
+**Known limits (desk only)**
+
+- Not checked on a car: CPU and heat of the sound thread on the Apollo Lake, how the made AAC sounds through
+  MediaPlayer, the loudness after the downmix, sync in the cabin. On the desk the sound thread used 86-106 CPU-s per
+  film hour in a tight loop (up to 167 for silent AC-3, the worst case) and about 270 in real-time play under
+  emulation.
+- DTS-HD was tested only with its core (FFmpeg cannot write DTS-HD); Atmos and DTS-HD extensions are not decoded.
+- A 6-channel track without a channel layout is taken as 5.1: its fourth channel is dropped as LFE.
+
+**For developers**
+
+- `info.audio[]` carries `playable` and `transcode`, `hello.caps` `audio_transcode`, `status` a `transcode` block
+  (PLAYER_CLIENT.md). The UI client keeps the new fields (`player_schemas.js`; it dropped unknown ones).
+- Core: `caps().audioTranscode`; Source Selection returns `audio_ac3` … with severity `info` and detail `transcode`
+  (no new reason code, contract v1 unchanged).
+- `dev/fake_player.js` plays by the 0.1.6 rules (new set `ac3-only`; `unplayable` is now WMA and RealAudio;
+  `--legacy-audio` / `CINEDRIVE_FAKE_LEGACY_AUDIO=1` for a 0.1.5 player); the FAKE Core rates such releases
+  playable. The simulator's test film has a Russian AC-3 5.1 track (default) and an English AAC one.
+
+### Постеры (progressive JPEG)
+
+What the car showed with 0.1.5 (pictures): Core logged `picture not usable` with `why: "JPEG: unsupported progressive JPEG"`,
+and some TMDB posters and backdrops stayed placeholders.
+
+- **Progressive JPEG pictures are shown.** Core's own JPEG decoder now reads progressive JPEG (spectral selection
+  and successive approximation, as TMDB and libjpeg write it). TMDB serves some sizes of some pictures as progressive
+  and other sizes of the same picture as baseline, with no rule per size, so asking for other sizes could not fix
+  this. The decode still runs in short slices between which Core answers the UI and relays the film; progressive
+  pictures are capped at 4 Mpx and 64 scans (the largest size the app asks for, a w1280 poster, is 2.5 Mpx).
+- **A picture size that cannot be used is tried once at the next smaller size** (a format the decoder does not read,
+  too many pixels, more than 2 MiB, or a refusal by TMDB), so such a picture is shown a little softer instead of not at
+  all.
+- **No retry storm for broken pictures.** A picture Core cannot use at any size it tried stays a placeholder for the
+  session, and Core does not download it again for an hour (before, a picture over 2 MiB or refused by TMDB was
+  downloaded again every 15 s while it was on screen). Temporary failures are asked again after 15 s, 30 s, 60 s ...
+  at most every 5 minutes per picture.
+- The JPEG colour conversion works in smaller steps, so a decode blocks Core's event loop for shorter times (also for
+  baseline pictures).
+
+### Название и постер на приборах (экспериментально, выключено)
+
+- Setting «Название и постер на приборах (экспериментально)» (`player.carInfo`, off). On: every sound file the player
+  cuts starts with an ID3v2.3 tag: the film's title («S1E2 Сериал» for an episode), its TMDB poster (small JPEG) and
+  «start / length» of the film as the artist line. Off: the files are byte for byte as before.
+- **Not checked on a car.** The car's own bar and times still show the cut file, not the film: a file that claims the
+  film's length would bring back the 0.1.3 freeze (docs/PLAYER.md §4.3 "Car media display"). Car checks: CAR_TEST_PLAN K.
+
+### Known limits
+
+- Not run on a car (STATUS.md "Release test results").
+- The sound clock can misjudge sync when the car's `currentItemTime` events are old or its getter answers are late (audio rig
+  cases `play/events` and `play/late-ticks`). Present since 0.1.5, not new in 0.1.6; a fix is planned for 0.1.7 after a car report.
+- One e2e assertion («the player takes the clock», AC-3 5.1 fixture) fails in some runs; the cause is the test, not the player.
+- Whether the car's media display shows the title and poster is unknown (setting off by default).
+
 ## 0.1.5 (experimental)
 
 The first release after 0.1.3: it also contains everything prepared as 0.1.4, which was never published (other

@@ -9,7 +9,9 @@
 # --disable-everything + allow-list (ADR-0003, ADR-0006); see docs/PLAYER.md "Release build plan".
 #
 # The ffmpeg CLI is installed only to GENERATE synthetic test clips (testsrc2 + sine) inside the
-# container and to decode reference frames for the pixel checks. It is never shipped.
+# container and to decode reference frames for the pixel checks. It is never shipped. Its encoders
+# (AC-3, E-AC-3, DTS, TrueHD, MP3, Opus, ...) make the audio fixtures of the transcode tests: test
+# image only, the release FFmpeg has the AAC encoder and nothing else (release/ffmpeg_configure.sh).
 #
 #   docker build --platform linux/amd64 -t cinedrive-player-dev native/player/docker
 FROM debian:bookworm
@@ -18,13 +20,13 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       build-essential cmake pkg-config \
-      libavformat-dev libavcodec-dev libavutil-dev libswscale-dev \
+      libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
       ffmpeg python3 procps ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
 # Record exact versions in the image for the build log (docs/PLAYER.md asks for them in reports).
 RUN (dpkg-query -W -f='${Package} ${Version}\n' libavformat-dev libavcodec-dev libavutil-dev \
-      libswscale-dev ffmpeg gcc cmake libc6) > /etc/cinedrive-player-dev.versions \
+      libswscale-dev libswresample-dev ffmpeg gcc cmake libc6) > /etc/cinedrive-player-dev.versions \
  && cat /etc/cinedrive-player-dev.versions
 
 WORKDIR /src

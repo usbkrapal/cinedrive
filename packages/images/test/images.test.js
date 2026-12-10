@@ -12,6 +12,7 @@ const { createImageStore } = require('../image_store');
 const { createImageService } = require('../image_service');
 const { createCancelSource } = require('../../networking/cancel_token');
 const { encodeJpeg } = require('./fake_jpeg_encoder');
+const { picture } = require('./fixture_picture');
 const { encodePng, decodePng: decodeTrustedPng, crc32 } = require('../../ui/png_codec');
 const { createNodeHttpAdapter } = require('../../providers/test/lib/node_http_adapter');
 
@@ -69,9 +70,10 @@ describe('images/jpeg_decoder', () => {
         assert.strictEqual(g.rgba[0], g.rgba[1]);
         assert.strictEqual(g.rgba[3], 255);
     });
-    it('refuses progressive, CMYK-like and oversized images without allocating them', () => {
+    it('refuses arithmetic coding, lossless, CMYK-like and oversized images without allocating them', () => {
         const src = synth(16, 16);
-        assert.throws(() => J.decodeJpeg(encodeJpeg(src, 16, 16, { sof: 0xc2 })), e => e.code === 'EJPEG_UNSUPPORTED');
+        assert.throws(() => J.decodeJpeg(encodeJpeg(src, 16, 16, { sof: 0xc9 })), e => e.code === 'EJPEG_UNSUPPORTED' && /arithmetic/.test(e.message));
+        assert.throws(() => J.decodeJpeg(encodeJpeg(src, 16, 16, { sof: 0xc3 })), e => e.code === 'EJPEG_UNSUPPORTED' && /lossless/.test(e.message));
         const big = encodeJpeg(src, 16, 16);
         const sof = big.indexOf(Buffer.from([0xff, 0xc0]));
         const huge = Buffer.from(big); huge[sof + 5] = 0xff; huge[sof + 6] = 0xff; huge[sof + 7] = 0xff; huge[sof + 8] = 0xff;
@@ -92,6 +94,83 @@ describe('images/jpeg_decoder', () => {
             try { const d = J.decodeJpeg(b, { maxPixels: 1000000 }); assert.strictEqual(d.rgba.length, d.w * d.h * 4); } catch (e) { assert.ok(/^EJPEG/.test(e.code), 'mutation ' + i + ': ' + e.code + ' ' + e.message); }
         }
         assert.ok(Date.now() - started < 20000, 'fuzz loop bounded');
+    });
+});
+
+describe('images/jpeg_decoder: progressive (SOF2)', () => {
+    const rd = n => fs.readFileSync(path.join(FIX, n));
+    /** A progressive file of one 8x8 grey component with `n` DC refinement scans (they need no Huffman table). */
+    function manyScans(n) {
+        const seg = (m, body) => { const len = body.length + 2; return [0xff, m, len >> 8, len & 255].concat(body); };
+        let b = [0xff, 0xd8].concat(seg(0xdb, [0].concat(new Array(64).fill(1))), seg(0xc2, [8, 0, 8, 0, 8, 1, 1, 0x11, 0]));
+        for (let i = 0; i < n; i++) b = b.concat(seg(0xda, [1, 1, 0x00, 0, 0, 0x10]), [0x00]);
+        return Buffer.from(b.concat([0xff, 0xd9]));
+    }
+
+    it('decodes to exactly the pixels of the same picture as baseline (jpegtran pairs: 4:2:0, 4:4:4 + restarts, grey, 4:2:2 deep refinement)', () => {
+        ['420', '444r', 'gray', '422s'].forEach(v => {
+            const prog = rd('fixture_prog_' + v + '_prog.jpg'), base = rd('fixture_prog_' + v + '_base.jpg');
+            assert.strictEqual(J.jpegInfo(prog).progressive, true, v);
+            assert.strictEqual(J.jpegInfo(base).progressive, false, v);
+            const p = J.decodeJpeg(prog), b = J.decodeJpeg(base);
+            assert.deepStrictEqual([p.w, p.h], [161, 121], v);
+            assert.ok(p.rgba.equals(b.rgba), v + ': progressive and baseline differ, psnr ' + psnr(p.rgba, b.rgba));
+            if (v !== 'gray') assert.ok(psnr(p.rgba, picture(161, 121)) > 28, v + ' psnr vs source ' + psnr(p.rgba, picture(161, 121)));
+        });
+    });
+    it('the sips-made picture made progressive matches macOS ImageIO like the baseline one (PSNR ≥ 35 dB)', () => {
+        const p = J.decodeJpeg(rd('fixture_small_97x61_prog.jpg'));
+        const ref = decodeTrustedPng(rd('fixture_small_97x61.ref.png'));
+        assert.ok(psnr(p.rgba, ref.rgba) >= 35, 'psnr ' + psnr(p.rgba, ref.rgba));
+        assert.ok(p.rgba.equals(J.decodeJpeg(rd('fixture_small_97x61.jpg')).rgba));
+    });
+    it('a 500 px poster and a 1280 px backdrop (cjpeg -progressive) decode async in slices, equal to sync', async () => {
+        for (const f of [['fixture_prog_poster_500x750.jpg', 500, 750], ['fixture_prog_backdrop_1280x720.jpg', 1280, 720]]) {
+            const buf = rd(f[0]);
+            let turns = 0, longest = 0, last = Date.now();
+            const tick = () => { const t = Date.now(); longest = Math.max(longest, t - last); last = t; turns++; };
+            const timer = setInterval(tick, 1);
+            const d = await J.decodeJpegAsync(buf, { sliceMs: 8 });
+            clearInterval(timer);
+            assert.deepStrictEqual([d.w, d.h], [f[1], f[2]]);
+            assert.ok(psnr(d.rgba, picture(f[1], f[2])) > 29, f[0] + ' psnr ' + psnr(d.rgba, picture(f[1], f[2])));
+            assert.ok(d.rgba.equals(J.decodeJpeg(buf).rgba), f[0] + ' async = sync');
+            assert.ok(turns >= 3, f[0] + ': the event loop got turns (' + turns + ')');
+            // a loose bound (shared CI machines); the measured gaps are in STATUS.md (dev/jpeg_bench.js)
+            assert.ok(longest < 500, f[0] + ': longest event-loop gap ' + longest + ' ms');
+        }
+    });
+    it('caps: progressive ≤ 4 Mpx (coefficients are kept until the last scan), ≤ 64 scans', () => {
+        const big = Buffer.from(rd('fixture_prog_420_prog.jpg'));
+        const sof = big.indexOf(Buffer.from([0xff, 0xc2]));
+        big.writeUInt16BE(2100, sof + 5); big.writeUInt16BE(2100, sof + 7);        // 4.41 Mpx
+        assert.throws(() => J.decodeJpeg(big), e => e.code === 'EJPEG_TOO_LARGE');
+        assert.throws(() => J.decodeJpeg(big, { maxProgressivePixels: 5000000 }), e => /^EJPEG/.test(e.code) && e.code !== 'EJPEG_TOO_LARGE');
+        const ok = J.decodeJpeg(manyScans(64));
+        assert.deepStrictEqual([ok.w, ok.h, ok.rgba[0]], [8, 8, 128]);
+        assert.throws(() => J.decodeJpeg(manyScans(65)), e => e.code === 'EJPEG' && /too many scans/.test(e.message));
+    });
+    it('bad progressive scan headers, truncation and random corruption throw EJPEG* or decode; never hang', () => {
+        const base = rd('fixture_prog_422s_prog.jpg');
+        const sos = base.indexOf(Buffer.from([0xff, 0xda]));
+        const bad = Buffer.from(base);
+        bad[sos + 4 + 1 + bad[sos + 4] * 2] = 5;            // the first scan (DC, Ss = Se = 0) gets Ss = 5 > Se
+        assert.throws(() => J.decodeJpeg(bad), e => e.code === 'EJPEG' && /progressive scan/.test(e.message));
+        for (let cut = 2; cut < base.length; cut += 97) {
+            try { J.decodeJpeg(base.slice(0, cut)); } catch (e) { assert.ok(/^EJPEG/.test(e.code), 'cut ' + cut + ': ' + e.code + ' ' + e.message); }
+        }
+        let seed = 777;
+        const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed; };
+        const started = Date.now();
+        ['fixture_prog_420_prog.jpg', 'fixture_prog_444r_prog.jpg', 'fixture_prog_422s_prog.jpg'].forEach(n => {
+            const src = rd(n);
+            for (let i = 0; i < 150; i++) {
+                const b = Buffer.from(src);
+                for (let k = 0; k < 1 + rnd() % 6; k++) b[rnd() % b.length] = rnd() & 255;
+                try { const d = J.decodeJpeg(b, { maxPixels: 1000000 }); assert.strictEqual(d.rgba.length, d.w * d.h * 4); } catch (e) { assert.ok(/^EJPEG/.test(e.code), n + ' mutation ' + i + ': ' + e.code + ' ' + e.message); }
+            }
+        });
+        assert.ok(Date.now() - started < 30000, 'fuzz loop bounded');
     });
 });
 
@@ -239,7 +318,8 @@ describe('images/image_service over loopback HTTP', () => {
             hits++;
             if (req.url === '/t/p/w342/fixturePoster1.jpg') { res.writeHead(200, { 'Content-Type': 'image/jpeg' }); res.end(jpeg); return; }
             if (req.url === '/t/p/w92/fixtureLogo.png') { res.writeHead(200); res.end(encodePng(20, 10, synth(20, 10))); return; }
-            if (req.url === '/t/p/w342/fixtureProgressive.jpg') { res.writeHead(200); res.end(encodeJpeg(synth(16, 16), 16, 16, { sof: 0xc2 })); return; }
+            if (req.url === '/t/p/w342/fixtureProgressive.jpg') { res.writeHead(200); res.end(fs.readFileSync(path.join(FIX, 'fixture_prog_poster_500x750.jpg'))); return; }
+            if (req.url === '/t/p/w342/fixtureArithmetic.jpg') { res.writeHead(200); res.end(encodeJpeg(synth(16, 16), 16, 16, { sof: 0xc9 })); return; }
             if (req.url === '/t/p/w342/fixtureHuge.jpg') { res.writeHead(200); res.end(Buffer.alloc(3 * 1024 * 1024, 1)); return; }
             if (/^\/t\/p\/w342\/fixtureHang\d+\.jpg$/.test(req.url)) { hanging.push(res); req.on('close', () => { closedHang++; }); return; }   // a host that never answers
             res.writeHead(404); res.end();
@@ -324,19 +404,22 @@ describe('images/image_service over loopback HTTP', () => {
         const ok = await s.get({ path: '/fixturePoster1.jpg', size: 'w342', w: 40, h: 40, fit: 'cover' });
         assert.strictEqual(ok.w, 40);
     });
-    it('a progressive JPEG is downloaded once an hour, not on every retry, and the log says why', async () => {
+    it('an unsupported JPEG (arithmetic coding) is downloaded once an hour, not on every retry, and the log says why', async () => {
         const store = createImageStore({ dir: path.join(dir, 'img-bad') });
         store.open();
-        let now = 1000, fetched = 0, body = encodeJpeg(synth(16, 16), 16, 16, { sof: 0xc2 }), status = 200;
+        let now = 1000, fetched = 0, body = encodeJpeg(synth(16, 16), 16, 16, { sof: 0xc9 }), status = 200;
         const warned = [];
         const s = createImageService({ store: store, clock: () => now, log: { warn: (m, f) => warned.push(m + ': ' + f.why), debug() {}, info() {} },
             http: { request: () => { fetched++; return Promise.resolve({ status: status, body: body }); } } });
         const get = p => s.get({ path: p, size: 'w342', w: 8, h: 8, fit: 'cover' }).then(() => 'ok', e => e.ipcCode);
         assert.strictEqual(await get('/fixtureA.jpg'), 'upstream');
+        assert.strictEqual(fetched, 2, 'the asked size and one smaller size');
         assert.strictEqual(await get('/fixtureA.jpg'), 'upstream');
-        assert.strictEqual(fetched, 1, 'no second download');
+        assert.strictEqual(fetched, 2, 'no second download');
         assert.strictEqual(await get('/fixtureB.jpg'), 'upstream');
-        assert.deepStrictEqual(warned, ['picture not usable: JPEG: unsupported progressive JPEG']);
+        assert.deepStrictEqual(warned, ['picture not usable: JPEG: unsupported arithmetic-coded JPEG', 'picture not usable: unsupported image format at w342, trying w300']);
+        const detail = await s.get({ path: '/fixtureA.jpg', size: 'w342', w: 8, h: 8, fit: 'cover' }).then(() => null, e => e.ipcDetail);
+        assert.strictEqual(detail, 'unsupported image format', 'the UI keeps its placeholder on this detail');
         now += 3600000;
         body = jpeg;
         assert.strictEqual(await get('/fixtureA.jpg'), 'ok', 'asked again after an hour');
@@ -349,14 +432,55 @@ describe('images/image_service over loopback HTTP', () => {
         assert.strictEqual(await get('/fixtureC.jpg'), 'ok');
         assert.ok(warned.indexOf('picture not usable: HTTP 503') > 0, warned.join());
     });
+    it('a size that cannot be used is fetched once more at the next smaller size, which is then remembered', async () => {
+        const store = createImageStore({ dir: path.join(dir, 'img-smaller') });
+        store.open();
+        const asked = [], warned = [];
+        const arith = encodeJpeg(synth(16, 16), 16, 16, { sof: 0xc9 });
+        const answer = {
+            '/w342/fixtureArith.jpg': { status: 200, body: arith }, '/w300/fixtureArith.jpg': { status: 200, body: jpeg },
+            '/w1280/fixtureBig.jpg': Promise.reject(Object.assign(new Error('big'), { code: 'ETOOBIG' })), '/w780/fixtureBig.jpg': { status: 200, body: jpeg },
+            '/w500/fixtureRefused.jpg': { status: 400, body: Buffer.alloc(0) }, '/w342/fixtureRefused.jpg': { status: 200, body: jpeg },
+            '/w342/fixtureGone.jpg': { status: 200, body: arith }, '/w300/fixtureGone.jpg': { status: 404, body: Buffer.alloc(0) },
+            '/w92/fixtureTiny.jpg': { status: 200, body: arith },
+            '/w500/fixtureBusyHost.jpg': { status: 503, body: Buffer.alloc(0) }
+        };
+        answer['/w1280/fixtureBig.jpg'].catch(() => {});
+        const s = createImageService({ store: store, log: { warn: (m, f) => warned.push(f.why), debug() {}, info() {} },
+            http: { request: o => { const k = o.url.replace('https://image.tmdb.org/t/p', ''); asked.push(k); return Promise.resolve(answer[k] || { status: 404, body: Buffer.alloc(0) }); } } });
+        const get = (p, size) => s.get({ path: p, size: size, w: 30, h: 45, fit: 'cover' }).then(r => r.w + 'x' + r.h, e => e.ipcCode + ' ' + e.ipcDetail);
+        assert.strictEqual(await get('/fixtureArith.jpg', 'w342'), '30x45');
+        assert.strictEqual(await get('/fixtureBig.jpg', 'w1280'), '30x45');
+        assert.strictEqual(await get('/fixtureRefused.jpg', 'w500'), '30x45');
+        assert.deepStrictEqual(asked.splice(0), ['/w342/fixtureArith.jpg', '/w300/fixtureArith.jpg', '/w1280/fixtureBig.jpg', '/w780/fixtureBig.jpg', '/w500/fixtureRefused.jpg', '/w342/fixtureRefused.jpg']);
+        assert.strictEqual(s.stats().smaller, 3);
+        assert.ok(warned.indexOf('image too large at w1280, trying w780') >= 0 && warned.indexOf('image refused at w500, trying w342') >= 0, warned.join());
+        // evicted from the store: the size that worked is asked directly
+        store.clear();
+        assert.strictEqual(await get('/fixtureArith.jpg', 'w342'), '30x45');
+        assert.deepStrictEqual(asked.splice(0), ['/w300/fixtureArith.jpg']);
+        // the smaller size is missing (404): the asked size's reason is told, nothing remembered
+        assert.strictEqual(await get('/fixtureGone.jpg', 'w342'), 'upstream unsupported image format');
+        assert.strictEqual(await get('/fixtureGone.jpg', 'w342'), 'upstream unsupported image format');
+        assert.strictEqual(asked.splice(0).length, 4);
+        // no smaller size than w92: remembered at once
+        assert.strictEqual(await get('/fixtureTiny.jpg', 'w92'), 'upstream unsupported image format');
+        assert.strictEqual(await get('/fixtureTiny.jpg', 'w92'), 'upstream unsupported image format');
+        assert.deepStrictEqual(asked.splice(0), ['/w92/fixtureTiny.jpg']);
+        // 5xx is no fault of the size: no smaller size, nothing remembered (the UI backs off)
+        assert.strictEqual(await get('/fixtureBusyHost.jpg', 'w500'), 'upstream images HTTP 503');
+        assert.deepStrictEqual(asked.splice(0), ['/w500/fixtureBusyHost.jpg']);
+    });
     it('PNG with alpha comes out premultiplied; errors map to contract codes', async () => {
         const x = svc();
         const r = await x.s.get({ path: '/fixtureLogo.png', size: 'w92', fit: 'none' });
         assert.deepStrictEqual([r.w, r.h], [20, 10]);
         await rejectsCode(x.s.get({ path: '/missing.jpg', size: 'w342', fit: 'cover' }).catch(e => { throw Object.assign(e, { code: e.ipcCode }); }), /^not_found$/);
-        const prog = await x.s.get({ path: '/fixtureProgressive.jpg', size: 'w342', fit: 'cover' }).then(() => null, e => e);
-        assert.strictEqual(prog.ipcCode, 'upstream');
-        assert.ok(/unsupported/.test(prog.ipcDetail));
+        const prog = await x.s.get({ path: '/fixtureProgressive.jpg', size: 'w342', w: 200, h: 300, fit: 'cover' });
+        assert.deepStrictEqual([prog.w, prog.h, prog.bytes], [200, 300, 240000], 'a progressive JPEG is shown (0.1.6)');
+        const arith = await x.s.get({ path: '/fixtureArithmetic.jpg', size: 'w342', fit: 'cover' }).then(() => null, e => e);
+        assert.strictEqual(arith.ipcCode, 'upstream');
+        assert.ok(/unsupported/.test(arith.ipcDetail));
         const huge = await x.s.get({ path: '/fixtureHuge.jpg', size: 'w342', fit: 'cover' }).then(() => null, e => e);
         assert.strictEqual(huge.ipcCode, 'upstream');
     });

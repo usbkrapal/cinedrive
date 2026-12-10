@@ -60,7 +60,7 @@ DESCRIPTION = ('Фоновый сервис приложения CINEDRIVE: ка
 # Store platform floors (MGU_COMPATIBILITY section 0 "Version floors"; ML release/build.py REQUIRES).
 TOOL_REQUIRES = {'mgu-uplink': '0.7.3', 'mgu-deploy': '0.7.17'}
 SUPERVISOR_FILES = ('identity.json', 'identity.js', 'setup.js', 'supervisor.js', 'activate.js', 'check.js')
-ENTRIES = ('services/cinedrive-core/main.js',) + tuple('services/supervisor/' + n for n in SUPERVISOR_FILES if n.endswith('.js'))
+ENTRIES = ('services/cinedrive-core/main.js', 'services/cinedrive-core/relay_main.js') + tuple('services/supervisor/' + n for n in SUPERVISOR_FILES if n.endswith('.js'))
 NATIVE_FILES = {'bin/cinedrive-launch': 'static', 'services/cinedrive-core/peer_uid.node': 'napi'}
 PLAYER = 'bin/cinedrive-playerd'
 EXECUTABLES = {'bin/cinedrive-launch', PLAYER, 'check.sh'}

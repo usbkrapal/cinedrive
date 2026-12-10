@@ -51,7 +51,24 @@ describe('sources list: badges and the «Русские» filter', () => {
         await shown(h, LIST);
         assert.deepStrictEqual([0, 1, 2, 3].map(i => h.find('src:' + i + ':badges').children[0].key), [0, 1, 2, 3].map(i => 'src:' + i + ':dub'));
         assert.deepStrictEqual([0, 1, 2, 3].map(i => h.find('src:' + i + ':dub:t').props.text), ['Русский · Дубляж', 'Русский · многоголосый', 'Озвучка не указана', 'Английский']);
-        assert.deepStrictEqual([0, 1, 2, 3].map(i => h.find('src:' + i + ':ac:t') && h.find('src:' + i + ':ac:t').props.text), ['Звук AAC', 'Звук AC3 не играет', null, 'Звук AAC']);
+        assert.deepStrictEqual([0, 1, 2, 3].map(i => h.find('src:' + i + ':ac:t') && h.find('src:' + i + ':ac:t').props.text), ['Звук AAC', 'Звук AC3', null, 'Звук AAC']);
+    }));
+    it('the sound badge (ADR-0033): AC3, DTS ... play; an AAC-only player (Core says minus) and an unknown codec do not', () => {
+        const app = { t: strings.translator('ru') }, en = { t: strings.translator('en') }, v = (code, severity, detail) => ({ reasons: [{ code: code, severity: severity, detail: detail }] });
+        assert.deepStrictEqual(D.soundText(app, ['ac3'], v('audio_ac3', 'info', 'transcode')), { ok: true, text: 'Звук AC3' });
+        assert.deepStrictEqual(D.soundText(app, ['ac3'], v('audio_ac3', 'minus', 'transcode')), { ok: true, text: 'Звук AC3' }, 'compat');
+        assert.deepStrictEqual(D.soundText(app, ['dts', 'aac'], v('aac_ok', 'plus')), { ok: true, text: 'Звук AAC' });
+        assert.deepStrictEqual(D.soundText(en, ['eac3'], null), { ok: true, text: 'E-AC3 sound' });
+        assert.deepStrictEqual(D.soundText(app, ['flac'], { reasons: [] }), { ok: true, text: 'Звук FLAC' });
+        assert.deepStrictEqual(D.soundText(app, ['ac3'], v('audio_ac3', 'minus')), { ok: false, text: 'Звук AC3 не играет' }, 'a 0.1.5 player');
+        assert.deepStrictEqual(D.soundText(en, ['truehd'], v('audio_truehd', 'block')), { ok: false, text: 'TrueHD sound does not play' });
+        assert.deepStrictEqual(D.soundText(app, ['wmav2'], v('audio_unknown', 'minus', 'wmav2')), { ok: false, text: 'Звук WMA не играет' });
+        assert.strictEqual(D.soundText(app, [], null), null);
+    });
+    it('the row of a release in AC3 with compat sorting says what the player does', () => harness(async h => {
+        await shown(h, [Object.assign(source('Фикстура (2021) 720p AC3 | D', { acodec: ['ac3'], level: 'warn' }), { verdict: { level: 'warn', score: 0, reasons: [{ code: 'audio_ac3', severity: 'minus', detail: 'transcode' }] } })]);
+        assert.strictEqual(h.find('src:0:reason').props.text, 'Звук AC3: плеер переводит в AAC');
+        assert.strictEqual(h.find('src:0:ac:t').props.text, 'Звук AC3');
     }));
     it('«Русские» hides the rest and says how many; it stays on for the next film; off shows all again', () => harness(async h => {
         const status = () => h.find('src:status').props.text;

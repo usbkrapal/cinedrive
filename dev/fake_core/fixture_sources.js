@@ -29,8 +29,8 @@ const SOUND = ['Dub (Rus) + Original (Eng)', 'MVO (Rus)', 'Dub (Rus)', 'Dub (Rus
 function sid(parts) { return 'fk' + crypto.createHash('sha1').update(parts.join('|')).digest('hex').slice(0, 30); }
 
 /**
- * Illustrative verdict (shape = types.VERDICT). Real rules: ADR-0003 (HEVC gated), ADR-0004 (AAC
- * only to the car's MediaPlayer), PLAYER.md (≤ 1080p SW H.264 in the PoC).
+ * Illustrative verdict (shape = types.VERDICT). Real rules: ADR-0003 (HEVC gated), ADR-0004 (AAC files to the
+ * car's MediaPlayer) with ADR-0033 (other sound turned into AAC), PLAYER.md (≤ 1080p SW H.264 in the PoC).
  */
 function verdict(s, prefs) {
     const reasons = [];
@@ -45,7 +45,12 @@ function verdict(s, prefs) {
     else if (s.quality.resolution) add('res_ok', 'info', s.quality.resolution, 5);
     if (s.quality.hdr) { add(s.quality.hdr === 'DV' ? 'dolby_vision' : 'hdr', 'minus', s.quality.hdr, -30); worse('warn'); }
     if (s.acodec.indexOf('aac') >= 0) add('aac_ok', 'plus', null, 20);
-    else if (s.acodec.length) { const c = s.acodec[0]; add({ ac3: 'audio_ac3', eac3: 'audio_eac3', dts: 'audio_dts', truehd: 'audio_truehd' }[c] || 'audio_unknown', 'block', c, -150); worse('unsupported'); }
+    else if (s.acodec.length) {
+        // ADR-0033: the player (dev/fake_player.js too) turns these into AAC; anything else would be refused
+        const c = s.acodec[0], code = { ac3: 'audio_ac3', eac3: 'audio_eac3', dts: 'audio_dts', truehd: 'audio_truehd' }[c];
+        if (code || c === 'mp3' || c === 'flac') { if (code) add(code, 'info', 'transcode', -40); else score -= 40; }   // AAC stays first
+        else { add('audio_unknown', 'block', c, -150); worse('unsupported'); }
+    }
     else { add('audio_unknown', 'minus', null, -10); worse('unknown'); }
     if (s.seeders === 0) { add('no_seeders', 'minus', null, -80); worse('warn'); }
     else if (s.seeders !== null && s.seeders < 3) add('low_seeders', 'minus', null, -20);

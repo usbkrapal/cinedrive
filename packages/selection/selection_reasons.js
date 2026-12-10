@@ -28,6 +28,11 @@ const TEXT = {
     audio_eac3: ['Звук E-AC-3 (DD+): возможно, без звука', 'E-AC-3 (DD+) audio: may play without sound'],
     audio_dts: ['Звук DTS: возможно, без звука', 'DTS audio: may play without sound'],
     audio_truehd: ['Звук TrueHD: возможно, без звука', 'TrueHD audio: may play without sound'],
+    // detail "transcode" (ADR-0033): the player turns this sound into AAC
+    'audio_ac3.transcode': ['Звук AC-3 (Dolby Digital): плеер переводит в AAC', 'AC-3 (Dolby Digital) audio: the player turns it into AAC'],
+    'audio_eac3.transcode': ['Звук E-AC-3 (DD+): плеер переводит в AAC', 'E-AC-3 (DD+) audio: the player turns it into AAC'],
+    'audio_dts.transcode': ['Звук DTS: плеер переводит в AAC', 'DTS audio: the player turns it into AAC'],
+    'audio_truehd.transcode': ['Звук TrueHD: плеер переводит в AAC', 'TrueHD audio: the player turns it into AAC'],
     audio_atmos: ['Есть Dolby Atmos (будет без объёмного слоя)', 'Dolby Atmos (the object layer is not played)'],
     audio_unknown: ['Аудиокодек неизвестен{ d}', 'Audio codec unknown{ d}'],
     audio_multichannel: ['Многоканальный звук ({d} кан.)', 'Multichannel audio ({d} ch)'],
@@ -67,6 +72,8 @@ const LEVEL_TEXT = {
  */
 function explain(reason, lang) {
     const i = lang === 'en' ? 1 : 0;
+    const made = reason && reason.detail === 'transcode' && TEXT[reason.code + '.transcode'];
+    if (made) return made[i];
     const t = TEXT[reason && reason.code];
     if (!t) return String(reason && reason.code || '');
     const raw = reason.detail ? String(reason.detail) : '';

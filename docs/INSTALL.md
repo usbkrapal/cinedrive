@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # CINEDRIVE: установка / Installation
 
-> **Экспериментальная версия 0.1.x (сейчас 0.1.5). Не проверена на автомобиле.** Всё ниже собрано и проверено
+> **Экспериментальная версия 0.1.x (сейчас 0.1.6). Не проверена на автомобиле.** Всё ниже собрано и проверено
 > только на ноутбуке (эмулятор) и в Docker. Поведение на головном устройстве (BMW iDrive 7, MGU)
 > никто ещё не измерял. Ставьте на свой риск и только на стоянке.
 >
@@ -73,6 +73,8 @@ your own parser and your own TorrServer.
 обновление эту папку не трогает; на автомобиле это **не проверено**. После обновления перезагрузка
 обычно не нужна (сервис уже разрешён); если Store попросит — согласитесь.
 
+**С 0.1.5 на 0.1.6:** обновите CINEDRIVE и `cinedrive-d` вместе (версии должны совпадать). Данные и настройки сохраняются. Новое в 0.1.6: https без остановок (отдельный процесс, настройка «TLS 1.2 для TorrServer», по умолчанию выключена), звук AC3, E-AC3, DTS и другие, постеры в progressive JPEG, а также выключенный по умолчанию эксперимент «Название и постер на приборах (экспериментально)». Плееру 0.1.6 нужна glibc 2.27 ровно (0.1.5 хватало 2.17). На автомобиле 0.1.6 не проверена. Подробности: CHANGELOG.md.
+
 **С 0.1.3 на 0.1.5** (0.1.4 не выпускалась): обновите CINEDRIVE и `cinedrive-d` вместе. Раздел «Аниме» теперь в «Фильтре»
 («Аниме-сериалы»), «Смотреть» открывает список источников и сама ничего не запускает.
 
@@ -102,7 +104,8 @@ your own parser and your own TorrServer.
   может не справляться с нагрузкой процессора), датчик стоянки.
 - https TorrServer (ретранслятор в Core): на 0.1.3 в машине фильм открылся, но картинка стояла и звука не
   было (сообщение владельца). Исправление в 0.1.5 на автомобиле не проверялось.
-- HEVC и разрешение выше 1080p ограничены; звук AC3/DTS может не воспроизводиться.
+- HEVC и разрешение выше 1080p ограничены. Звук AC3, E-AC3, DTS и другие плеер с 0.1.6 переводит в стерео AAC
+  (ADR-0033); в машине это не проверено: нагрузка на процессор, нагрев и громкость неизвестны.
 - Интернет для сервиса идёт только через mgu-uplink (uid сервиса 3941 и 3942). У mgu-uplink нет
   своего DNS: в 0.1.1 имена TMDB и парсеров на машине не находились (работали только IP-адреса).
   В 0.1.2 имена ищутся через DNS-серверы mgu-uplink, если есть файл lease. По сообщению владельца, на его
@@ -169,6 +172,8 @@ bookmarks, history and positions are in `/var/opt/cinedrive-d/state`, not in the
 update does not touch that folder; this is **not verified on a car**. An update normally needs no
 restart; accept one if the Store asks.
 
+**From 0.1.5 to 0.1.6:** update CINEDRIVE and `cinedrive-d` together (the versions must match). Your data and settings are kept. New in 0.1.6: https films without stops (a separate process, setting «TLS 1.2 для TorrServer», off by default), AC3, E-AC3, DTS and other sound, progressive JPEG posters, and the experiment «Название и постер на приборах (экспериментально)», off by default. The 0.1.6 player needs exactly glibc 2.27 (0.1.5 needed 2.17). 0.1.6 has not been run on a car. Details: CHANGELOG.md.
+
 **From 0.1.3 to 0.1.5** (0.1.4 was never published): update CINEDRIVE and `cinedrive-d` together. «Аниме» is now a preset in
 «Фильтр»; «Смотреть» opens the list of sources and starts nothing by itself.
 
@@ -196,7 +201,8 @@ Remove **CINEDRIVE** in the Store, then **cinedrive-d** if nothing else needs it
   software H.264 may exceed the CPU budget), the park-gate signals.
 - https TorrServer relay: with 0.1.3 a film opened on the car, but the picture stood still without sound
   (owner report). The fix in 0.1.5 has not been tried on a car.
-- HEVC and above-1080p are gated; AC3/DTS audio may not play.
+- HEVC and above-1080p are gated. Since 0.1.6 the player turns AC3, E-AC3, DTS and other sound into stereo AAC
+  (ADR-0033); not checked on a car: CPU load, heat and loudness are unknown.
 - The service reaches the internet only through mgu-uplink (service uids 3941 and 3942). mgu-uplink
   provides no name resolver, so 0.1.1 could not resolve TMDB and parser host names on the car (only
   IP addresses worked). 0.1.2 resolves names through the uplink's lease DNS when a lease file exists. The owner reported that

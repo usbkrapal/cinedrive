@@ -84,8 +84,10 @@ async function filmServers() {
         if (!/\/results$/.test(ctx.path)) return false;
         const list = fixtureJson('jacred/results_ok.json'), r = list.Results[0], q = ctx.query.title || ctx.query.query || ctx.query.q || '';
         // whatever is searched, the answer is the test film
-        r.Title = q + ' / Тестовый фильм CINEDRIVE WEB-DL 720p H.264 AAC'; r.Size = size; r.Tracker = 'FIXTURE';
-        r.ffprobe = [{ index: 0, codec_name: 'h264', codec_type: 'video', width: 1280, height: 720 }, { index: 1, codec_name: 'aac', codec_type: 'audio', channels: 2, tags: { language: 'rus' } }];
+        // the film (Dockerfile): Russian AC-3 5.1 by default (turned into AAC by the 0.1.6 player, ADR-0033), English AAC
+        r.Title = q + ' / Тестовый фильм CINEDRIVE WEB-DL 720p H.264 AC3 5.1 + AAC'; r.Size = size; r.Tracker = 'FIXTURE';
+        r.ffprobe = [{ index: 0, codec_name: 'h264', codec_type: 'video', width: 1280, height: 720 }, { index: 1, codec_name: 'ac3', codec_type: 'audio', channels: 6, tags: { language: 'rus' } },
+            { index: 2, codec_name: 'aac', codec_type: 'audio', channels: 2, tags: { language: 'eng' } }];
         r.info.quality = 720; r.info.voices = []; r.info.name = r.info.originalname = q; r.info.sizeName = Math.round(size / 1048576) + ' MB';
         list.Results = [r];
         res.writeHead(200, { 'Content-Type': 'application/json' });

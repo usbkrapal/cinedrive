@@ -46,6 +46,7 @@ function sortSources(list, mode) {
 const HEVC_TEXT = { setting: 'reason.hevc_gated', player: 'reason.hevc_gated.player', allowed: 'reason.hevc_gated.allowed' };
 function reasonText(app, r) {
     if (r.code === 'hevc_gated') return app.t(HEVC_TEXT[r.detail] || HEVC_TEXT.setting);
+    if (r.detail === 'transcode') return app.t('reason.' + r.code + '.transcode');     // ADR-0033: AC3, DTS ... play
     return app.t('reason.' + r.code) + (r.detail ? ' (' + r.detail + ')' : '');
 }
 const keyed = s => s.verdict.reasons.some(r => r.code === 'keyed_link');
@@ -202,6 +203,7 @@ function sourcesScreen(app, args) {
         const stale = () => cancel.token.aborted || m.prep !== prep || !alive;
         const a = { sourceId: src.sourceId, item: args.item, title: (args.title + itemLabel(args.item)).slice(0, 512), consentKeyedLink: consent === true };
         if (fileIndex) a.fileIndex = fileIndex;
+        if (args.posterPath) a.posterPath = args.posterPath;      // the car's media display (player.carInfo)
         if (m.startMs !== undefined) a.startMs = m.startMs; else if (!args.resume) a.startMs = 0;
         prep.title = a.title;
         U.refreshSoon(app, scr);
@@ -306,7 +308,7 @@ function sourcesScreen(app, args) {
         const dub = ui.Badge(key + ':dub', ctx.text.ellipsize(D.dubText(app, s.dub), t.type.secondary, DUB_W), v.reasons && v.reasons.some(r => r.code === 'lang_match') ? 'accent' : 'neutral', t);
         if (dub.props.background === t.colors.surfaceHigh) { dub.props.background = t.colors.bg; dub.children[0].props.color = s.dub && (s.dub.langs.length || s.dub.original) ? t.colors.text : t.colors.textDim; }
         badges.add(dub);
-        const sound = D.soundText(app, s.acodec);
+        const sound = D.soundText(app, s.acodec, v);
         if (sound) badges.add(ui.Badge(key + ':ac', sound.text, sound.ok ? 'ok' : 'bad', t));
         badges.add(ui.Badge(key + ':verdict', app.t('sources.level.' + v.level), LEVEL_TONE[v.level] || 'neutral', t));
         if (s.quality.resolution) badges.add(ui.Badge(key + ':res', s.quality.resolution, 'neutral', t));

@@ -9,9 +9,12 @@ checks process RSS and open file descriptors through /proc. Python 3 stdlib only
     python3 -I integration.py --bin build/cinedrive-playerd --media /tmp/cd-media [-k NAME]
 """
 import argparse
+import base64
+from array import array
 import http.server
 import json
 import os
+import re
 import shutil
 import socket
 import socketserver
@@ -189,12 +192,14 @@ class Player:
             self.ctl.hello()
         return self.ctl
 
-    def session(self, url, auth=None, ttl_ms=None):
+    def session(self, url, auth=None, ttl_ms=None, audio_tag=None):
         """Core's half: session.open on player-ctl.sock. Returns the token."""
         tok = new_token()
         args = {'session': tok, 'url': url, 'title': 'FIXTURE title'}
         if auth is not None:
             args['auth'] = auth
+        if audio_tag is not None:
+            args['audioTag'] = audio_tag
         if ttl_ms is not None:
             args['ttlMs'] = ttl_ms
         r = self.ctl_conn().cmd('session.open', **args)
@@ -816,6 +821,75 @@ def autoplay_and_audio_rotation():
         check(p.close() == 0, 'clean exit')
 
 
+def fixture_id3(title='FIXTURE Фильм', cover=b'\xff\xd8FIXTURE-not-a-picture\xff\xd9', pad=0):
+    """An ID3v2.3 tag as Core makes it (packages/core/id3_tag.js): TIT2 in UTF-16, APIC front cover."""
+    def frame(fid, body):
+        return fid + struct.pack('>IH', len(body), 0) + body
+    body = frame(b'TIT2', b'\x01\xff\xfe' + title.encode('utf-16-le'))
+    body += frame(b'APIC', b'\x00image/jpeg\x00\x03\x00' + cover) + b'\x00' * pad
+    n = len(body)
+    return b'ID3\x03\x00\x00' + bytes([(n >> 21) & 127, (n >> 14) & 127, (n >> 7) & 127, n & 127]) + body
+
+
+def adts_split(data):
+    """The ADTS frames of bytes (via a temporary file and adts_packets)."""
+    with tempfile.NamedTemporaryFile(suffix='.aac') as fh:
+        fh.write(data)
+        fh.flush()
+        return adts_packets(fh.name)
+
+
+def id3_split(data):
+    """(tag bytes, the rest) of a file that starts with an ID3v2 tag."""
+    check(data[:3] == b'ID3', 'tag first')
+    n = (data[6] << 21) | (data[7] << 14) | (data[8] << 7) | data[9]
+    return data[:10 + n], data[10 + n:]
+
+
+@test
+def audio_tag_in_front_of_every_file():
+    """session.open audioTag: each cut file is the tag (padding dropped, TPE1 "start / length" added), then exactly the
+    ADTS frames the same cut has without a tag; tagBytes says how long the tag is. A bad tag is refused."""
+    p = Player(extra=['--buffer-ms', '2000', '--vq-max-ms', '3000']).connect()
+    try:
+        bad = [base64.b64encode(b'ID3\x04' + fixture_id3()[4:]).decode(), 'not base64!', base64.b64encode(b'x' * 41000).decode(),
+               base64.b64encode(fixture_id3()[:-1]).decode()]
+        for b in bad:
+            r = p.ctl_conn().cmd('session.open', session=new_token(), url=media('fixture_h264_aac_720p.mkv'), audioTag=b)
+            check(not r['ok'] and r['err'] == 'bad_request' and r.get('detail') == 'audioTag', 'refused: %r' % r)
+        tag = fixture_id3(pad=5)
+        plain = {}
+        for with_tag in (False, True):
+            m = p.mark()
+            tok = p.session(media('fixture_h264_aac_720p.mkv'), audio_tag=base64.b64encode(tag).decode() if with_tag else None)
+            r = p.cmd('open', session=tok)
+            check(r['ok'], 'open: %r' % r)
+            p.wait_state('Playing', 10, m)
+            f = audio_cut(p, aheadMs=0, minMs=1000)
+            with open(f['path'], 'rb') as fh:
+                data = fh.read()
+            if not with_tag:
+                check('tagBytes' not in f and data[:3] != b'ID3', 'no tag without audioTag')
+                plain = adts_split(data)
+                continue
+            t, rest = id3_split(data)
+            check(f['tagBytes'] == len(t) and f['bytes'] == len(rest), 'sizes: %r tag %d rest %d' % (f, len(t), len(rest)))
+            check(t[10:len(tag) - 5] == tag[10:-5], 'the frames of Core\'s tag, its padding dropped')
+            tpe1 = t[len(tag) - 5:]
+            check(tpe1[:4] == b'TPE1' and tpe1[10:11] == b'\x00', 'TPE1 added: %r' % tpe1)
+            text = tpe1[11:].decode('latin-1')
+            check(re.match(r'^0:0\d / 0:1\d$', text) is not None, 'start / length of a 10 s clip: %r' % text)
+            # both cuts start near 0:00; where they overlap, frame for frame the same bytes
+            mine = adts_split(rest)
+            check(len(mine) > 20 and mine[0] in plain, 'plain ADTS after the tag, frames of the same film')
+            k = plain.index(mine[0])
+            n = min(len(mine), len(plain) - k)
+            check(n > 20 and mine[:n] == plain[k:k + n], 'the sound is the same bytes as without a tag (%d frames)' % n)
+        p.cmd('stop')
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
 @test
 def colour_matrix_and_size_cap():
     p = Player().connect()
@@ -858,7 +932,7 @@ def unsupported_codecs():
     try:
         for name, code, detail in (('fixture_hevc_aac.mkv', 'unsupported_video_codec', 'hevc'),
                                    ('fixture_h264_10bit.mkv', 'unsupported_video_codec', 'h264 yuv420p10le'),
-                                   ('fixture_h264_ac3.mkv', 'unsupported_audio_codec', 'ac3')):
+                                   ('fixture_h264_alac.mp4', 'unsupported_audio_codec', 'alac')):
             m = p.mark()
             p.open(media(name))
             info = p.wait(lambda e: e.get('ev') == 'info', 10, 'info', m)
@@ -1722,6 +1796,8 @@ def track_titles_in_info():
         a = info['audio']
         check([x['lang'] for x in a] == ['eng', 'rus', 'rus', 'rus', 'rus', 'ger', ''], 'languages: %r' % a)
         check([x['codec'] for x in a] == ['aac', 'ac3'] + ['aac'] * 5, 'codecs: %r' % a)
+        check([x['playable'] for x in a] == [True] * 7 and [x['transcode'] for x in a] == [False, True] + [False] * 5,
+              'playable, AC-3 turned into AAC: %r' % a)
         check([x.get('title') for x in a[:3]] == ['Original', 'Дубляж 5.1', 'Комментарии режиссёра'], 'titles: %r' % a)
         check(a[4]['title'] == 'Дубляж [FIXTURE]' and 'title' not in a[5] and a[6]['title'] == 'Без языка', 'titles: %r' % a)
         n = len(a[3]['title'].encode())
@@ -1760,14 +1836,16 @@ def audio_langs_pick_the_track():
         open_tracks(p, mkv, 0, audioLangs=[])
         open_tracks(p, mkv, 2, audioLangs=['en'], audioTrack=2)  # a named track wins, also a commentary
         open_tracks(p, mp4, 1, audioLangs=['ru'])
-        open_tracks(p, mp4, 0, audioLangs=['uk'])             # Ukrainian is AC-3 only
+        open_tracks(p, mp4, 2, audioLangs=['uk'])             # Ukrainian is AC-3 only: turned into AAC (0.1.6)
         a = open_tracks(p, untagged, 0, audioLangs=['ru'])['audio']
         check([x['lang'] for x in a[:5]] == ['eng'] * 5, 'Matroska: no Language element means English: %r' % a)
         open_tracks(p, only, 1)                               # an old app: the first AAC track, as before
-        open_tracks(p, only, ('unsupported_audio_codec', 'ac3'), audioLangs=['en'])
-        open_tracks(p, only, ('unsupported_audio_codec', 'ac3'), audioLangs=[])
+        open_tracks(p, only, 0, audioLangs=['en'])            # the AC-3 track, never the AAC commentary
+        open_tracks(p, only, 0, audioLangs=[])
         open_tracks(p, only, 1, audioTrack=1, audioLangs=['en'])
-        open_tracks(p, media('fixture_h264_ac3.mkv'), ('unsupported_audio_codec', 'ac3'), audioLangs=['ru'])
+        open_tracks(p, media('fixture_h264_ac3.mkv'), 0, audioLangs=['ru'])
+        open_tracks(p, media('fixture_h264_ac3.mkv'), 0)     # an old app: no AAC, the track that can be turned into AAC
+        open_tracks(p, media('fixture_h264_alac.mp4'), ('unsupported_audio_codec', 'alac'), audioLangs=['ru'])
         tok = p.session(mkv)
         for bad in ('ru', {}, [1], [''], ['r'], ['ru', None], ['x' * 17], ['ru'] * 9, [['ru']], ['р' * 2]):
             r = p.cmd('open', session=tok, audioLangs=bad)
@@ -2806,16 +2884,481 @@ def clock_with_file_id_and_audio_player():
         check(p.close() == 0, 'clean exit')
 
 
+# --------------------------------------------------------------------------------------------
+# non-AAC sound turned into AAC (docs/PLAYER.md §4.3a)
+
+FFMPEG = shutil.which('ffmpeg')  # the dev image has it (to measure); Ubuntu 18.04's test image has not
+SYNC_MAX_MS = 40
+
+
+def bursts(period, until_ms, first=2000):
+    """Film times (ms) of the fixture bursts (gen_media.sh burst())."""
+    return [t for t in range(first, int(until_ms), period)]
+
+
+def heard_onsets(path, start_ms):
+    """Film times (ms) where the bursts of an ADTS file start to be heard, its first sample at start_ms.
+    Decoded by FFmpeg's AAC decoder like any player (no priming skipped). None without ffmpeg."""
+    if not FFMPEG:
+        return None
+    raw = subprocess.run([FFMPEG, '-hide_banner', '-loglevel', 'error', '-i', path, '-ac', '1', '-ar', '16000',
+                          '-f', 's16le', '-'], stdout=subprocess.PIPE, check=True).stdout
+    a = array('h')
+    a.frombytes(raw)
+    peak = max(max(a), -min(a)) if len(a) else 0
+    check(peak > 1000, 'the bursts are heard (peak %d)' % peak)
+    thr, quiet, last, out = peak * 0.1, 1600, -1600, []  # bursts differ by channel and part: 0.15..1 of the peak
+    for i, v in enumerate(a):
+        if v > thr or -v > thr:
+            if i - last >= quiet:
+                out.append(start_ms + i / 16.0)
+            last = i
+    return out
+
+
+def keep_cut(c, period, what, skip):
+    """No ffmpeg here (Ubuntu 18.04): the cut file and how to check it go to --keep-cuts, measured later in
+    the dev image (--measure-kept), so the glibc 2.27 run's sound is checked too (test_release.sh)."""
+    if not ARGS.keep_cuts:
+        return
+    os.makedirs(ARGS.keep_cuts, exist_ok=True)
+    name = 'cut-%04d.aac' % len([n for n in os.listdir(ARGS.keep_cuts) if n.endswith('.aac')])
+    shutil.copyfile(c['path'], os.path.join(ARGS.keep_cuts, name))
+    with open(os.path.join(ARGS.keep_cuts, 'cuts.jsonl'), 'a') as f:
+        f.write(json.dumps({'file': name, 'cut': {k: c[k] for k in ('startMs', 'untilMs')}, 'period': period,
+                            'what': what, 'skip': list(skip)}) + '\n')
+
+
+def measure_kept(d):
+    """--measure-kept: the sync check of cuts kept by a run without ffmpeg."""
+    n = bad = 0
+    with open(os.path.join(d, 'cuts.jsonl')) as f:
+        for line in f:
+            k = json.loads(line)
+            c = dict(k['cut'], path=os.path.join(d, k['file']))
+            n += 1
+            try:
+                report_sync(k['what'], sync_errors(c, k['period'], k['what'], tuple(k['skip'])))
+            except Fail as e:
+                bad += 1
+                print('FAIL %s: %s' % (k['what'], e))
+    print('kept cuts measured: %d, fail %d' % (n, bad))
+    return 1 if bad or not n else 0
+
+
+def sync_errors(c, period, what, skip=()):
+    """Every burst inside the cut is heard within SYNC_MAX_MS of its film time; returns the errors (ms)."""
+    heard = heard_onsets(c['path'], c['startMs'])
+    if heard is None:
+        keep_cut(c, period, what, skip)
+        return []
+    want = [t for t in bursts(period, c['untilMs'] - 80) if t >= c['startMs'] + 30 and t not in skip]
+    check(want, '%s: a burst in the cut %r' % (what, c))
+    errs = []
+    for t in want:
+        near = min(heard, key=lambda h: abs(h - t)) if heard else None
+        check(near is not None and abs(near - t) <= SYNC_MAX_MS, '%s: burst at %d ms heard at %r (cut %r)' % (what, t, near, c))
+        errs.append(near - t)
+    every = bursts(period, c['untilMs'] + period)
+    extra = [h for h in heard if min(abs(h - t) for t in want) > 200 and not any(abs(h - t) < 200 for t in skip)
+             and h > c['startMs'] + 80  # a burst cut in its middle at the start
+             # a burst cut at the end (left out of `want`): heard on time is right
+             and not (h > c['untilMs'] - 80 - SYNC_MAX_MS and any(abs(h - t) <= SYNC_MAX_MS for t in every))]
+    check(not extra, '%s: sound where there was none: %r' % (what, extra))
+    return errs
+
+
+def report_sync(what, errs):
+    if errs:
+        print('    %-30s %2d bursts, offset %+.1f .. %+.1f ms' % (what, len(errs), min(errs), max(errs)))
+    else:
+        print('    %-30s (no ffmpeg here: sync not measured%s)' % (what, ', cut kept' if ARGS.keep_cuts else ''))
+
+
+def wait_transcoded(p, timeout=30):
+    """The whole input is read and turned into AAC."""
+    deadline = time.time() + timeout
+    while True:
+        st = p.status()
+        if st['queue']['eof'] and st['transcode'] and st['transcode']['done']:
+            return st
+        check(time.time() < deadline, 'not turned into AAC in time: %r' % st['transcode'])
+        time.sleep(0.05)
+
+
+@test
+def transcode_codecs_sync():
+    clips = (('fixture_sync_ac3.mkv', 'ac3', 6), ('fixture_sync_ac3.ts', 'ac3', 6), ('fixture_sync_eac3.mkv', 'eac3', 6),
+             ('fixture_sync_eac3.mp4', 'eac3', 6), ('fixture_sync_dts.mkv', 'dts', 6), ('fixture_sync_truehd.mkv', 'truehd', 6),
+             ('fixture_sync_mp3.mkv', 'mp3', 2), ('fixture_sync_mp2.mkv', 'mp2', 2), ('fixture_sync_opus.mkv', 'opus', 6),
+             ('fixture_sync_vorbis.mkv', 'vorbis', 6), ('fixture_sync_flac.mkv', 'flac', 6), ('fixture_sync_pcm16.mkv', 'pcm_s16le', 2),
+             ('fixture_sync_pcm24.mkv', 'pcm_s24le', 6), ('fixture_sync_mp3_44k.mp4', 'mp3', 2), ('fixture_sync_aac_pce.mkv', 'aac', 6))
+    p = Player().connect()
+    try:
+        hello = p.wait(lambda e: e.get('ev') == 'hello', 5, 'hello')
+        check('audio_transcode' in hello['caps'], 'capability: %r' % hello['caps'])
+        for name, codec, ch in clips:
+            m = p.mark()
+            p.open(media(name))
+            info = p.wait(lambda e: e.get('ev') == 'info', 10, 'info', m)
+            a = info['audio'][0]
+            check((a['codec'], a['channels'], a['playable'], a['transcode'], a['selected']) == (codec, ch, True, True, True),
+                  '%s: %r' % (name, a))
+            p.wait_state('Playing', 15, m)
+            st = wait_transcoded(p)
+            t = st['transcode']
+            check(t['errors'] == 0 and t['failures'] == 0 and t['dropped'] == 0 and t['restarts'] == 0, '%s: %r' % (name, t))
+            c = audio_cut(p, aheadMs=0)
+            n, sfi, chn = adts_frames(c['path'])
+            check(sfi == 3 and chn == 2 and c['final'], '%s: AAC-LC 48 kHz stereo to the end: %d %d %r' % (name, sfi, chn, c))
+            check(abs(n * 1024 / 48.0 - (c['untilMs'] - c['startMs'])) < 25 and c['untilMs'] >= 11900, '%s: %d frames %r' % (name, n, c))
+            check(abs(c['startMs'] - c['posMs']) <= 32, '%s: starts at the position %r' % (name, c))
+            rate = (c['bytes'] - 7 * n) * 8 / ((c['untilMs'] - c['startMs']) / 1000.0)
+            check(rate < 200000, '%s: %d bit/s (160k at most; the silence between the bursts takes far less)' % (name, rate))
+            report_sync('%s (%s)' % (name, t['codec']), sync_errors(c, 3000, name))
+            m = p.mark()
+            p.cmd('stop')
+            p.wait_state('Idle', 5, m)
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+@test
+def audio_tag_on_transcoded_sound():
+    """session.open audioTag on an AC-3 track: the cut of the made AAC is the tag, then plain AAC-LC 48 kHz stereo ADTS
+    frames; tagBytes is not part of bytes, and startMs/untilMs follow the frames only. The frames after the tag are the
+    same bytes as the made AAC of an open without a tag. Two opens may start their cut a few frames apart (one 426 ms,
+    the next 362 ms on the desk), so the frames are lined up by startMs before they are compared."""
+    p = Player().connect()
+    try:
+        tag = fixture_id3(pad=5)
+        cuts = {}
+        for with_tag in (False, True):
+            m = p.mark()
+            tok = p.session(media('fixture_sync_ac3.mkv'), audio_tag=base64.b64encode(tag).decode() if with_tag else None)
+            r = p.cmd('open', session=tok)
+            check(r['ok'], 'open: %r' % r)
+            p.wait_state('Playing', 15, m)
+            wait_transcoded(p)
+            f = audio_cut(p, aheadMs=0)
+            with open(f['path'], 'rb') as fh:
+                data = fh.read()
+            if not with_tag:
+                check('tagBytes' not in f and data[:3] != b'ID3', 'no tag without audioTag')
+            else:
+                t, data = id3_split(data)
+                check(f['tagBytes'] == len(t) and t[10:len(tag) - 5] == tag[10:-5], 'Core\'s tag in front: %r' % f)
+                text = t[len(tag) - 5 + 11:].decode('latin-1')
+                check(re.match(r'^0:0\d / 0:1\d$', text) is not None, 'TPE1 start / length: %r' % text)
+            frames = adts_split(data)
+            check(f['bytes'] == len(data) and len(frames) > 100, 'bytes are the sound only: %r (%d)' % (f, len(data)))
+            check(abs(len(frames) * 1024 / 48.0 - (f['untilMs'] - f['startMs'])) < 25, 'times from the frames: %r' % f)
+            h = frames[0]
+            check(h[2] >> 6 == 1 and (h[2] >> 2) & 0xF == 3 and (((h[2] & 1) << 2) | (h[3] >> 6)) == 2, 'AAC-LC 48 kHz stereo after the tag')
+            cuts[with_tag] = (f['startMs'], frames)
+            m = p.mark()
+            p.cmd('stop')
+            p.wait_state('Idle', 5, m)
+        (s0, plain), (s1, mine) = cuts[False], cuts[True]
+        k = int(round((s1 - s0) * 48 / 1024.0))
+        check(abs((s1 - s0) - k * 1024 / 48.0) < 2, 'cut starts %d and %d ms are whole frames apart' % (s0, s1))
+        a, b = (plain[k:], mine) if k >= 0 else (plain, mine[-k:])
+        n = min(len(a), len(b))
+        check(n > 100, 'the two cuts overlap: %d frames (starts %d, %d ms)' % (n, s0, s1))
+        diff = [i for i in range(n) if a[i] != b[i]]
+        check(not diff, 'the tag leaves the made AAC unchanged: %d of %d frames differ, first at %r (starts %d, %d ms)'
+              % (len(diff), n, diff[:1], s0, s1))
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+@test
+def transcode_track_choice_seek_switch():
+    path = media('fixture_sync_tracks.mkv')
+    p = Player().connect()
+    try:
+        a = open_tracks(p, path, 1, audioLangs=['ru'])['audio']   # a Russian AC-3 beats an English AAC
+        check([x['transcode'] for x in a] == [False, True, True] and all(x['playable'] for x in a), 'tracks: %r' % a)
+        open_tracks(p, path, 0, audioLangs=['en'])
+        open_tracks(p, path, 0)                                   # an old app: the AAC track
+        open_tracks(p, path, 1, audioLangs=['de', 'ru'])
+        m = p.mark()
+        p.open(path, audioLangs=['ru'])
+        p.wait_state('Playing', 15, m)
+        errs = []
+        for ms in (10000, 21300, 4700, 27000, 13100):
+            m = p.mark()
+            p.cmd('seek', ms=ms)
+            p.wait_state('Playing', 10, m)
+            time.sleep(0.3)
+            c = audio_cut(p, aheadMs=0)
+            check(abs(c['startMs'] - c['posMs']) <= 32 and ms - 10 <= c['startMs'] < ms + 600, 'seek to %d: %r' % (ms, c))
+            errs += sync_errors(c, 3000, 'seek %d' % ms)
+        report_sync('AC-3 after 5 seeks', errs)
+        st = p.status()
+        check(st['transcode']['restarts'] == 0 and st['transcode']['errors'] == 0, 'a seek is a reset, not a jump: %r' % st['transcode'])
+        # a switch: a new session with the other track from the same place (as the UI does)
+        for track, what in ((2, 'switch to DTS'), (0, 'switch to AAC (copied)'), (1, 'switch back to AC-3')):
+            pos = p.status()['posMs']
+            m = p.mark()
+            p.open(path, audioTrack=track, startMs=pos)
+            p.wait_state('Playing', 15, m)
+            time.sleep(0.3)
+            c = audio_cut(p, aheadMs=1000)
+            check(pos - 50 <= c['startMs'] <= pos + 2500, '%s at %d: %r' % (what, pos, c))
+            report_sync(what, sync_errors(c, 3000, what))
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+@test
+def transcode_holes_and_layout_change():
+    p = Player().connect()
+    try:
+        m = p.mark()
+        p.open(media('fixture_sync_ac3_holes.mkv'))
+        p.wait_state('Playing', 15, m)
+        st = wait_transcoded(p)['transcode']
+        check(st['gaps'] >= 1 and 900 <= st['gapMs'] <= 1200 and st['restarts'] == 1, '1 s filled, 5 s a new chain: %r' % st)
+        c = audio_cut(p, aheadMs=0)
+        check(not c['final'] and 17900 <= c['untilMs'] <= 18100, 'the cut ends at the 5 s hole: %r' % c)
+        report_sync('across a filled 1 s hole', sync_errors(c, 3000, 'hole', skip=(8000,)))
+        m = p.mark()
+        p.cmd('seek', ms=23300)
+        p.wait_state('Playing', 10, m)
+        wait_transcoded(p)
+        c = audio_cut(p, aheadMs=0)
+        check(c['final'] and 23200 <= c['startMs'] <= 23500, 'after the hole: %r' % c)
+        report_sync('after a 5 s hole', sync_errors(c, 3000, 'after hole'))
+        m = p.mark()
+        p.open(media('fixture_sync_ac3_layout.ts'))
+        p.wait_state('Playing', 15, m)
+        wait_transcoded(p)
+        c = audio_cut(p, aheadMs=0)
+        check(c['final'] and c['untilMs'] >= 19900, 'one cut across the change of layout: %r' % c)
+        report_sync('AC-3 2.0 -> 5.1 in TS', sync_errors(c, 3000, 'layout'))
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+@test
+def transcode_slow_link_and_rebuffer():
+    path = media('fixture_sync_ac3_30s.mkv')
+    srv, base = start_server({'/a.mkv': path}, rate=0.8 * os.path.getsize(path) / 30)
+    p = Player().connect()
+    try:
+        m = p.mark()
+        p.open(base + '/a.mkv')
+        p.wait_state('Buffering', 10, m)
+        p.wait_state('Playing', 15, m)
+        c = audio_cut(p, aheadMs=0)
+        report_sync('slow link, soft start', sync_errors(c, 3000, 'soft start'))
+        m = p.mark()
+        r = p.cmd('rebuffer')
+        check(r['ok'] and r['data'] == {'applied': True}, 'rebuffer: %r' % r)
+        check(p.wait_state('Buffering', 5, m)['reason'] == 'audio_low', 'audio_low')
+        p.wait_state('Playing', 15, m)
+        c = audio_cut(p, aheadMs=500)
+        report_sync('after rebuffering', sync_errors(c, 3000, 'rebuffer'))
+        check(p.status()['transcode']['dropped'] == 0, 'nothing dropped')
+    finally:
+        srv.stopping = True
+        check(p.close() == 0, 'clean exit')
+        srv.shutdown()
+
+
+@test
+def transcode_sync_check_cut_end():
+    """sync_errors itself: a burst heard on time just before the cut's end is not 'sound where there was none'
+    (it is left out of the bursts that must be heard), sound far from any burst still is."""
+    global heard_onsets
+    real = heard_onsets
+    try:
+        heard_onsets = lambda path, start: [23003.0, 26020.75]  # noqa: E731 - the end burst heard +20 ms
+        check(len(sync_errors({'path': '-', 'startMs': 22000, 'untilMs': 26050}, 3000, 'end burst')) == 1, 'one burst')
+        heard_onsets = lambda path, start: [23003.0, 25500.0]  # noqa: E731
+        try:
+            sync_errors({'path': '-', 'startMs': 22000, 'untilMs': 26050}, 3000, 'stray')
+        except Fail:
+            pass
+        else:
+            check(False, 'sound far from any burst is still reported')
+    finally:
+        heard_onsets = real
+
+
+@test
+def transcode_ambisonic_opus():
+    """Opus mapping family 2 (first-order ambisonics): libswresample refuses the layout; its W channel plays."""
+    p = Player().connect()
+    try:
+        m = p.mark()
+        p.open(media('fixture_sync_opus_ambisonic.mkv'))
+        info = p.wait(lambda e: e.get('ev') == 'info', 10, 'info', m)
+        a = info['audio'][0]
+        check((a['codec'], a['channels'], a['playable'], a['transcode']) == ('opus', 4, True, True), 'info: %r' % a)
+        p.wait_state('Playing', 15, m)
+        t = wait_transcoded(p)['transcode']
+        check(t['failures'] == 0 and t['errors'] == 0 and t['packets'] > 400, 'turned into AAC: %r' % t)
+        c = audio_cut(p, aheadMs=0)
+        check(c['final'] and c['untilMs'] >= 11900, 'to the end: %r' % c)
+        report_sync('Opus ambisonic (W)', sync_errors(c, 3000, 'ambisonic'))
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+@test
+def transcode_refused_track_reported():
+    """A track whose every packet the decoder refuses (it never gave any sound) ends in unsupported_audio_codec,
+    which the UI answers by going back to the track before; not a silent film."""
+    p = Player().connect()
+    try:
+        m = p.mark()
+        p.open(media('fixture_broken_mp2.mkv'))
+        info = p.wait(lambda e: e.get('ev') == 'info', 10, 'info', m)
+        check(info['audio'][0]['playable'] and info['audio'][0]['transcode'], 'looks playable: %r' % info['audio'])
+        e = p.wait(lambda e: e.get('ev') == 'error', 20, 'error', m)
+        # the detail is the codec's name, as for a codec refused at the start: the UI names it
+        check((e['code'], e.get('detail')) == ('unsupported_audio_codec', 'mp2'), 'error: %r' % e)
+        p.wait_state('Error', 5, m)
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+@test
+def transcode_start_time():
+    """Open, seek and switch on a transcoded track do not wait for 10 s of encoded sound: from 5 s of it the
+    queued compressed sound counts (docs/PLAYER.md §4.3a). Times are the desk's (CLOCK_MONOTONIC)."""
+    path = media('fixture_sync_tracks.mkv')
+    p = Player().connect()
+    try:
+        times = {}
+        for track, what in ((0, 'aac'), (1, 'ac3'), (2, 'dts')):
+            got, leads = [], []
+            for _ in range(3):
+                m = p.mark()
+                t0 = time.monotonic()
+                p.open(path, audioTrack=track)
+                p.wait_state('Playing', 15, m)
+                got.append((time.monotonic() - t0) * 1000)
+                leads.append(p.status()['audio']['leadMs'])
+                if what != 'aac':
+                    check(5000 <= leads[-1], '%s: at least 5 s of AAC at the start: %r' % (what, leads))
+                m = p.mark()
+                t0 = time.monotonic()
+                p.cmd('seek', ms=12000)
+                p.wait_state('Playing', 10, m)
+                got.append((time.monotonic() - t0) * 1000)
+                c = audio_cut(p, aheadMs=0)
+                check(c['untilMs'] - c['startMs'] >= 3000, '%s: a first cut of >= 3 s right away: %r' % (what, c))
+            times[what] = sorted(got)[len(got) // 2]
+            print('    %-4s open/seek to Playing: median %.0f ms (%s); AAC made at the start %s ms'
+                  % (what, times[what], ' '.join('%.0f' % g for g in got), leads))
+            if what != 'aac':
+                # Playing came well before 10 s of AAC existed (the status poll right after it may see a little more)
+                check(min(leads) < 9000, '%s: the start waited for 10 s of encoded sound: %r' % (what, leads))
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+@test
+def transcode_long_film_timeline():
+    """20 minutes of AC-3 5.1: read ahead 10 minutes, one cut of them, every burst on time (no drift); the end too."""
+    p = Player(extra=['--vq-max-ms', '600000', '--audio-max-bytes', str(64 << 20), '--vq-max-bytes', str(128 << 20)]).connect()
+    try:
+        m = p.mark()
+        p.open(media('fixture_sync_ac3_20min.mkv'))
+        p.wait_state('Playing', 15, m)
+        deadline = time.time() + 120
+        while p.status()['audio']['leadMs'] < 580000:
+            check(time.time() < deadline, 'ten minutes not read ahead: %r' % p.status()['audio'])
+            time.sleep(0.2)
+        c = audio_cut(p, aheadMs=0)
+        check(c['untilMs'] - c['startMs'] >= 570000, 'one cut of about ten minutes: %r' % c)
+        n = adts_frames(c['path'])[0]
+        check(abs(n * 1024 / 48.0 - (c['untilMs'] - c['startMs'])) < 25, 'frames %d for %r' % (n, c))
+        errs = sync_errors(c, 10000, 'long')
+        report_sync('first 10 min of 20', errs)
+        if errs:
+            check(abs(errs[-1] - errs[0]) <= 5, 'no drift over ten minutes: %.1f -> %.1f ms' % (errs[0], errs[-1]))
+        m = p.mark()
+        p.cmd('seek', ms=1140000)
+        p.wait_state('Playing', 15, m)
+        wait_transcoded(p, 60)
+        c = audio_cut(p, aheadMs=0)
+        check(c['final'] and c['untilMs'] >= 1199900, 'to the end of the film: %r' % c)
+        report_sync('last minute of 20', sync_errors(c, 10000, 'end'))
+        rss = p.proc_status('VmRSS')
+        print('    RSS with 10 min of picture and sound read ahead: %d MB' % (rss // 1024))
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+def proc_cpu_s(pid, thread=None):
+    """CPU seconds of the process, or of its thread with that name (comm)."""
+    path = '/proc/%d/stat' % pid
+    if thread:
+        for tid in os.listdir('/proc/%d/task' % pid):
+            with open('/proc/%d/task/%s/comm' % (pid, tid)) as f:
+                if f.read().strip() == thread:
+                    path = '/proc/%d/task/%s/stat' % (pid, tid)
+                    break
+        else:
+            return 0.0
+    with open(path) as f:
+        fields = f.read().rsplit(')', 1)[1].split()
+    return (int(fields[11]) + int(fields[12])) / float(os.sysconf('SC_CLK_TCK'))
+
+
+@test
+def transcode_real_time_play():
+    """Real-time play of the 20-minute AC-3 film with the picture off (CD_PLAYER_PLAY_S seconds, default 40):
+    a file every 20 s as the UI rotates them, each in sync; CPU of the whole player and RSS."""
+    secs = min(int(os.environ.get('CD_PLAYER_PLAY_S', '40')), 1170)  # the film is 1200 s: it must still be playing
+    p = Player().connect()
+    try:
+        m = p.mark()
+        p.open(media('fixture_sync_ac3_20min.mkv'))
+        p.wait_state('Playing', 15, m)
+        cpu0, acpu0, t0, rss, errs, cuts = proc_cpu_s(p.proc.pid), proc_cpu_s(p.proc.pid, 'cd-audio'), mono_ms(), 0, [], 0
+        nxt = t0
+        while mono_ms() - t0 < secs * 1000:
+            if mono_ms() >= nxt:
+                c = audio_cut(p, aheadMs=1500, minMs=3000)
+                check(abs(c['startMs'] - c['posMs'] - 1500) <= 32, 'rotation cut %r' % c)
+                if c['untilMs'] - c['startMs'] > 11000:
+                    errs += sync_errors(c, 10000, 'rotation %d' % cuts)
+                cuts += 1
+                nxt += 20000
+            rss = max(rss, p.proc_status('VmRSS'))
+            time.sleep(0.5)
+        cpu, wall = proc_cpu_s(p.proc.pid) - cpu0, (mono_ms() - t0) / 1000.0
+        acpu = proc_cpu_s(p.proc.pid, 'cd-audio') - acpu0
+        st = p.status()
+        report_sync('%d s real time, %d cuts' % (secs, cuts), errs)
+        print('    player CPU %.2f s in %.0f s = %.0f s per hour of film (one core), of it the audio thread %.0f s; max RSS %d MB'
+              % (cpu, wall, cpu / wall * 3600, acpu / wall * 3600, rss // 1024))
+        check(st['state'] == 'Playing' and st['transcode']['dropped'] == 0 and st['transcode']['errors'] == 0, 'status %r' % st)
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
 def main():
     global ARGS
     ap = argparse.ArgumentParser()
-    ap.add_argument('--bin', required=True)
-    ap.add_argument('--media', required=True)
+    ap.add_argument('--bin')
+    ap.add_argument('--media')
+    ap.add_argument('--keep-cuts', default='', help='without ffmpeg: keep the cut files to be measured elsewhere')
+    ap.add_argument('--measure-kept', default='', help='only measure the cuts a --keep-cuts run kept')
     ap.add_argument('-k', default='')
     ap.add_argument('--sanitized', action='store_true', help='ASan/UBSan build: skip RSS limits')
     ap.add_argument('--dns-shim', default='', help='test-only LD_PRELOAD getaddrinfo shim (fake_slow_dns)')
     ap.add_argument('--fake-msdk', default='', help='test-only FAKE MSDK + libva library (fake_msdk)')
     ARGS = ap.parse_args()
+    if ARGS.measure_kept:
+        return measure_kept(ARGS.measure_kept)
+    if not ARGS.bin or not ARGS.media:
+        ap.error('--bin and --media are required')
     ARGS.bin = os.path.abspath(ARGS.bin)
     passed = failed = 0
     t_all = time.time()

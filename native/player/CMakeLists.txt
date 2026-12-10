@@ -22,25 +22,33 @@ endif()
 
 find_package(PkgConfig REQUIRED)
 # Dev/test: system shared FFmpeg. Release: static LGPL subset (release/build.sh, docs/PLAYER.md §11).
-pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale)
+pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale libswresample)
 
 # Pure parts, no FFmpeg: unit-testable on their own.
-add_library(cdcore STATIC src/state.c src/json.c src/adts.c src/mgvf.c src/http.c src/dns.c src/source.c src/log.c src/tracks.c)
+add_library(cdcore STATIC src/state.c src/json.c src/adts.c src/mgvf.c src/http.c src/dns.c src/source.c src/log.c src/tracks.c src/id3tag.c)
 target_include_directories(cdcore PUBLIC src)
 find_package(Threads REQUIRED)
 target_link_libraries(cdcore PUBLIC Threads::Threads)
 
-add_executable(cinedrive-playerd src/main.c src/player.c src/vdec.c src/msdk.c)
+add_executable(cinedrive-playerd src/main.c src/player.c src/vdec.c src/msdk.c src/atrans.c)
 target_include_directories(cinedrive-playerd PRIVATE third_party/mfx)
 target_compile_definitions(cinedrive-playerd PRIVATE CD_VERSION="0.1.0-dev")
 target_link_libraries(cinedrive-playerd PRIVATE cdcore PkgConfig::FFMPEG Threads::Threads m ${CMAKE_DL_LIBS})
 
 enable_testing()
-foreach(t state json adts tracks mgvf http_url dns net_timeouts)
+foreach(t state json adts tracks id3tag mgvf http_url dns net_timeouts)
   add_executable(test_${t} test/test_${t}.c)
   target_link_libraries(test_${t} PRIVATE cdcore m)
   add_test(NAME ${t} COMMAND test_${t})
 endforeach()
+
+# The audio transcoder (src/atrans.c, docs/PLAYER.md §4.3a) needs FFmpeg: its unit test and the
+# measuring tool (CPU, RSS, sync of real codecs; used by integration.py) link it on their own.
+add_executable(test_atrans test/test_atrans.c src/atrans.c)
+target_link_libraries(test_atrans PRIVATE cdcore PkgConfig::FFMPEG m)
+add_test(NAME atrans COMMAND test_atrans)
+add_executable(atrans_tool test/atrans_tool.c src/atrans.c)
+target_link_libraries(atrans_tool PRIVATE cdcore PkgConfig::FFMPEG m)
 
 # Test-only LD_PRELOAD shim (never shipped): getaddrinfo that hangs for *.fixture-slow-dns.invalid,
 # used by the integration test that checks a stuck DNS lookup cannot block the control socket.

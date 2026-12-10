@@ -15,11 +15,20 @@ function dubText(app, d) {
     if (x.original && !how && x.langs.length === 1) return name + ' · ' + t('dub.originalSmall');
     return name + (how ? ' · ' + how : '') + (x.original ? ' + ' + t('dub.originalSmall') : '');
 }
-/** The sound format the title states: {text, ok}; null: not stated. AAC beside others plays. */
-function soundText(app, acodec) {
+// what Core's engine says of sound an older player cannot take (selection_engine.js DEAF): `info` or detail "transcode"
+// means the player turns it into AAC (ADR-0033)
+const DEAF = ['audio_ac3', 'audio_eac3', 'audio_dts', 'audio_truehd'];
+const MADE = ['ac3', 'eac3', 'dts', 'truehd', 'mp3', 'mp2', 'flac', 'opus', 'vorbis'];    // title / Jackett codecs the player turns into AAC
+/**
+ * The sound format the title states: {text, ok}; null: not stated. AAC beside others plays; AC3, E-AC3, DTS, TrueHD,
+ * MP3 and FLAC play unless the verdict says that this player cannot (an older one, AAC only); any other: no.
+ */
+function soundText(app, acodec, verdict) {
     if (!acodec || !acodec.length) return null;
-    const ok = acodec.some(c => T.playable({ codec: c }));
-    return { ok: ok, text: app.t(ok ? 'dub.soundOk' : 'dub.soundBad', { codec: ok ? 'AAC' : T.codecName({ codec: acodec[0] }) }) };
+    const reasons = (verdict && verdict.reasons) || [];
+    const deaf = reasons.some(r => (DEAF.indexOf(r.code) >= 0 && r.severity !== 'info' && r.detail !== 'transcode') || (r.code === 'audio_unknown' && r.detail));
+    const aac = acodec.indexOf('aac') >= 0, ok = aac || (!deaf && acodec.some(c => MADE.indexOf(c) >= 0));
+    return { ok: ok, text: app.t(ok ? 'dub.soundOk' : 'dub.soundBad', { codec: T.codecName({ codec: aac ? 'aac' : acodec[0] }) }) };
 }
 const isRussian = s => !!s.dub && s.dub.langs.indexOf('ru') >= 0;
 

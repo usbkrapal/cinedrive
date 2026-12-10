@@ -14,9 +14,9 @@ TorrServer (http или https) во встроенном плеере, «Про�
 движения, отправка отчёта об ошибке разработчику («Сообщить разработчику»: сначала предпросмотр, отправка
 только после вашего «Отправить»).
 
-### Статус: экспериментальная версия 0.1.5
+### Статус: экспериментальная версия 0.1.6
 
-> **Версия 0.1.5 на автомобиле не проверена.** По сообщению владельца, на 0.1.3 в машине фильм с https
+> **Версии 0.1.5 и 0.1.6 на автомобиле не проверены.** По сообщению владельца, на 0.1.3 в машине фильм с https
 > TorrServer открывается и появляется картинка, но она стоит на месте, время скачет на секунду туда и
 > обратно, звука фильма нет. В 0.1.5 путь звука сделан заново; проверено это только на компьютере
 > (0.1.4 не выпускалась, её изменения вошли в 0.1.5).
@@ -111,9 +111,9 @@ dubbing of each source), playback through your TorrServer (http or https) in the
 bookmarks, history, settings, a driving mode, and error reports to the developer (preview first; sent only
 after you press «Отправить»).
 
-### Status: experimental 0.1.5
+### Status: experimental 0.1.6
 
-> **0.1.5 has not been run on a car.** The owner reported that with 0.1.3 a film from an https TorrServer
+> **0.1.5 and 0.1.6 have not been run on a car.** The owner reported that with 0.1.3 a film from an https TorrServer
 > opens on the car and a picture appears, but it stands still, the shown time jumps back and forth by a
 > second and there is no film sound. 0.1.5 has a new sound path, tested only on a laptop (0.1.4 was
 > never published; its changes are part of 0.1.5). The 0.1.2

@@ -24,6 +24,9 @@ seeing links or credentials.
    Because the car's image dir is tmpfs, the image LRU budget on mgu is min(¾ `cache.maxMB`,
    32 MiB) (RAM cost UNVERIFIED ON CAR). Image file keys include the image base in use.
    Progressive JPEG and interlaced PNG are refused (`upstream`) rather than supported in 0.1.0.
+   *Revision (0.1.6):* progressive Huffman JPEG is decoded too (TMDB serves it for some sizes of some
+   pictures; caps 4 Mpx and 64 scans), and a size that cannot be used is tried once more at the next
+   smaller TMDB size (docs/CORE.md §5). Interlaced PNG stays refused.
 2. **TMDB answers are cached after mapping**, keyed by request description (never the key or a URL
    with it), ≤ 7 days, and served stale when TMDB cannot be reached; `net.state` reports it. Home
    rows are fetched one by one so a failing row does not hide the others.

@@ -66,6 +66,8 @@ typedef struct {
     int audio_track;      /* -1 auto, else the n-th audio stream (0-based position in info.audio) */
     int nlangs;           /* auto: -1 the first AAC stream (no audioLangs sent), else cd_track_pick by langs[0..nlangs) */
     cd_lang langs[CD_LANGS_MAX];
+    const uint8_t *audio_tag; /* car media display (id3tag.h), checked; NULL = none; copied by cd_player_open */
+    size_t audio_tag_len;
 } cd_open_args;
 
 /* Each returns NULL on success or an error string for the reply ("bad_state", ...). */
@@ -111,7 +113,8 @@ typedef struct {
     int64_t start_ms, until_ms;
     int64_t pos_ms;            /* player clock at the cut */
     int64_t due_mono_ms;       /* CLOCK_MONOTONIC ms at which the player clock reaches start_ms */
-    size_t bytes;
+    size_t bytes;              /* the sound (ADTS frames) */
+    size_t tag_bytes;          /* the ID3 tag in front of it (0: none, the session has no audioTag) */
     char path[CD_CUT_PATH];
 } cd_cut;
 const char *cd_player_audio_cut(cd_player *p, int ahead_ms, int min_ms, cd_cut *out, const char **detail);

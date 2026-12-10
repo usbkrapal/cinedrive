@@ -1,8 +1,253 @@
 # CINEDRIVE status
 
-Updated 2026-12-07 (0.1.5 integration; older rounds below). Everything below was run on a laptop (macOS arm64) or in
-Docker (linux/amd64 under emulation in colima). **No car results exist for 0.1.5.** Emulator and Docker results
+Updated 2026-12-10 (0.1.6 release test results; 0.1.6 integration of https016, jpeg016, cluster016 and codec016; older rounds below). Everything below was run on a laptop (macOS arm64) or in
+Docker (linux/amd64 under emulation in colima). **No car results exist for 0.1.5 or 0.1.6.** Emulator and Docker results
 say nothing about the head unit. Car observations of 0.1.1 to 0.1.3 were reported by a human and are marked as such.
+
+## 0.1.6: integration (branch int016), 2026-12-10
+
+**Desk: done. Car: not run.** int016 = https016 + jpeg016 + cluster016 + codec016 (four sections below, one per
+branch; their task ids are renumbered REL-41 ... REL-55 in TASKS.md). Version 0.1.6 in `package.json`, `apps/cinedrive/app.json`,
+`mgu-repo.json` (`requires["cinedrive-d"]`), Core's default and the app's version constant; the player's own source
+version is unchanged. `BUILD_FLOOR` is not moved (release step, REL-53).
+
+Test results of the release candidate are in the next subsection.
+
+### Release test results, HEAD 763c115 (2026-12-10)
+
+**Desk: done. Car: not run.** Nothing was run on a car. Everything below ran on a laptop (macOS arm64) or in Docker
+(linux/amd64 under emulation).
+
+| Run | Result |
+|---|---|
+| `npm test`, Node 23.7.0 | pass 2989, fail 0, skip 1 |
+| `sh test/node8.sh`, Node 8.16.2 | pass 2960, fail 0, skip 30 |
+| the same suite, Node 8.9.4 | pass 2960, fail 0, skip 30 |
+| release player build (Ubuntu 18.04, glibc 2.27, FFmpeg 5.1.11) | ok, reports version 0.1.6, audit PASS |
+| `test_release.sh`, Debian 12 | integration: pass 75, fail 0 |
+| `test_release.sh`, Ubuntu 18.04 | integration: pass 75, fail 0; kept cuts measured: 32, fail 0 |
+| ASan + UBSan, `-k transcode_` | pass 10, fail 0 |
+| ASan + UBSan, `-k tag` | pass 2, fail 0 (no sanitizer reports in either run) |
+| launcher container test | pass 52, fail 0 |
+| e2e Docker, real player, Node 8.16.2, AAC fixture | pass 21, fail 0 |
+| e2e Docker, AC-3 5.1 fixture, 3 runs | 2 runs pass 21, fail 0; 1 run failed (see below) |
+| real chain, https | pass 9, fail 0 |
+| real chain, stutter cases (Core fsync slowed to 0.5-3 s, 300 s each) | stutter-plain, stutter-fsync, stutter-fsync-jpeg, stutter-jpeg: all ok, waitS 0, underruns 0 |
+| dry run of the packages | cinedrive@0.1.6.tgz and cinedrive-d@0.1.6.tgz built |
+| leak scan of the lines added since 0.1.5 | no hits (one 40-character placeholder hash of '2' digits in a test) |
+
+The failed e2e run (AC-3 5.1 fixture, step «play», assertion «the player takes the clock») is a borderline of the test, not of the
+player: the bridge deliberately sends no clock tick when the sound is already inside the player's dead band (|sync| about 150 ms in
+that run). It is not related to transcoding. The assertion is to be fixed in 0.1.7 (TASKS.md).
+
+### Audio rig, 0.1.6 (`tests/e2e/audio_rig`, `--jobs 1`; a fake car, not a car)
+
+| Run | Result |
+|---|---|
+| tag off | 34 of 36 ok, 0 with the 0.1.3 freeze |
+| tag on | 35 of 36 ok |
+
+The failing cases are `play/events` (inSyncPct 75-90, limit 93) and `play/late-ticks` (false stalls, the recovery gives up, gap
+12-29 s). This is **not a 0.1.6 regression.** A bisect over 14 runs (0.1.5 app and player, 0.1.6 app and player, every cross
+combination, and each 0.1.6 branch) shows the same mechanism in every run, 0.1.5 included; the 0.1.5 baseline also failed
+`play/events` («inSyncPct 86.4 < 93»). The rig, the app's sound code (`packages/platform/media_audio_mgu.js`,
+`media_audio_bridge.js`) and the player's AAC path are unchanged since 0.1.5. The sound path of 0.1.5 played in the car (owner's
+report). Causes:
+
+1. `play/events`: the FAKE car sends `currentItemTime` events from a free-running 250 ms timer, so an event value is up to 250 ms
+   old, and the app treats events as fresh. Whether the real car does the same is UNKNOWN.
+2. `play/late-ticks`: with getter answers up to 1.2 s late, the 2 s stall watchdog fires while an answer is still on its way
+   (REST_MS 1200 + delay), and 4 false stalls within 20 s use up the recovery ladder.
+
+A fix (wait for an answer that is on its way; use events only as a lower limit) passed the rig 4 of 4, but a review found that it
+raises the getter calls to the car to about 7 per second in some cases. It is held back for 0.1.7 and needs a car report first.
+
+### Known limits of 0.1.6
+
+- No car result exists for 0.1.6. Every check in docs/CAR_TEST_PLAN.md is still open.
+- The sound clock can misjudge sync when the car's `currentItemTime` events are old or its getter answers are late (the rig cases
+  `play/events` and `play/late-ticks`); present since 0.1.5; fix planned for 0.1.7 after a car report.
+- The e2e assertion «the player takes the clock» fails in some runs of the AC-3 5.1 fixture (test only); fix planned for 0.1.7.
+- Whether the car's media display shows the title and poster (`player.carInfo`, off by default) is unknown (CAR_TEST_PLAN K).
+- Open items of REL-55: the CPU of the sound thread on the Apollo Lake, a real DTS-HD stream, a 6-channel track without a
+  layout taken as 5.1, the `fast` AAC coder.
+
+## 0.1.6: title and poster on the car's media display (experimental, branch cluster016)
+
+**Desk: done. Car: not run.** Setting `player.carInfo` («Название и постер на приборах (экспериментально)», off by
+default): `packages/core/car_media_tag.js` builds an ID3v2.3 tag (TIT2 + APIC poster), sent in `session.open` as
+`audioTag` (cap `audio_tag`); `native/player/src/id3tag.[ch]`; `cd_player_audio_cut` writes the tag in front of each ADTS
+cut plus TPE1 «start / length». With the setting off the files are as before. Whether the car's media display shows the
+title and poster, and whether the file bar still freezes the film, is unknown: CAR_TEST_PLAN section K (REL-49).
+Details and the desk results of the player tests: docs/PLAYER.md §4.3 "Car media display".
+
+## 0.1.6: https film without stops (ADR-0034, branch https016), 2026-12-09
+
+**Desk: done. Car: not run.** ADR-0034: periodic progress saves without fsync (`durable: false`, API 1.4) and
+compactions waiting while a film plays; the https relay in its own Node process (fallback: in Core); loop-stall,
+slow-save and TLS diagnostics (log, `diag.status.relay`, report, Diagnostics screen); setting «TLS 1.2 для
+TorrServer». Files: `packages/storage/collection.js`, `packages/core/{library,play_activity,relay_host,stream_proxy,
+core_service,core_api,core_playback,report_compose}.js`, `packages/log/loop_monitor.js`, `packages/networking/http.js`,
+`packages/core_api/{schemas,core_api_settings}.js`, `services/cinedrive-core/{main,relay_main}.js`, `release/build.py`
+(new entry), `apps/cinedrive/{screen_player,screen_settings,screen_diag,cd_strings}.js`, `tests/e2e/real_chain/*`, docs.
+
+### Desk proof (tests/e2e/real_chain car rig, cases `stutter-*`; not a car)
+
+REAL TorrServer MatriX.152 over https, real torrent, REAL Core + UI on Node 8.16.2 (ubuntu:18.04), REAL release player
+(SW decode; binary of the unchanged 0.1.5 player source). `film.mp4` 1280x536 H.264 + AAC, 1.57 Mbit/s. Core's every
+fsync/fdatasync delayed by a random 0.5-3 s (`slow_fsync.c`, LD_PRELOAD on Core only). 300 s measured after the film
+first played. "0.1.5" = a clone of the released tree with the same player binary.
+
+| Run | Link | Car tcp_rmem max | Core fsync | 0.1.5 play / wait, underruns | 0.1.6 play / wait, underruns |
+|---|---|---|---|---|---|
+| A | 2.0 Mbit/s (1.27x), +60 ms | Linux default (6 MiB) | none | 299.9 / 0 s, 0 | not run |
+| A | same | same | 0.5-3 s (62 delayed fsyncs) | 300 / 0 s, 0 | not run |
+| A | same | same | 0.5-3 s + JPEG decodes (7033) | 300 / 0 s, 0 | not run |
+| B | 1.9 Mbit/s (1.21x), +60 ms | 256 KiB | none | **300 / 0 s, 0** | not run |
+| B | same | same | 0.5-3 s | **241.3 / 58.7 s, 12 underruns**; picture stood 12 times, 47 s, longest 7.1 s; play stretches 22.6, 48, 15.2, 28.4, 28.9, 16, 9.8, 20.8, 4.2, 3.9, 14.3 s; waits 3-8 s | **300 / 0 s, 0** (4 delayed fsyncs, none from periodic saves) |
+| B | same | same | 0.5-3 s + JPEG decodes on Core's loop | not run | **300 / 0 s, 0** (10116 decodes) |
+| B | same | same | 0.5-3 s + JPEG, 0.1.6 with the relay inside Core (`CINEDRIVE_RC_CORE_RELAY=0`: only the fsync fix) | | **300 / 0 s, 0** (10034 decodes) |
+
+- **What this shows:** with Linux's default receive buffers (A), 0.5-3 s blocks of Core's loop did **not** make 0.1.5
+  stutter at 1.27x: the kernel kept receiving while Core was blocked (about 71 MB relayed in 310 s, 1.85 Mbit/s). With the
+  car namespace's TCP receive buffer capped at 256 KiB (B), the same blocks reproduce the car's pattern (play, wait
+  3-8 s, play shorter and shorter), and the control without the slow fsync plays clean. 0.1.6 plays clean in B, also
+  with picture decoding running on Core's loop, and also with only the fsync fix. **The car's TCP buffer sizes and
+  fsync times are UNKNOWN**; that this is the car's cause stays unproven (the car report is the only car fact).
+- 0.1.6's Core still logged 4 `loop stall`s of 1.6-2.9 s in each run (durable fsyncs at prepare time and the like,
+  `relays: 1` for two of them); the film did not notice, because the relay is in its own process.
+- TLS: TorrServer's Go TLS and the official node:8.16.2 binary (OpenSSL 1.0.2) negotiated TLSv1.2
+  ECDHE-RSA-AES128-GCM-SHA256, sessions resumed. The car's Node with OpenSSL 1.1.1t may negotiate TLS 1.3: not testable
+  here (the setting «TLS 1.2 для TorrServer» and the report's `status.relay.last.tls` are for the car).
+- **Relay process restart** (`relay-restart`, 20 Mbit/s, 256 KiB): SIGKILL of the relay process after 40 s of film;
+  Core started it again 0.9 s later on the same port (`relay process started … restarts 1`); the player reconnected to
+  its old URL about 10 s later (its backoff) and read 7.0 MB more; the picture never stood (`pictureStoodS` 0).
+- **Memory:** the relay process's RSS 56-69 MB (Node 8.16.2, heap cap 64 MB) while relaying; Core's MemoryLimit is
+  640 MiB. Not measured on the unit.
+- Timing overlap: another workflow's car rig (`cdcar87910`, 8 containers) shared the Docker VM during the 0.1.5 runs
+  A and B; `npm test` ran on the laptop during the last 0.1.6 run (relay inside Core). Each run lasted about 7 min per
+  case; the ones that matter (B) were repeated in the same conditions on both versions.
+
+| Tests | Result |
+|---|---|
+| `npm test`, Node 23.7.0 | 2934 pass, 0 fail, 1 skip (no `build/native`) |
+| `sh test/node8.sh`, whole suite, Node 8.16.2 | 2902 pass, 0 fail, 33 skip |
+
+New tests: `packages/storage/test/durable.test.js`, `packages/core/test/relay_host.test.js` (separate process, no token
+in argv/env/logs, restart on the same port with the same tokens, fallback into Core, ends with Core also on SIGKILL),
+`packages/core/test/relay_diag.test.js`, `packages/networking/test/tls12.test.js`, `apps/cinedrive/test/{progress_durable,
+relay_diag_ui,tls12_setting}.test.js`, a case in `core_playback_relay.test.js`. The kit emulator runs Core on the host's
+Node, the same code as these tests (macOS, Node 23); the simulator container `cinedrive-simulator` was left alone and
+not used. `core_playback_handoff.test.js` failed under Node 8.16.2 in Docker also on the 0.1.5 tree (stage time by the
+VM's wall clock); its limit is now 2.2 s instead of 2.4 s.
+
+### Review fixes (2026-12-09)
+
+- **major, relay_host:** a token revoked (or `revokeAll`) between a restarted process's `ready` and its start reply
+  was restored by the new process and kept being served. Now Core sends the revoke right after the start reply.
+  Test: revoke / revokeAll inside that window -> 404 (failed before the fix).
+- **major, idle compaction:** for https films the leave save still finds the relay open, so deferred compactions
+  only ran during the next film (at the 1 MiB bound). Core now runs `library.maintain()` and the selection history's
+  `maintain()` every 10 s while the gate is open (fsync of lazy lines + deferred compactions). Tests: three simulated
+  1.5 h https films, 0 compactions during play, compactions between films; Core's `maintain()` waits while playing.
+- **minor:** the fallback in Core takes the process's old port once the process has exited, so the running film's URL
+  keeps working (test: old URL 206 after the switch); a SIGTERM / code 0 exit is logged at info, not counted as a
+  crash and restarted only while a film is relayed (a closing process's `ended {why: closed}` no longer drops Core's
+  registry entry); Core's stop closes the relay host first.
+- **minor:** the selection-history (`playok`) record from a periodic save is written without fsync, and
+  `progress.save slow` / `slowSaves` now time `onProgressSaved` too.
+- **minor, docs:** the power-cut loss is 40-50 s with Linux defaults (writeback 30-35 s + journal commit up to 5 s +
+  the 10 s save interval), not 35-40 s; the desk proof is consistent with the fsync hypothesis, not a proof: its play
+  stretches (4-48 s) do not match the car's 5-8 s cadence, and 0.1.6's clean result follows from no fsync during play.
+
+Rerun of the desk proof after these fixes (one run, case `stutter-fsync`, run B conditions: 1.9 Mbit/s, car tcp_rmem
+max 256 KiB, Core fsync 0.5-3 s, 300 s, player binary of the unchanged 0.1.5 source): **300 / 0 s, 0 underruns**, picture
+never stood; Core delayed one fsync in the whole run (2.6 s, before the film was relayed: `loop stall` with `relays: 0`),
+the builder's run had 4; `slowSaves` 0, the relay process's loop 0 stalls, TLSv1.2 ECDHE-RSA-AES128-GCM-SHA256 resumed,
+relay RSS 64 MB. Only `cinedrive-simulator` (left alone) shared the Docker VM during the run; no other workflow overlapped.
+
+| Tests after the review fixes | Result |
+|---|---|
+| `npm test`, Node 23.7.0 | 2941 pass, 0 fail, 1 skip |
+| `sh test/node8.sh`, whole suite, Node 8.16.2 | 2909 pass, 0 fail, 33 skip |
+
+Not done: a car run (REL-54), a release build. (The measurements above were taken on the https016 branch before the merge
+with the other three; the progressive JPEG decoder of jpeg016 runs in slices on Core's loop like the baseline one used
+here.)
+
+## 0.1.6: progressive JPEG pictures (branch jpeg016), 2026-12-09
+
+**Desk: done. Car: not run.** Cause of the 0.1.5 car report (`picture not usable`, `JPEG: unsupported progressive
+JPEG`): Core's JPEG decoder refused progressive JPEG. Desk probe of image.tmdb.org (8 well-known posters/backdrops,
+sizes w92 … w1280, h632, original, read with `jpegInfo`): every size from w92 to original was progressive for some
+picture and baseline for another (e.g. one poster: w342, w780 progressive; w500, w1280 baseline); h632 was baseline
+for all 8, too few to rely on. So no size choice avoids progressive files: the decoder now reads them (REL-46).
+Also: one retry at the next smaller size for an unusable size, placeholder without retries for unusable pictures,
+UI retry pause 15 s doubling to 5 min (CHANGELOG 0.1.6).
+
+| Run | Result |
+|---|---|
+| `npm test`, Node 23.7.0 (fresh clone without `.kit/`) | 2882 pass, 0 fail, 10 skip (kit and `build/native` tests); the 9 kit tests then with `.kit/`: 25 pass, 0 fail |
+| `sh test/node8.sh`, whole suite, Node 8.16.2 | 2859 pass, 0 fail, 33 skip |
+| Progressive fixtures vs their lossless baseline twins (`jpegtran`) | identical pixels (4:2:0, 4:4:4 + restarts, grey, 4:2:2 with 12 scans) |
+| Our decode vs libjpeg-turbo 3.2.1 `djpeg` | fixtures 52.5-60.5 dB PSNR; 8 real TMDB progressive files (desk only, not committed) 52.9-54.9 dB |
+
+`node --expose-gc dev/jpeg_bench.js` (decode + resize into 1024 px, 8 ms slices; median time, worst event-loop block
+over the runs). "alloc" = exact worst-case bytes of the big arrays held at once; "hwm" = VmHWM growth of a fresh Linux
+process over one decode, which includes about 20 MB of first-run JIT/heap growth (a 300x450 baseline poster alone
+shows +22 MB there).
+
+| Picture | M1, Node 23 (native) | Docker linux/amd64 under emulation on the M1, Node 8.16.2 |
+|---|---|---|
+| progressive 500x750 poster (fixture, 78 KiB) | decode 55 ms, +resize 83 ms, longest block 13-14 ms, alloc ≤ 5.8 MB | decode 131 ms, +resize 207 ms, longest block 16 ms, rss +8 MB, hwm +26 MB |
+| progressive 1280x720 backdrop (fixture, 187 KiB) | decode 128 ms, +resize 155 ms, longest block 13-17 ms, alloc ≤ 9.9 MB | decode 282 ms, +resize 373 ms, longest block 15 ms, rss +17 MB, hwm +32 MB |
+| progressive 1280x1920 TMDB w1280 poster (desk only) | decode 307 ms, +resize 357 ms, longest block 10.5 ms, alloc ≤ 23 MB | decode 688 ms, +resize 823 ms, longest block 12 ms, rss +22 MB, hwm +50 MB |
+| baseline 300x450 poster (fixture, for comparison) | decode 20 ms, longest block 10-15 ms | decode 47 ms, longest block 16 ms |
+
+Longest single decode step after the colour-conversion change: ≤ 3.8 ms on the M1 (1280x1920; was 7-12 ms). The
+longest block is the 8 ms slice plus one step, plus GC pauses.
+**Not measured:** anything on the Apollo Lake Atom (time, blocks, memory), the film relay while pictures decode,
+Node 8.9.4, the next-smaller-size fallback against real TMDB answers (only fakes), what TMDB returns for CMYK or
+arithmetic pictures (none found). Docker timings are emulated amd64 and say nothing about the car. The memory deltas
+from `process.memoryUsage()` are sampled between slices and depend on GC timing.
+
+## 0.1.6: «Звук AC3, E-AC3, DTS» (ADR-0033, branch codec016), 2026-12-09
+
+**Desk: done (player, app, Core, docs). Car: not run.** Owner's decision: AC-3, E-AC-3, DTS and other common non-AAC tracks must
+play. The player decodes them, mixes to stereo and encodes AAC-LC 160 kbit/s 48 kHz into the existing store (ADR-0004
+revision 3, docs/PLAYER.md §4.3a); the MediaPlayer path and every silence rule are unchanged. Release FFmpeg: the LGPL
+decoders, FFmpeg's AAC encoder and libswresample, audited as an exact allow-list.
+
+| Run | Result |
+|---|---|
+| `sh native/player/test/run_docker.sh` (dev build, Debian 12, image `cinedrive-player-dev:df-568f532d9561`) | unit 9 of 9 (incl. `atrans`), integration 69 pass, 0 fail |
+| same with `CD_PLAYER_SANITIZE=1` (ASan + UBSan) | unit 9 of 9, integration 69 pass, 0 fail, no sanitizer report |
+| `sh native/player/release/build.sh` (Ubuntu 18.04, gcc 7.5, FFmpeg 5.1.11) | unit tests incl. `test_atrans` pass, audit PASS, 4.9 MiB stripped |
+| `sh native/player/release/test_release.sh` | Debian 12: 69 pass, 0 fail; Ubuntu 18.04 (glibc 2.27): 69 pass, 0 fail |
+
+Sync of the made AAC against the film time: −0.6 … +22.4 ms for every codec (the rest is the source encoder's delay),
+the same after seeks, track switches, rebuffering, holes, a layout change and over 20 minutes (no drift). CPU of the
+audio chain on the desk: 86-106 s per hour of film on one thread in a tight loop (2.4-3 % of a core under Rosetta),
+270 s per hour in 20 minutes of real-time play (whole player 287 s, RSS 52 MB); figures and the
+not-verified list in PLAYER.md §4.3a.
+
+**App, Core and docs (ADR-0033), desk: done.** The UI client keeps `playable`/`transcode` (before, `player_schemas.js`
+dropped them, so the UI would have greyed AC-3 even with the new player); the audio list and «Язык озвучки» decide from
+`playable` (a player without it: AAC only), rows say «Дорожка N · AC3 · 5.1»; a refused codec is named («плеер не умеет
+воспроизводить звук WMA»). Core reads `audio_transcode` from the ctl hello (assumed until the first hello); Source
+Selection ranks AC-3/E-AC-3/DTS/TrueHD releases as playable (`info`, detail `transcode`, −10…−40 points; contract v1
+codes unchanged), sources show «Звук AC3». FAKE player (`ac3-only`, `--legacy-audio`), FAKE Core and the simulator's
+film (Russian AC-3 5.1 + English AAC) follow.
+
+| Run (app, Core, docs) | Result |
+|---|---|
+| `npm test`, Node 23.7.0 | 2884 pass, 0 fail, 10 skip |
+| `sh test/node8.sh`, whole suite, Node 8.16.2 | 2861 pass, 0 fail, 33 skip |
+| the new simulator film's ffmpeg line, 3 s, in `cinedrive-player-dev:latest` | streams h264, ac3 5.1 rus (default), aac 2.0 eng |
+
+Not run: the simulator itself with the new image (not rebuilt; the running `cinedrive-simulator` was left alone), the
+Docker E2E and real_chain with the release player of this branch, the audio rig. The Node 8 run shared the Docker VM
+with another workflow's containers (the `cdcar*` set was up when it began). Version numbers were still 0.1.5 on that branch; the integration sets 0.1.6 (REL-52).
 
 ## 0.1.5: integration, 2026-12-07
 
@@ -368,8 +613,8 @@ in ubuntu:18.04 (glibc 2.27, Node 8.16.2): `tests/e2e/README.md`.
 - Docker numbers (frame rate, RSS) were measured under linux/amd64 emulation on an arm64 Mac.
 - Real TMDB, Jackett, JacRed, Prowlarr and TorrServer were never contacted (MOCK servers only); JacRed
   `X-Api-Key` behaviour and title heuristics on real titles are untested.
-- The TMDB v4 token for every endpoint, progressive JPEGs (refused), tmpfs free space (not checked on
-  Node 8).
+- The TMDB v4 token for every endpoint, tmpfs free space (not checked on Node 8). Progressive JPEG decode
+  time and memory on the Atom (0.1.6, desk numbers only).
 
 ## Known defects (desk, from the E2E screenshots; TASKS U-20…U-25)
 

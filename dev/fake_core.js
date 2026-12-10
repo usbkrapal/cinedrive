@@ -40,7 +40,7 @@ const { sourcesFor } = require('./fake_core/fixture_sources');
 const images = require('./fake_core/fake_images');
 const { connectPlayerCtl, newSessionToken } = require('../packages/player_client/player_ctl_client');
 
-const VERSION = '0.1.5-fake';
+const VERSION = '0.1.6-fake';
 const NET_FAULTS = {
     none: null,
     dns: { kind: 'dns', cause: 'ENOTFOUND' },

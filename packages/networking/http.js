@@ -34,11 +34,14 @@
 //
 //   stream(opts) -> Promise<{status, headers, body: Readable, range, url}>   (GET with Range)
 //     opts: {url, headers, start, end, timeoutMs (until headers, 15000), idleTimeoutMs (30000),
-//            maxBytes (no cap), signal, ca, maxRedirects}
+//            maxBytes (no cap), signal, ca, maxRedirects, secureProtocol}
 //     - Sends `Range: bytes=start-[end]` when start > 0 or end is given; asks for identity encoding.
 //     - 206: Content-Range must match the requested start (else EHTTP); range = {start, end, total}
 //       (total null when "*"). 200 is accepted only when start is 0; range = {start:0, end, total}.
 //     - Any other status resolves with the body stream (caller reads or destroys it).
+//     - https: `tls` = {protocol ('TLSv1.2' | 'TLSv1.3' ...), cipher (OpenSSL name), resumed (session
+//       reused)} of the connection that answered (diagnostics, ADR-0034). secureProtocol
+//       'TLSv1_2_method' (the only value accepted, else EHTTP) pins TLS 1.2 (setting torrserver.tls12).
 //     - The body stream errors with ETIMEDOUT when no data arrives for idleTimeoutMs while it is
 //       flowing, ECANCELED on abort, ETOOBIG past maxBytes, ENET on a broken connection
 //       (the error is also kept in body.failed; no 'end' follows it).
@@ -211,6 +214,7 @@ function normalize(opts, kind) {
         followRedirects: opts.followRedirects !== false,
         maxRedirects: intOpt(opts.maxRedirects, 5, 0, 10, 'maxRedirects'),
         ca: opts.ca || null,
+        secureProtocol: null,
         agent: opts.agent || null,
         lookup: opts.lookup || null,
         decompress: opts.decompress !== false,
@@ -219,6 +223,10 @@ function normalize(opts, kind) {
     if (opts.sensitiveHeaders !== undefined && opts.sensitiveHeaders !== null) {
         if (!Array.isArray(opts.sensitiveHeaders) || !opts.sensitiveHeaders.every(x => typeof x === 'string')) throw httpError('EHTTP', 'sensitiveHeaders must be an array of strings');
         opts.sensitiveHeaders.forEach(x => o.sensitive.push(x.toLowerCase()));
+    }
+    if (opts.secureProtocol !== undefined && opts.secureProtocol !== null) {
+        if (opts.secureProtocol !== 'TLSv1_2_method') throw httpError('EHTTP', 'secureProtocol must be TLSv1_2_method');
+        o.secureProtocol = opts.secureProtocol;
     }
     if (!/^[A-Z]{1,16}$/.test(o.method)) throw httpError('EHTTP', 'invalid method');
     if (kind === 'stream') {
@@ -307,6 +315,7 @@ function open(o, state) {
                 reqOpts.rejectUnauthorized = true;
                 reqOpts.ecdhCurve = 'auto';
                 if (o.ca) reqOpts.ca = o.ca;
+                if (o.secureProtocol) reqOpts.secureProtocol = o.secureProtocol;      // the agent keys its sockets and sessions by it
                 if (!/^[\d.]+$|:/.test(reqOpts.hostname)) reqOpts.servername = reqOpts.hostname;
             }
             let req;
@@ -517,9 +526,22 @@ function stream(opts) {
             });
             res.pipe(body);
             arm();
-            resolve({ status: status, headers: res.headers, body: body, range: range, url: u.href });
+            const out = { status: status, headers: res.headers, body: body, range: range, url: u.href };
+            const ti = tlsInfo(res.socket);
+            if (ti) out.tls = ti;
+            resolve(out);
         }, err => failHeaders(err));
     });
+}
+
+/** TLS facts of a response's socket for diagnostics: {protocol, cipher, resumed} or null (plain http). */
+function tlsInfo(sock) {
+    if (!sock || typeof sock.getProtocol !== 'function') return null;
+    try {
+        const c = typeof sock.getCipher === 'function' ? sock.getCipher() : null;
+        return { protocol: String(sock.getProtocol() || 'unknown').slice(0, 16), cipher: String(c && c.name || 'unknown').slice(0, 64),
+            resumed: typeof sock.isSessionReused === 'function' ? sock.isSessionReused() === true : false };
+    } catch (e) { return null; }
 }
 
 function isIdempotent(opts) {

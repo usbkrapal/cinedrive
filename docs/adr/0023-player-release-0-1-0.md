@@ -31,7 +31,7 @@
    aac_adtstoasc`, no protocols, no encoders, no `--enable-gpl/nonfree/version3`.
    `release/audit_elf.sh` fails the build on GLIBC > 2.27, other NEEDED libs, RPATH, missing
    hardening, linked protocol/encoder/audio-decoder symbols, or CONFIG_GPL/NONFREE/VERSION3 ≠ 0.
-2. **AC-3 / E-AC-3 decoders are not compiled** (deviation from the task brief, following ADR-0004):
+2. **AC-3 / E-AC-3 decoders are not compiled** (superseded in 0.1.6 by ADR-0004 revision 3: audio decoders, the AAC encoder and libswresample are compiled, see PLAYER.md §11) (deviation from the task brief, following ADR-0004):
    release builds have no route for decoded audio (no PCM route, no AAC encoder until the legal
    gate), so a compiled decoder would be dead code with patent/licence surface. The `ac3` parser is
    kept so `info` names the codec and `unsupported_audio_codec` is precise. HEVC is compiled but

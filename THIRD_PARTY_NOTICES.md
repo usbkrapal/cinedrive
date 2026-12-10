@@ -76,7 +76,7 @@ Parts of the fetched kit that are **not** MIT:
   kit runtime draws its credit line with `label`. `cjk` is Noto Sans SC (SIL OFL 1.1,
   `OFL-NotoSansSC.txt`, shipped next to the atlas). CINEDRIVE's own screens use the Inter atlases.
 
-## FFmpeg 5.1.11 (libavformat, libavcodec, libavutil, libswscale) — LGPL-2.1-or-later, linked statically into `cinedrive-playerd`
+## FFmpeg 5.1.11 (libavformat, libavcodec, libavutil, libswscale, libswresample) — LGPL-2.1-or-later, linked statically into `cinedrive-playerd`
 
 Copyright (c) the FFmpeg developers. Full licence text: `licenses/FFmpeg-LGPL-2.1.txt` (GNU Lesser
 General Public License, version 2.1; FFmpeg allows "version 2.1 or later"). Project: https://ffmpeg.org.
@@ -94,10 +94,12 @@ unmodified FFmpeg 5.1.11 subset built **without** `--enable-gpl`, `--enable-vers
   `ffmpeg-5.1.11-CONFIGURE_LINE.txt`):
   `--prefix=/opt/ffmpeg --enable-static --disable-shared --enable-pic --disable-everything
   --disable-autodetect --disable-programs --disable-doc --disable-network --disable-debug
-  --disable-avdevice --disable-avfilter --disable-swresample --disable-postproc --enable-avformat
-  --enable-avcodec --enable-avutil --enable-swscale --enable-demuxer='matroska,mov,mpegts'
-  --enable-parser='h264,hevc,aac,ac3' --enable-decoder='h264,hevc'
-  --enable-bsf='h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc'
+  --disable-avdevice --disable-avfilter --disable-postproc --enable-avformat --enable-avcodec
+  --enable-avutil --enable-swscale --enable-swresample --enable-demuxer='matroska,mov,mpegts'
+  --enable-parser='h264,hevc,aac,ac3,dca,mlp,mpegaudio,opus,vorbis,flac' --enable-decoder='h264,hevc'
+  --enable-decoder='ac3,eac3,dca,truehd,mp3float,mp2float,opus,vorbis,flac,aac'
+  --enable-decoder='pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_u8,pcm_bluray'
+  --enable-encoder=aac --enable-bsf='h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc'
   --extra-cflags='-O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2'`
 - Relinking (LGPL-2.1 section 6): every release publishes `cinedrive-playerd-objects.tar` (our object
   files), `cinedrive-playerd-BUILDINFO.txt` (toolchain, compile and link lines) and
@@ -105,6 +107,11 @@ unmodified FFmpeg 5.1.11 subset built **without** `--enable-gpl`, `--enable-vers
   line, unpack the objects and run the link line from BUILDINFO with your own `libav*.a`
   (docs/PLAYER.md §11). The user may replace FFmpeg this way.
 - CINEDRIVE's own player code is MIT and does not copy FFmpeg code; it only calls its public API.
+- Since 0.1.6 (ADR-0033) the subset also holds FFmpeg's audio decoders for AC-3, E-AC-3, DTS (core), TrueHD, MP3, MP2,
+  Opus, Vorbis, FLAC, AAC and PCM, FFmpeg's native AAC encoder (the only encoder) and libswresample, all
+  LGPL-2.1-or-later parts of the same tarball. Not included: libfdk-aac or any other external library, GPL, nonfree or
+  version3 parts, network protocols, muxers. Patents: these licences grant no patent rights; the codec patent position
+  is recorded in ADR-0033 (owner's decision, not legal advice).
 
 ## Intel Media SDK API headers (subset) — MIT, vendored
 

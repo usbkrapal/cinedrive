@@ -128,30 +128,44 @@ int main(void)
     /* the pick */
     {
         cd_lang ru[2], none[1];
-        cd_track a[4], b[3], c[2], d[2], e[2], f[1];
+        cd_track a[4], b[3], c[2], d[2], e[2], f[1], g[4], h[2];
         ru[0] = cd_lang_code("ru"); ru[1] = cd_lang_code("en");
         none[0] = cd_lang_code("und");
-        a[0] = tk("eng", "", 2); a[1] = tk("rus", "Дубляж", 0); a[2] = tk("rus", "MVO", 2); a[3] = tk("rus", "Дубляж 2.0", 2);
+        a[0] = tk("eng", "", 3); a[1] = tk("rus", "Дубляж", 0); a[2] = tk("rus", "MVO", 3); a[3] = tk("rus", "Дубляж 2.0", 3);
         CHECK_EQ_INT(cd_track_pick(a, 4, ru, 1), 3);             /* the dubbing it can play */
         CHECK_EQ_INT(cd_track_pick(a, 3, ru, 1), 2);             /* the first one it can play */
         CHECK_EQ_INT(cd_track_pick(a, 4, ru + 1, 1), 0);
         CHECK_EQ_INT(cd_track_pick(a, 2, ru, 1), 0);             /* no playable Russian: the first playable */
         CHECK_EQ_INT(cd_track_pick(a, 4, ru, 0), 0);
-        b[0] = tk("rus", "Комментарии", 2); b[1] = tk("ukr", "", 2); b[2] = tk("eng", "", 2);
+        b[0] = tk("rus", "Комментарии", 3); b[1] = tk("ukr", "", 3); b[2] = tk("eng", "", 3);
         CHECK_EQ_INT(cd_track_pick(b, 3, ru, 1), 1);             /* never the commentary */
         CHECK_EQ_INT(cd_track_pick(b, 3, ru, 2), 2);             /* the second language before any */
-        c[0] = tk("eng", "", 0); c[1] = tk("eng", "Commentary", 2);
+        c[0] = tk("eng", "", 0); c[1] = tk("eng", "Commentary", 3);
         CHECK_EQ_INT(cd_track_pick(c, 2, ru, 2), -1);            /* not even when nothing else plays */
         CHECK_EQ_INT(cd_track_pick(c + 1, 1, ru, 2), 0);         /* the file has nothing else */
-        d[0] = tk("und", "", 2); d[1] = tk("", "Дубляж", 2);
+        d[0] = tk("und", "", 3); d[1] = tk("", "Дубляж", 3);
         CHECK_EQ_INT(cd_track_pick(d, 2, ru, 1), 0);             /* no tags: no guess */
         CHECK_EQ_INT(cd_track_pick(d, 2, none, 1), 0);
-        e[0] = tk("rus", "", 1); e[1] = tk("eng", "", 2);
+        e[0] = tk("rus", "", 1); e[1] = tk("eng", "", 3);
         CHECK_EQ_INT(cd_track_pick(e, 2, ru, 1), 1);             /* a configuration the player refuses */
         CHECK_EQ_INT(cd_track_pick(e, 1, ru, 1), 0);
         f[0] = tk("rus", "", 0);
         CHECK_EQ_INT(cd_track_pick(f, 1, ru, 1), -1);
         CHECK_EQ_INT(cd_track_pick(f, 0, ru, 1), -1);
+        /* 0.1.6: tracks turned into AAC (playable 2) */
+        g[0] = tk("eng", "", 3); g[1] = tk("rus", "", 2); g[2] = tk("rus", "", 3); g[3] = tk("rus", "Дубляж", 2);
+        CHECK_EQ_INT(cd_track_pick(g, 2, ru, 1), 1);             /* a Russian AC-3 beats an English AAC */
+        CHECK_EQ_INT(cd_track_pick(g, 3, ru, 1), 2);             /* AAC first within the same language and kind */
+        CHECK_EQ_INT(cd_track_pick(g, 4, ru, 1), 3);             /* a dubbing first, whatever its codec */
+        CHECK_EQ_INT(cd_track_pick(g, 4, ru + 1, 1), 0);
+        CHECK_EQ_INT(cd_track_pick(g + 1, 3, ru + 1, 1), 1);      /* no English: the first AAC of any language */
+        g[2] = tk("rus", "Дубляж", 3);
+        CHECK_EQ_INT(cd_track_pick(g, 4, ru, 1), 2);             /* two dubbings: the AAC one */
+        h[0] = tk("eng", "", 2); h[1] = tk("ger", "", 2);
+        CHECK_EQ_INT(cd_track_pick(h, 2, ru, 1), 0);             /* nothing in AAC: the first one turned into AAC */
+        CHECK_EQ_INT(cd_track_pick(h, 2, ru, 0), 0);
+        h[0] = tk("eng", "", 1);
+        CHECK_EQ_INT(cd_track_pick(h, 2, ru, 1), 1);             /* a refused AAC configuration comes last */
     }
     DONE("test_tracks");
 }

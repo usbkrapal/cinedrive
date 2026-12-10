@@ -22,8 +22,10 @@
 
 #include <libavutil/log.h>
 
+#include "atrans.h"
 #include "dns.h"
 #include "http.h"
+#include "id3tag.h"
 #include "json.h"
 #include "log.h"
 #include "player.h"
@@ -121,6 +123,8 @@ typedef struct {
     char user[129], pass[257];
     int has_auth;
     int64_t expires;
+    uint8_t *tag;             /* audioTag, checked (id3tag.h); NULL none */
+    size_t taglen;
 } sess_t;
 
 typedef struct {
@@ -274,6 +278,7 @@ static cd_jobj g_sub; /* nested object (session.open auth) */
 
 static void sess_clear(sess_t *s)
 {
+    free(s->tag);
     cd_wipe(s, sizeof *s);
 }
 
@@ -313,9 +318,10 @@ static void caps_json(const app_t *a, char *buf, size_t cap)
     hw = k->hw_ok && (k->h264 == CD_DEC_HW || k->hevc == CD_DEC_HW);
     /* hw.openTimeouts: hardware probes/opens that hit the 10 s watchdog in this process (> 0: software only) */
     snprintf(buf, cap,
-             "\"caps\":[\"sw\",\"mp_audio\",\"sessions\",\"audio_cut\",\"audio_langs\"%s%s],"
+             "\"caps\":[\"sw\",\"mp_audio\",\"sessions\",\"audio_cut\",\"audio_langs\",\"audio_tag\"%s%s%s],"
              "\"codecs\":{\"h264\":\"%s\",\"hevc\":\"%s\"},"
              "\"hw\":{\"ok\":%s,\"reason\":\"%s\",\"api\":\"%d.%d\",\"openTimeouts\":%d}",
+             cd_at_codec_ok(AV_CODEC_ID_AC3) ? ",\"audio_transcode\"" : "", /* §4.3a: info.audio[].playable says which */
              hw ? ",\"msdk\"" : "", k->hevc != CD_DEC_NONE ? ",\"hevc\"" : "",
              cd_dec_kind_name(k->h264), cd_dec_kind_name(k->hevc), k->hw_ok ? "true" : "false",
              k->hw_reason, k->api_major, k->api_minor, cd_vdec_hw_timeouts());
@@ -348,30 +354,40 @@ static void ctl_session_open(app_t *a, conn_t *c, const cd_jobj *o, const cd_jme
     const cd_jmember *au;
     long long ttl = SESSION_TTL_DEFAULT;
     sess_t *e;
-    int i;
+    int i, taglen = 0;
+    uint8_t *tag = NULL;
     static cd_http probe; /* URL check only (large buffer: static) */
     if (want_strn(o, "session", 32, 32, 1, &tok) < 0 || !is_token(tok)) { reply(c, id, "bad_request", "session", NULL); return; }
     if (want_str(o, "url", 2048, 1, &url) < 0) { reply(c, id, "bad_request", "url", NULL); return; }
     if (want_str(o, "title", 512, 0, &s) < 0) { reply(c, id, "bad_request", "title", NULL); return; }
     if (want_int(o, "ttlMs", 1000, 600000, 0, &ttl) < 0) { reply(c, id, "bad_request", "ttlMs", NULL); return; }
+    s = NULL;
+    if (want_str(o, "audioTag", CD_ID3_B64_MAX, 0, &s) < 0
+        || (s && (!(tag = malloc(CD_ID3_MAX)) || (taglen = cd_id3_from_b64(s, strlen(s), tag, CD_ID3_MAX)) < 0))) {
+        free(tag);
+        reply(c, id, "bad_request", "audioTag", NULL);
+        return;
+    }
     au = cd_json_get(o, "auth");
     if (au) {
         const char *perr = NULL;
         if (au->type != CD_J_OBJ || cd_json_parse_object(au->raw, au->rawlen, &g_sub, &perr) < 0
             || want_strn(&g_sub, "user", 0, 128, 1, &user) < 0 || want_strn(&g_sub, "password", 0, 256, 1, &pass) < 0
             || strchr(user, ':')) {
+            free(tag);
             cd_wipe(&g_sub, sizeof g_sub);
             reply(c, id, "bad_request", "auth", NULL);
             return;
         }
     }
     if (url[0] == '/') {
-        if (!a->allow_local) { cd_wipe(&g_sub, sizeof g_sub); reply(c, id, "bad_url", "scheme", NULL); return; }
+        if (!a->allow_local) { free(tag); cd_wipe(&g_sub, sizeof g_sub); reply(c, id, "bad_url", "scheme", NULL); return; }
     } else {
         cd_http_init(&probe, NULL);
         if (cd_http_parse_url(&probe, url, &why) != CD_HTTP_OK) {
             cd_wipe(&probe.path, sizeof probe.path);
             cd_wipe(&g_sub, sizeof g_sub);
+            free(tag);
             reply(c, id, "bad_url", why ? why : "bad_url", NULL);
             return;
         }
@@ -380,7 +396,7 @@ static void ctl_session_open(app_t *a, conn_t *c, const cd_jobj *o, const cd_jme
     e = sess_find(a, tok);
     if (!e) {
         for (i = 0; i < MAX_SESSIONS && a->sess[i].live; i++) {}
-        if (i == MAX_SESSIONS) { cd_wipe(&g_sub, sizeof g_sub); reply(c, id, "bad_state", "sessions_full", NULL); return; }
+        if (i == MAX_SESSIONS) { free(tag); cd_wipe(&g_sub, sizeof g_sub); reply(c, id, "bad_state", "sessions_full", NULL); return; }
         e = &a->sess[i];
     }
     sess_clear(e);
@@ -393,6 +409,8 @@ static void ctl_session_open(app_t *a, conn_t *c, const cd_jobj *o, const cd_jme
         snprintf(e->pass, sizeof e->pass, "%s", pass);
     }
     e->expires = cd_now_ms() + ttl;
+    e->tag = tag;
+    e->taglen = tag ? (size_t)taglen : 0;
     cd_wipe(&g_sub, sizeof g_sub);
     {
         char data[64];
@@ -472,6 +490,8 @@ static void ui_open(app_t *a, conn_t *c, const cd_jobj *o, const cd_jmember *id)
     oa.start_ms = start;
     oa.autoplay = autoplay;
     oa.audio_track = (int)track;
+    oa.audio_tag = e->tag;
+    oa.audio_tag_len = e->taglen;
     {
         const char *err = cd_player_open(a->p, &oa);
         if (cd_player_wedged(a->p)) { /* the previous session would not stop: a fresh player opens it */
@@ -540,6 +560,7 @@ static void handle_ui(app_t *a, conn_t *c, const cd_jobj *o, const cd_jmember *i
         cd_jw_int(&w, "dueMonoMs", cut.due_mono_ms);
         cd_jw_int(&w, "posMs", cut.pos_ms);
         cd_jw_int(&w, "bytes", (long long)cut.bytes);
+        if (cut.tag_bytes) cd_jw_int(&w, "tagBytes", (long long)cut.tag_bytes);
         cd_jw_bool(&w, "final", cut.final);
         if (cd_jw_end(&w) < 0) { reply(c, id, "internal", "audio_file", NULL); return; }
         data[w.len - 1] = '\0'; /* the newline */

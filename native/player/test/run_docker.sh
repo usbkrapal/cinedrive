@@ -5,6 +5,9 @@
 #   sh native/player/test/run_docker.sh            # build image if needed, build, unit + integration tests
 #   CD_PLAYER_SANITIZE=1 sh native/player/test/run_docker.sh   # same with ASan/UBSan
 #   sh native/player/test/run_docker.sh -k seek    # only integration tests whose name contains "seek"
+#   CD_PLAYER_PLAY_S=1200 sh native/player/test/run_docker.sh -k transcode_real_time   # 20 min of real-time play
+#   CD_PLAYER_BENCH=1 sh native/player/test/run_docker.sh   # audio transcoder CPU/RSS measurement only (test/bench_audio.sh;
+#                                                            CD_BENCH_SECS=120 for shorter tracks, default 600)
 #
 # The source is copied into a throwaway container with `docker cp` (no bind mounts: they do not work
 # with every Docker VM). Test clips are generated inside the container with ffmpeg (synthetic
@@ -12,7 +15,10 @@
 set -eu
 
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-IMAGE=${CD_PLAYER_IMAGE:-cinedrive-player-dev}
+# The tag carries the Dockerfile's hash: a changed Dockerfile builds a new image and never replaces the
+# plain `cinedrive-player-dev` other scripts use for ffmpeg.
+DOCKERFILE_HASH=$( (sha256sum 2>/dev/null || shasum -a 256) < "$HERE/docker/Dockerfile" | cut -c1-12)
+IMAGE=${CD_PLAYER_IMAGE:-cinedrive-player-dev:df-$DOCKERFILE_HASH}
 PLATFORM=${CD_PLAYER_PLATFORM:-linux/amd64}
 
 command -v docker >/dev/null 2>&1 || { echo "run_docker.sh: docker not found" >&2; exit 2; }
@@ -41,6 +47,7 @@ trap cleanup EXIT INT TERM
 (cd "$HERE" && tar $TAR_FLAGS --exclude ./build --exclude ./out -cf - . ) | (cd "$STAGE" && tar -xf -)
 
 CID=$(docker create --platform "$PLATFORM" -w /src -e CD_PLAYER_SANITIZE="${CD_PLAYER_SANITIZE:-0}" \
+      -e CD_PLAYER_PLAY_S="${CD_PLAYER_PLAY_S:-40}" -e CD_PLAYER_BENCH="${CD_PLAYER_BENCH:-0}" -e CD_BENCH_SECS="${CD_BENCH_SECS:-600}" \
       "$IMAGE" sh /src/test/in_container.sh "$@")
 docker cp "$STAGE/." "$CID:/src"
 set +e

@@ -259,7 +259,7 @@ The renderer protocol has no partial FRAME update: a FRAME is the app's full op 
 ### 6.4 Images
 
 - Core fetches TMDB JPEGs at the nearest valid size (posters w300, backdrops w780/w1280;
-  FEATURE_PARITY §4), decodes with Core's own pure-JS baseline JPEG / PNG decoders (input ≤ 2 MiB,
+  FEATURE_PARITY §4), decodes with Core's own pure-JS JPEG (baseline and, since 0.1.6, progressive) / PNG decoders (input ≤ 2 MiB,
   size caps before allocation; [ADR-0025](adr/0025-core-implementation-0-1-0.md), [CORE.md](CORE.md)
   §5; the libjpeg addon idea is dropped for 0.1.0), scales to the exact card size, premultiplies,
   and writes RGBA to `/run/cinedrive/img/<key>.rgba` (0640, group A; LRU). The dir is tmpfs, so the
@@ -316,8 +316,9 @@ Write order: fill slot `(slot+1) % nslot`, store `slot`, then `seq+1` (VERIFIED,
 ### 7.4 Audio (ADR-0004)
 
 AAC tracks are remuxed to finished ADTS files in `/run/cinedrive-media`, cut on request; the UI drives MediaPlayer.
-The player's own clock is the master; `clock` lines from the UI correct it within limits (ADR-0004 revision 2). Non-AAC tracks: `unsupported_audio_codec` in
-release builds until the legal review allows transcoding.
+The player's own clock is the master; `clock` lines from the UI correct it within limits (ADR-0004 revision 2). Non-AAC tracks (AC-3, E-AC-3, DTS,
+TrueHD, MP3, MP2, Opus, Vorbis, FLAC, PCM) are decoded, mixed to stereo and encoded as AAC-LC by the player since 0.1.6
+(ADR-0004 revision 3, PLAYER.md §4.3a); other codecs: `unsupported_audio_codec`.
 
 ### 7.5 Network
 

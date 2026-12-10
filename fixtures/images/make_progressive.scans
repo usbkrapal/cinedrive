@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT
+# libjpeg scan script for fixture_prog_422s_prog.jpg: DC in 3 steps (one interleaved scan each), luma AC
+# split into two bands with 4 successive-approximation steps, chroma AC in 2.
+0,1,2: 0-0, 0, 2;
+0: 1-5, 0, 3;
+2: 1-63, 0, 1;
+1: 1-63, 0, 1;
+0: 6-63, 0, 3;
+0: 1-63, 3, 2;
+0: 1-63, 2, 1;
+0,1,2: 0-0, 2, 1;
+0,1,2: 0-0, 1, 0;
+2: 1-63, 1, 0;
+1: 1-63, 1, 0;
+0: 1-63, 1, 0;

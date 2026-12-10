@@ -1,15 +1,23 @@
 // SPDX-License-Identifier: MIT
 'use strict';
 // The audio tracks of the open file (the player's `info.audio`: index, codec, channels, default, selected, lang; since
-// 0.1.5 also title). Pure functions: names, what the player can play, which
+// 0.1.5 also title; since 0.1.6 playable and transcode). Pure functions: names, what the player can play, which
 // track fits the «Язык озвучки» setting.
 const { langCode } = require('../../packages/providers/common/lang_codes');
 
-const CODECS = { aac: 'AAC', ac3: 'AC3', eac3: 'E-AC3', dts: 'DTS', truehd: 'TrueHD', mp3: 'MP3', mp2: 'MP2', flac: 'FLAC', opus: 'Opus', vorbis: 'Vorbis' };
+const CODECS = {
+    aac: 'AAC', ac3: 'AC3', eac3: 'E-AC3', dts: 'DTS', truehd: 'TrueHD', mp3: 'MP3', mp2: 'MP2', flac: 'FLAC', opus: 'Opus', vorbis: 'Vorbis',
+    alac: 'ALAC', wmav1: 'WMA', wmav2: 'WMA', wmapro: 'WMA Pro', wmalossless: 'WMA Lossless', cook: 'RealAudio', mlp: 'MLP', amr_nb: 'AMR', amr_wb: 'AMR-WB'
+};
 
-/** ADR-0004: the player takes AAC only and refuses the file for any other track (docs/PLAYER.md §4.3). */
-function playable(tr) { return !tr.codec || tr.codec === 'aac'; }
-function codecName(tr) { return CODECS[tr.codec] || String(tr.codec || '').toUpperCase(); }
+/**
+ * Can the player play this track? A 0.1.6 player says it in `playable` (ADR-0033: AAC is copied, AC-3, E-AC-3, DTS,
+ * TrueHD, MP3, MP2, Opus, Vorbis, FLAC and PCM are turned into AAC; docs/PLAYER.md §4.3a). An older player sends no
+ * such field and takes AAC only (ADR-0004 rev 2).
+ */
+function playable(tr) { return typeof tr.playable === 'boolean' ? tr.playable : !tr.codec || tr.codec === 'aac'; }
+/** «AC3», «DTS», «PCM»; an unknown name as the player sends it, in capitals. */
+function codecName(tr) { const c = String(tr.codec || ''); return CODECS[c] || (/^pcm_/.test(c) ? 'PCM' : c.toUpperCase()); }
 /** «Русский»; an unknown code as it is («XYZ»); no tag: «Язык не указан». */
 function langName(app, tr) {
     const raw = String(tr.lang || '').trim(), c = langCode(raw);
@@ -38,4 +46,4 @@ function openLangs(client, lang) {
     return Array.isArray(caps) && caps.indexOf('audio_langs') >= 0 ? (lang ? [lang] : []) : null;
 }
 
-module.exports = { playable: playable, codecName: codecName, langName: langName, channels: channels, current: current, choose: choose, wantedLang: wantedLang, openLangs: openLangs, langCode: langCode };
+module.exports = { CODECS: CODECS, playable: playable, codecName: codecName, langName: langName, channels: channels, current: current, choose: choose, wantedLang: wantedLang, openLangs: openLangs, langCode: langCode };

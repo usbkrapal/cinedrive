@@ -4,7 +4,9 @@
 #   1. Debian 12 dev image: unit fakes built, synthetic clips generated, the whole integration suite
 #      (incl. the FAKE MSDK and slow-DNS shims) against dist/cinedrive-playerd-x86_64.
 #   2. Ubuntu 18.04 (glibc 2.27, the unit's glibc) + python3: the same suite without the shims
-#      (they are built against Debian's libraries); proves the binary runs on glibc 2.27.
+#      (they are built against Debian's libraries); proves the binary runs on glibc 2.27. That image has
+#      no ffmpeg: the AAC cuts the tests make are kept (--keep-cuts) and
+#   3. measured in the Debian 12 dev image (--measure-kept): sync and sound of the glibc 2.27 run.
 # In both containers /lib/ld-linux-x86-64.so.2 (the unit's loader path, MGU_COMPATIBILITY §1) is a
 # symlink to the distribution's loader; Debian/Ubuntu keep it under /lib64.
 #
@@ -15,7 +17,8 @@ ROOT=$(cd "$HERE/../.." && pwd)
 BIN=${1:-$ROOT/dist/cinedrive-playerd-x86_64}
 [ $# -gt 0 ] && shift
 PLATFORM=linux/amd64
-DEV_IMAGE=${CD_PLAYER_IMAGE:-cinedrive-player-dev}
+DOCKERFILE_HASH=$( (sha256sum 2>/dev/null || shasum -a 256) < "$HERE/docker/Dockerfile" | cut -c1-12)
+DEV_IMAGE=${CD_PLAYER_IMAGE:-cinedrive-player-dev:df-$DOCKERFILE_HASH}   # the image run_docker.sh builds
 RT_IMAGE=cinedrive-player-glibc227-test
 # shellcheck disable=SC1091
 . "$HERE/release/ffmpeg.lock"
@@ -39,7 +42,7 @@ cp "$BIN" "$STAGE/src/cinedrive-playerd-release"
 mkdir -p "$HERE/build/release-test"
 status=0
 
-echo "== [1/2] Debian 12 dev image, release binary, all integration tests" >&2
+echo "== [1/3] Debian 12 dev image, release binary, all integration tests" >&2
 CID=$(docker create --platform "$PLATFORM" -w /src "$DEV_IMAGE" sh -c '
   set -e
   ln -sf /lib64/ld-linux-x86-64.so.2 /lib/ld-linux-x86-64.so.2
@@ -60,7 +63,7 @@ docker cp "$CID:/tmp/cd-media/." "$STAGE/media/"
 docker rm -f "$CID" >/dev/null
 CID=""
 
-echo "== [2/2] Ubuntu 18.04 (glibc 2.27), release binary, integration tests without shims" >&2
+echo "== [2/3] Ubuntu 18.04 (glibc 2.27), release binary, integration tests without shims" >&2
 CID=$(docker create --platform "$PLATFORM" -w /src "$RT_IMAGE" sh -c '
   set -e
   ln -sf /lib64/ld-linux-x86-64.so.2 /lib/ld-linux-x86-64.so.2
@@ -68,7 +71,8 @@ CID=$(docker create --platform "$PLATFORM" -w /src "$RT_IMAGE" sh -c '
   ldd --version | head -1
   ./cinedrive-playerd-release --version
   set +e
-  python3 -I test/integration.py --bin ./cinedrive-playerd-release --media /media "$@" >out/integration-release-glibc227.log 2>&1
+  python3 -I test/integration.py --bin ./cinedrive-playerd-release --media /media --keep-cuts /src/out/kept "$@" \
+      >out/integration-release-glibc227.log 2>&1
   rc=$?
   cat out/integration-release-glibc227.log
   exit $rc' sh "$@")
@@ -76,4 +80,18 @@ docker cp "$STAGE/src/." "$CID:/src"
 docker cp "$STAGE/media/." "$CID:/media"
 docker start -a "$CID" || status=1
 docker cp "$CID:/src/out/integration-release-glibc227.log" "$HERE/build/release-test/" >/dev/null 2>&1 || true
+mkdir -p "$STAGE/kept"
+docker cp "$CID:/src/out/kept/." "$STAGE/kept/" >/dev/null 2>&1 || true
+docker rm -f "$CID" >/dev/null
+CID=""
+
+if [ -f "$STAGE/kept/cuts.jsonl" ]; then
+    echo "== [3/3] Debian 12 dev image: sync of the AAC cuts the glibc 2.27 run made" >&2
+    CID=$(docker create --platform "$PLATFORM" -w /src "$DEV_IMAGE" python3 -I test/integration.py --measure-kept /kept)
+    docker cp "$STAGE/src/." "$CID:/src"
+    docker cp "$STAGE/kept/." "$CID:/kept"
+    docker start -a "$CID" || status=1
+else
+    echo "== [3/3] no cuts kept by the glibc 2.27 run (no test that checks sync was selected)" >&2
+fi
 exit $status

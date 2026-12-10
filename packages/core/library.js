@@ -4,8 +4,11 @@
 // docs/CORE_API.md §8). Keys (ADR-0005): "movie:603", "tv:1399" (title), "tv:1399:s1e2" (episode).
 // Only ids, type, title, poster path and year are stored (TMDB cache rule, FEATURE_PARITY §2).
 //
-//   const lib = createLibrary({ dir, clock, log, onChange(what, key) });  lib.open();
+//   const lib = createLibrary({ dir, clock, log, onChange(what, key), compactGate? });  lib.open();
 //   lib.bookmarkAdd({item, title, posterPath?, year?}) ... lib.close()
+// progressSave({..., durable}): durable false (the UI's periodic save while a film plays) writes timecode
+// and history without fsync on Core's loop; pause, stop, end and leaving the player save durable (ADR-0034).
+// compactGate () -> bool: false while a film plays or is relayed defers compactions (storage/collection.js).
 // Watched = durationMs > 0 && posMs >= 0.9 * durationMs. Continue = history entry with posMs ≥ 30 s,
 // not watched. Budgets: bookmarks 5000, timecodes 5000, history 2000 (LRU).
 
@@ -50,7 +53,8 @@ function createLibrary(opts) {
     const clock = opts.clock || Date.now;
     const log = opts.log || logSilent;
     const onChange = typeof opts.onChange === 'function' ? opts.onChange : () => {};
-    const mk = (name, budget, validate) => new Collection({ dir: opts.dir, name: name, schema: 1, budget: budget, validate: validate, clock: clock, log: log.child('store') });
+    const compactGate = typeof opts.compactGate === 'function' ? opts.compactGate : null;
+    const mk = (name, budget, validate) => new Collection({ dir: opts.dir, name: name, schema: 1, budget: budget, validate: validate, clock: clock, log: log.child('store'), compactGate: compactGate });
     const bookmarks = mk('bookmarks', 5000, validators.bookmark);
     const timecodes = mk('timecodes', 5000, validators.timecode);
     const history = mk('history', 2000, validators.history);
@@ -132,7 +136,8 @@ function createLibrary(opts) {
             writable(timecodes);
             writable(history);
             const key = itemKey(a.item), tk = titleKey(a.item);
-            timecodes.put(key, { posMs: a.posMs, durationMs: a.durationMs });
+            const w = { durable: a.durable !== false };
+            timecodes.put(key, { posMs: a.posMs, durationMs: a.durationMs }, w);
             const prev = history.get(tk) || {};
             const bm = bookmarks.get(tk) || {};
             // an episode opened for a few seconds does not take the place of the one being watched
@@ -141,7 +146,7 @@ function createLibrary(opts) {
             const poster = a.posterPath || prev.posterPath || bm.posterPath, year = a.year || prev.year || bm.year;
             if (poster) h.posterPath = poster;
             if (year) h.year = year;
-            history.put(tk, h);
+            history.put(tk, h, w);
             changed('history', tk);
             return { key: key, watched: isWatched(a.posMs, a.durationMs) };
         },
@@ -174,6 +179,11 @@ function createLibrary(opts) {
         },
         hasContinue: () => continueEntries(1).length > 0,
         counts: () => ({ bookmarks: bookmarks.size, history: history.size, progress: timecodes.size }),
+        /** fsync what periodic saves left in the page cache (also done by close()) */
+        sync: () => { Object.keys(all).forEach(n => all[n].sync()); },
+        /** no film plays: fsync lazy lines, run deferred compactions -> number of compactions */
+        maintain: () => Object.keys(all).reduce((n, k) => n + (all[k].maintain().compacted ? 1 : 0), 0),
+        storeStats: () => ({ lazyWrites: timecodes.stats.lazyWrites + history.stats.lazyWrites, deferredCompactions: timecodes.stats.deferredCompactions + history.stats.deferredCompactions + bookmarks.stats.deferredCompactions }),
         readOnly: () => bookmarks.readOnly || timecodes.readOnly || history.readOnly
     };
     return api;

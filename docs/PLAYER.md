@@ -35,8 +35,9 @@ and [PLAYER_CLIENT.md](PLAYER_CLIENT.md) (sockets), [ARCHITECTURE.md](ARCHITECTU
   dropped when more than 2 frame durations late (RideTube rule, PLAYER_RESEARCH D7). This clock is the
   timeline; the car's MediaPlayer time (`clock`, §5) may only correct it within strict limits (0.1.4).
 - Audio: the selected AAC track is **remuxed** (never re-encoded) into packets kept in RAM; the UI asks
-  for finished ADTS files with `audioCut` (§4.3, 0.1.4). Any other audio codec is refused with
-  `unsupported_audio_codec`.
+  for finished ADTS files with `audioCut` (§4.3, 0.1.4). AC-3, E-AC-3, DTS, TrueHD, MP3, MP2, Opus, Vorbis,
+  FLAC and PCM tracks (0.1.6) are decoded, mixed to stereo and encoded as AAC-LC by an audio thread into the
+  same RAM store (§4.3a); any other audio codec is refused with `unsupported_audio_codec`.
 - Driving modes (ADR-0020) are decided by the UI; the player offers what they need: `video {on}`
   (park gate / armed drive lock), `pause`, `suspend` / `resume`, and closes the decoder after 60 s
   of video off (§4).
@@ -64,6 +65,7 @@ capping, any car measurement.
 | `native/player/src/source.[ch]` | file / HTTP byte source with reconnect + backoff, used by the AVIO callbacks |
 | `native/player/src/mgvf.[ch]` | MGVF writer (header, slot/seq order, no symlinks, monotonic seq) |
 | `native/player/src/adts.[ch]` | AudioSpecificConfig parser, ADTS header builder |
+| `native/player/src/atrans.[ch]` | non-AAC sound → AAC-LC stereo 48 kHz ADTS packets with film times: decoder, libswresample, FFmpeg's AAC encoder, gaps and jumps (§4.3a) |
 | `native/player/src/tracks.[ch]` | audio tracks: title cleaning, language codes, `audioLangs` choice (pure) |
 | `native/player/src/vdec.[ch]` | decoder front: probe → caps, MSDK first, libavcodec fallback, one send/receive API |
 | `native/player/src/msdk.[ch]` | own MSDK 1.x decode loop over dlopened `libmfxhw64.so` / `libva.so.1` / `libva-drm.so.1` (unverified on car) |
@@ -83,7 +85,8 @@ capping, any car measurement.
 | `native/player/release/build.sh` | reproducible release build → `dist/` (§11) |
 | `native/player/release/build_docker.sh` | `build.sh` into a given dir + `cinedrive-playerd` (release.yml entry point) |
 | `native/player/release/in_container.sh` | compile, unit tests, audit, strip, package (inside the release image) |
-| `native/player/release/audit_elf.sh` | ELF audit (GLIBC ≤ 2.27, NEEDED, hardening, no protocols/encoders, LGPL config) |
+| `native/player/release/audit_elf.sh` | ELF audit (GLIBC ≤ 2.27, NEEDED, hardening, exact FFmpeg component allow-list of every kind incl. hwaccels and filters: one encoder `aac`, no protocols; LGPL config) |
+| `native/player/release/test_audit.sh` | negative test of the audit: one extra component of each kind must fail it (run by the release build) |
 | `native/player/release/test_release.sh` | whole integration suite against the release binary (Debian 12 + Ubuntu 18.04) |
 
 ## 3. Build and test
@@ -278,22 +281,26 @@ ARCHITECTURE §3).
 ### 4.3 Audio files (ADR-0004)
 
 - Track choice: `audioTrack` (n-th audio stream); else, when `open` has `audioLangs` (0.1.5), the rule below; else the
-  first AAC stream.
-  **`audioLangs`** (up to 8 codes in order; `rus`, `ru` and `ru-RU` are one language): for each language in turn the first
-  playable track whose title says dubbing («дубл…», a word starting with «dub»), else the first playable track. No match:
-  the first playable track of any language. Playable: AAC with a configuration the player accepts. A commentary or audio
+  first AAC stream, else (0.1.6) the first track that can be turned into AAC.
+  **`audioLangs`** (up to 8 codes in order; `rus`, `ru` and `ru-RU` are one language): for each language in turn the best
+  playable track of that language: one whose title says dubbing («дубл…», a word starting with «dub») before any other,
+  and within the same kind an AAC track (copied) before one that is turned into AAC (§4.3a), else the first. The language
+  always counts more than the codec: a Russian AC-3 beats an English AAC. No match: the first AAC track of any language,
+  else the first track that can be turned into AAC. Playable: AAC with a configuration ADTS can carry, or a codec of §4.3a.
+  A commentary or audio
   description (container flag, or a title with «комментар», «коментар», «тифло», «аудиодескрип», "commentary", "comments",
-  "audio descri") is never taken by itself, not even when nothing else is AAC: then nothing is `selected` and the file
+  "audio descri") is never taken by itself, not even when nothing else plays: then nothing is `selected` and the file
   is refused with `unsupported_audio_codec`; `audioTrack` still opens it. Exception: a file that has no other audio
   track. `[]`: no language, the same commentary rule. Languages are never guessed from titles; a Matroska track without
   a Language element is English (the format's default).
+- `info.audio[]` (0.1.6): `playable` (`true`: copied or turned into AAC) and `transcode` (`true`: turned into AAC,
+  §4.3a) next to `codec` and `channels`; `hello.caps` has `audio_transcode`.
 - Track titles (`info.audio[].title`, 0.1.5): the track's `title`, else its `handler_name` unless a muxer wrote it
   («SoundHandler», GPAC, «Stereo», …). Valid UTF-8, no control or invisible characters, invalid bytes dropped (a CP1251
   title loses its letters), white space joined, at most 120 bytes cut between characters. If the event would not fit into
   its 16 KiB, titles are cut to 40 bytes, then left out; the tracks stay. Streams with an index above 63 are not listed.
-- If the file has audio but
-  no AAC track (or the chosen track is not AAC) → `unsupported_audio_codec` with the codec name,
-  before any audio is written. Files without audio play video only.
+- If the file has audio but no playable track (or the chosen track cannot be played) → `unsupported_audio_codec`
+  with the codec name, before any audio is written. Files without audio play video only.
 - ADTS header built from the AudioSpecificConfig (object types 1-4; HE-AAC maps to its AAC-LC core
   with implicit SBR). Packets that already carry ADTS sync are copied as they are.
 - **Store (0.1.4)**: every AAC packet goes, with its ADTS header, into a list in RAM. Packets that ended
@@ -330,6 +337,136 @@ ARCHITECTURE §3).
 
 - `startMs` is the film time of the first sample; `dueMonoMs` the CLOCK_MONOTONIC ms at which the film clock
   reaches it; `final` = the file holds the last sound of the film.
+
+### Car media display (0.1.6, experimental, off by default)
+
+What the car's instrument cluster and «Сейчас играет» show comes from BMW's MediaPlayer, which is given only a file
+(`playFile` has no title argument; RideTube `native/jap-ridetube-d/README.md` "Track info"). Its time and length are
+those of the file it plays: for us one cut of a few seconds to 90 s, not the film. With the setting `player.carInfo`
+(«Название и постер на приборах», Settings → player) on:
+
+- Core makes one ID3v2.3 tag per session (`packages/core/car_media_tag.js`): `TIT2` the title («Фильм», «S1E2 Сериал»,
+  UTF-16 with BOM), `APIC` the TMDB poster as it is (w154 JPEG, w92 when that is over 32 KiB; none on any failure; at most
+  4.5 s of fetching, during the preload). It goes to the player as `session.open audioTag` (base64, ≤ 40960 bytes, only
+  to a player with the cap `audio_tag`).
+- The player checks it (`src/id3tag.c`) and writes it in front of the ADTS frames of every cut, its padding dropped,
+  with one frame of its own: `TPE1` «start / length» of the film (`0:42 / 2:10`; M:SS under an hour), where the cut
+  starts. Copied AAC and AAC made from other sound (§4.3a) alike: both are in the same store the cut reads. The sound bytes are the same as without a tag (integration test `audio_tag_in_front_of_every_file`).
+  `audioCut` says `tagBytes`. The adapter's rotation and silence rules use our own length (`lenMs`), not the car's
+  `total`, so they do not change.
+- **Not verified on a car (all of it):** that MediaPlayer skips an ID3v2 tag in front of ADTS and starts at once
+  (media-client writes ID3v2.3 the same way and says its player shows title and picture: reported, not checked by us;
+  its code plays the file again without the tag when it does not start); that `elapsed` does not count the tag's bytes
+  (a player that estimates time from bytes would be early by the tag: 30 KiB at 128 kbit/s is about 1.9 s, and the
+  player then refuses those ticks as `far`/`budget`); that the cluster shows `APIC` at all and how big; that
+  `currentItemTime.total` stays the cut's length.
+- **What it cannot do:** the cluster's own bar and times stay those of the cut. MediaPlayer keeps the length it saw at
+  open (ADR-0004 revision 2): a file that declares the film's length (an MP4 `mvhd`/`mdhd` duration or an edit list
+  longer than its samples, an ID3 `TLEN`) would make it wait for, or seek into, sound that is not there, the 0.1.3
+  freeze again. The `TPE1` text is the film's place when the cut starts (up to about 85 s old at the next rotation).
+- Cost: one memcpy of ≤ 40 KiB per cut and that much more on the tmpfs per file (two files: ≤ 80 KiB of 64 MiB);
+  one poster download per film start. Off: nothing changes (no tag, no `audioTag`, the same bytes).
+
+### 4.3a Non-AAC sound turned into AAC (0.1.6, ADR-0004 revision 3)
+
+- **Codecs**: AC-3, E-AC-3 (also with Atmos: its 5.1 bed), DTS (the core; for DTS-HD MA/HRA only the core is
+  decoded, `core_only`), TrueHD (all channels: its decoder's own stereo fails in FFmpeg 5.1.11), MP3, MP2, Opus, Vorbis, FLAC, PCM (s16/s24/s32 LE/BE,
+  f32 LE/BE, f64 LE, u8, Blu-ray LPCM), and AAC that ADTS cannot carry (a program config element, an object
+  type outside 1-4, an explicit rate). Anything else: `unsupported_audio_codec`.
+- **Chain** (`src/atrans.c`, one instance per session, its own **audio thread**): FFmpeg decoder (one thread;
+  AC-3/E-AC-3 asked for their own stereo downmix, which uses the stream's mix levels and skips work) →
+  libswresample: the rest of the downmix (centre and surrounds −3 dB, **no LFE**, ITU-R BS.775 / A/52 Lo/Ro),
+  the matrix scaled so that no sum of full-scale inputs exceeds full scale (`rematrix_maxval` 1: no clipping,
+  but quieter than the front channels were), any rate → 48 kHz, float planar → FFmpeg's native AAC encoder:
+  **AAC-LC, stereo, 48 kHz, 160 kbit/s** (why 160: ADR-0004 revision 3 point 4), 1024 samples per frame, one ADTS
+  header per packet. A change of layout or rate in the middle of a track sets the resampler up again; the
+  timeline goes on.
+- **Times**: the first decoded frame after a start or seek is the origin; every AAC packet's time is the origin
+  plus its encoder pts, so the encoder's **priming** (1024 samples) comes out as a first packet 21.3 ms before
+  the origin and is cut away by `audioCut` like any packet before the asked point. A cut that starts at packet k
+  is heard at packet k's time (MediaPlayer, like FFmpeg, decodes ADTS without skipping anything). Gaps in the
+  source up to 2 s are filled with silence, overlaps up to 2 s cut, jitter up to 30 ms ignored; a larger jump
+  drains the chain and starts a new one at the new time (a hole in the store: `audioCut` stops there, §4.3).
+  A user seek resets decoder, resampler and encoder; a video resync does not touch the sound (the compressed
+  packets already handed over are skipped, as for AAC).
+- **Off the picture's path**: the demuxer hands compressed packets to a queue (≤ 8 MiB or 20 s); the audio
+  thread turns them into AAC and puts them into the store. The demuxer waits on that queue only while at least
+  the start threshold of picture is queued (like the store cap, §4.3); with less picture it drops sound
+  (`status.transcode.dropped`). The audio thread waits while the store is full. Starting (and Buffering) waits
+  for the made sound like for copied sound (`lead_ms`), with the 8 s soft rule unchanged, except that once
+  **5 s of made AAC** is ahead (`ATR_START_MS`: the UI's first cut takes ≥ 3 s from up to 2 s ahead), the
+  compressed sound already queued for the audio thread counts too: it turns into AAC far faster than the film
+  plays, and a start, seek or track switch no longer waits for 10 s of encoding (measured below).
+  `status.audio.leadMs` stays the made AAC only. `audioCut`'s `final` and `no_audio`/`end` count only once the
+  audio thread has drained the encoder at the end of the input.
+- **Layouts libswresample refuses**: an ambisonic track (Opus mapping family 2/3) is played as its W channel (the
+  omnidirectional one) on both sides; any other refused layout is taken as the default layout of as many channels,
+  then as its first channel alone.
+- **A track that cannot play is reported, not silent**: if a track has given no AAC at all in the session and
+  either 8 transcoder chain errors come in a row or 8 s of its film time is sent with at least half of the packets
+  refused by the decoder, the session ends in `unsupported_audio_codec` with the codec's name as detail (the UI goes
+  back to the track before, as for any refused track, and names the codec). Damage later in a track that played never ends the film.
+  The transcoder error log line is rate-limited (the first three, then every 100th).
+- **A decoder whose state broke** is opened again from a copy of the stream's parameters at every seek and after
+  16 decoder errors in a row (a Vorbis decoder that took a damaged packet for its identification header refused
+  every packet after it, even after a seek). Packet times whose rescale overflows or lies beyond 10^13 µs count as
+  no time (`cd_at_film_us`); a garbage packet duration as none.
+- **The app and Core** (ADR-0033): the audio list takes `info.audio[].playable` (a player without it: AAC only), so
+  AC-3, E-AC-3 and DTS rows are not greyed and say «Дорожка N · AC3 · 5.1»; Core reads `audio_transcode` from the ctl
+  hello and Source Selection ranks such releases as playable (`audio_ac3` … with detail `transcode`). A codec that
+  is still refused is named in the error («плеер не умеет воспроизводить звук WMA»). `player_schemas.js` keeps both
+  fields (the client drops fields it does not know). `dev/fake_player.js` plays by these rules (`--legacy-audio`:
+  a 0.1.5 player).
+- **`status.transcode`** (`null` for copied AAC): `{codec, frames, errors, gaps, gapMs, overlaps, restarts,
+  packets, queued, queuedBytes, dropped, failures, done}`. A decoder error skips the packet; an encoder error
+  resets the chain (`failures`); out of memory ends the session (`out_of_memory`/`audio`).
+- **Measured** (2026-12-09, desk: Docker linux/amd64 under Rosetta on an arm64 Mac, Debian 12's FFmpeg 5.1.9, image
+  `cinedrive-player-dev:df-568f532d9561`; the runs overlapped with other workflows' containers in the same VM;
+  **not the car**):
+
+  | Track (10 min of 5.1 pink noise, `bench_audio.sh`) | CPU of the audio chain, s per hour of film, one thread | peak RSS of the tool |
+  |---|---|---|
+  | AC-3 5.1 448 kbit/s | 86 (2.4 % of one core) | 43 MB |
+  | E-AC-3 5.1 640 kbit/s | 86 | 43 MB |
+  | DTS 5.1 1509 kbit/s | 92 | 44 MB |
+  | TrueHD 5.1 (all channels decoded) | 106 | 44 MB |
+  | Opus 5.1 256 kbit/s | 100 | 45 MB |
+  | **AC-3 5.1 448 kbit/s, digital silence** | **167** (the worst case measured) | 43 MB |
+  | E-AC-3 5.1 640 kbit/s, digital silence | 117 | 43 MB |
+  | DTS 5.1 1509 kbit/s, digital silence | 25 | 44 MB |
+  | AC-3 / E-AC-3 / DTS 5.1, pink noise at −66 dBFS | 91 / 91 / 100 | 43-44 MB |
+
+  Quiet AC-3 and E-AC-3 cost the most (2026-12-09, 120 s tracks, `CD_BENCH_SECS=120`; the pink-noise rows agree
+  with the 10-minute runs): their decoders fill zero mantissas with dither (INFERRED cause, not measured), so
+  silence decodes to a low noise floor the AAC encoder has to code (AC-3 silence also made 6 times the AAC bytes
+  of DTS silence). Films with long quiet passages in AC-3 therefore cost up to about **twice** the pink-noise
+  figure; that is the number to hold against the car's CPU and heat (CAR_TEST_PLAN Z4).
+
+  Most of it is the encoder: FFmpeg's default `twoloop` coder alone took 87 s per hour for stereo, its `fast`
+  coder 37 s (kept `twoloop`: better quality, and the Apollo Lake budget is not known yet). The whole player
+  with the picture off, 1170 s of real-time play of the 20-minute AC-3 5.1 fixture (59 files cut as the UI rotates
+  them, 511 bursts all at +4.7 … +5.4 ms): 287 CPU-s per hour of film, 270 of them in the audio thread (`cd-audio`),
+  peak RSS 52 MB (19 MB for the release binary in its 40 s run); with 10 minutes of picture and sound read ahead
+  65 MB (release binary 32 MB). The same work spread over real time cost about three times the CPU time of the
+  tight loop of `bench_audio.sh` (INFERRED: the host runs a lightly loaded VM on slower cores and clocks; not
+  measured). Either way the figures are the desk's. The Apollo Lake is slower
+  per clock than this desk: **unverified on car**.
+
+  Sync (`integration.py`, bursts in the source, cut files decoded by FFmpeg's AAC decoder): every codec within
+  −0.6 … +22.4 ms of the burst's film time; the remainder is the source encoder's own delay that every player
+  hears (AC-3 +5.1 ms = 256 samples, MP3 from LAME +22.4 ms, DTS +10.1 ms; PCM, FLAC, TrueHD −0.6 ms). The same
+  after five seeks, three track switches (AC-3 ↔ DTS ↔ copied AAC), a slow link with soft start and a
+  `rebuffer`, a filled 1 s hole, a 5 s hole (new chain), AC-3 2.0 → 5.1 in the middle of an MPEG-TS, and over
+  20 minutes of AC-3 (58 bursts read ahead in one 10-minute cut: +5.1 ms each, no drift; the last minute
+  +4.8 ms). The unit test (`test_atrans`, PCM in) puts a burst at +0.08 ms of its time, also after a hole,
+  an overlap, a jump, a reset and 44.1 kHz mono resampled (+0.15 ms). The ambisonic Opus fixture (W channel)
+  +6.4 ms. The release binary's cuts made on Ubuntu 18.04 (glibc 2.27) are measured as well since 0.1.6 (§11).
+
+  **Time to Playing** (`transcode_start_time`, the 30 s three-track fixture over a local file, median of open and
+  seek, 3 each, CLOCK_MONOTONIC; desk, dev build): copied AAC 13 ms; DTS 60 ms; AC-3 289 ms (before the 5 s rule:
+  about 480 ms, as the review measured). The release binary: AAC 5, DTS 66, AC-3 273 ms. The AC-3 fixture is silence
+  with bursts, the costliest content for the encoder (above). On the car the encoder is slower: **unverified**
+  (CAR_TEST_PLAN Z1/Z2 time it).
 
 ### 4.4 Video decoders and caps (ADR-0003, ADR-0023)
 
@@ -483,7 +620,7 @@ first; on `player.sock` anything else replies `hello_required`, on `player-ctl.s
 `{"ev":"error","code":"proto"}` and the connection is closed; a different `proto` gets the `proto`
 error and a close on both. Session events (`state`, `time`, …) go to the UI socket only.
 
-`hello` event (both sockets): `{proto:1, version, caps:["sw","mp_audio","sessions","audio_cut","audio_langs"(,"msdk")(,"hevc")],
+`hello` event (both sockets): `{proto:1, version, caps:["sw","mp_audio","sessions","audio_cut","audio_langs","audio_tag"(,"msdk")(,"hevc")],
 codecs:{h264:"hw"|"sw", hevc:"hw"|"sw"|"none"}, hw:{ok, reason, api:"<major>.<minor>", openTimeouts}}`
 (§4.4; the current caps, not the start-up ones; `openTimeouts` since 0.1.3: hardware probes/opens that
 hit the watchdog, > 0 = software only).
@@ -497,7 +634,7 @@ the field), `unknown_cmd`, `not_implemented`, `bad_state`, `hello_required`.
 
 | Command | Fields (validation) | Reply `data` |
 |---|---|---|
-| `session.open` | `session` 32 lowercase hex (required); `url` 1..2048 `http://` without userinfo (required; `bad_url` with detail `userinfo` / `https_unsupported` / `scheme` …; an absolute path only with `--allow-local-files`); `auth {user ≤128 without ':', password ≤256}`; `title` ≤ 512 (ignored); `ttlMs` 1000..600000 (60000) | `{expiresInMs}`; `bad_state` / `sessions_full` above 64 live sessions; the same token again replaces the entry |
+| `session.open` | `session` 32 lowercase hex (required); `url` 1..2048 `http://` without userinfo (required; `bad_url` with detail `userinfo` / `https_unsupported` / `scheme` …; an absolute path only with `--allow-local-files`); `auth {user ≤128 without ':', password ≤256}`; `title` ≤ 512 (ignored); `ttlMs` 1000..600000 (60000); `audioTag` (0.1.6, cap `audio_tag`) base64 ≤ 54616 chars of one ID3v2.3 tag ≤ 40960 bytes (§4.3 "Car media display"; else `bad_request` / `audioTag`) | `{expiresInMs}`; `bad_state` / `sessions_full` above 64 live sessions; the same token again replaces the entry |
 | `session.revoke` | `session` | `{revoked: bool}` |
 | `status` | – | `{state, sessions, version, decoder:"none"\|"sw"\|"hw", degraded, degradedReason:string\|null, caps, codecs, hw}` (`version`, `decoder`, `degraded*` since 0.1.3) |
 
@@ -510,7 +647,7 @@ the field), `unknown_cmd`, `not_implemented`, `bad_state`, `hello_required`.
 | `seek` | exactly one of `ms` int 0..864e6 or `deltaMs` int ±864e6 | clamped to [0, duration]; `deltaMs` during a seek counts from its target |
 | `video` | `on` bool (required) | park gate / drive lock (the UI decides; fails closed: default off) |
 | `clock` | `elapsedMs` int ≥ 0, `monoMs` int ≥ 0 (required), `fileId` int ≥ 0 | §5; `data {applied, why?, driftMs?}` |
-| `audioCut` (0.1.4) | `aheadMs` int 0..5000 (200), `minMs` int 0..60000 (3000) | §4.3; `data {fileId, path, startMs, untilMs, dueMonoMs, posMs, bytes, final}`; `minMs` does not apply at the end of the film |
+| `audioCut` (0.1.4) | `aheadMs` int 0..5000 (200), `minMs` int 0..60000 (3000) | §4.3; `data {fileId, path, startMs, untilMs, dueMonoMs, posMs, bytes, final, tagBytes?}`; `tagBytes` (0.1.6) only with `session.open audioTag`, the ID3 tag in front of the frames, not counted in `bytes` (§4.3 "Car media display"); `minMs` does not apply at the end of the film |
 | `rebuffer` (0.1.4) | – | §5; `data {applied}`; `bad_state` when not Playing |
 | `audioPlayer` | `state` `playing` / `paused` / `stopped` / `error` | §5 |
 | `offset` | `ms` int −500..500 | §5 |
@@ -742,7 +879,10 @@ Gaps:
    `Ended` shows nothing.
 5. Audio: `Playing` does not wait for `audioPlayer: playing`;
    `selectAudio`, `stats` not implemented; no ID3/iTunes tags in the ADTS files; non-AAC audio is
-   refused (ADR-0004). That MediaPlayer plays a finished cut file to its end is **unverified on car**.
+   turned into AAC since 0.1.6 (§4.3a; ALAC, WMA and other rare codecs are still refused). That MediaPlayer plays
+   a finished cut file to its end is **unverified on car**; so are the CPU of the audio thread on the Apollo Lake,
+   the level of the downmix in the cabin and DTS-HD (only plain DTS fixtures exist: FFmpeg cannot write DTS-HD).
+   A 6-channel track without a channel layout is taken as 5.1 (index 3 = LFE, dropped).
 6. Seek: no `seek_slow` cap for MKV without Cues; an in-flight network retry delays a seek until it
    ends (abort is only checked for `stop`).
 7. MSDK: system-memory surfaces only (no video-memory / VA surface path, so one NV12 → I420 copy
@@ -753,7 +893,7 @@ Gaps:
    tests and sanitizer runs only.
 9. The dev Docker image is pinned by tag (`debian:bookworm`); the release image is pinned by digest
    but its apt packages float within Ubuntu 18.04 (versions recorded in BUILDINFO).
-10. Release binary size 3.7 MiB stripped (the HEVC decoder is about a third); dropping it is a
+10. Release binary size 4.9 MiB stripped since 0.1.6 (3.7 MiB before the audio decoders, the AAC encoder and libswresample; the HEVC decoder is about a quarter); dropping it is a
     configure change if the unit has no HEVC path at all.
 
 ## 11. Release build (ADR-0023, ADR-0006)
@@ -784,28 +924,42 @@ Steps:
    with `release/ffmpeg_configure.sh`:
    `--enable-static --disable-shared --enable-pic --disable-everything --disable-autodetect
    --disable-programs --disable-doc --disable-network --disable-debug --disable-avdevice
-   --disable-avfilter --disable-swresample --disable-postproc --enable-avformat --enable-avcodec
-   --enable-avutil --enable-swscale --enable-demuxer=matroska,mov,mpegts
-   --enable-parser=h264,hevc,aac,ac3 --enable-decoder=h264,hevc
-   --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc`. No protocols, no encoders, no
-   AC-3/E-AC-3/AAC decoders (ADR-0004 legal gate, ADR-0023 §2), never `--enable-gpl`,
+   --disable-avfilter --disable-postproc --enable-avformat --enable-avcodec --enable-avutil
+   --enable-swscale --enable-swresample --enable-demuxer=matroska,mov,mpegts
+   --enable-parser=h264,hevc,aac,ac3,dca,mlp,mpegaudio,opus,vorbis,flac --enable-decoder=h264,hevc
+   --enable-decoder=ac3,eac3,dca,truehd,mp3float,mp2float,opus,vorbis,flac,aac
+   --enable-decoder=pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_u8,pcm_bluray
+   --enable-encoder=aac --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc`. No protocols, one
+   encoder (FFmpeg's AAC), the audio decoders of §4.3a (0.1.6, ADR-0004 revision 3: the owner's decision; AC-3
+   and DTS patents expired per the owner, not legal advice), never `--enable-gpl`,
    `--enable-nonfree`, `--enable-version3`.
 3. **Build** in a throwaway container (`release/in_container.sh`, source via `docker cp`): gcc 7.5
    with `-O2 -fPIE -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Werror`, linked
    `-pie -z relro -z now -z noexecstack --as-needed`, interpreter `/lib/ld-linux-x86-64.so.2`
    (the unit's loader path, MGU_COMPATIBILITY §1), against the static `libavformat.a libavcodec.a
-   libswscale.a libavutil.a` and `-lm -lpthread -ldl`. Not fully static: `dlopen` of the unit's
+   libswresample.a libswscale.a libavutil.a` and `-lm -lpthread -ldl`. Not fully static: `dlopen` of the unit's
    MSDK and libva needs the dynamic loader. The C unit tests are built and run with the same
    toolchain.
 4. **Audit** (`release/audit_elf.sh`, before and after stripping): ELF64 x86-64, PIE, interpreter,
    highest `GLIBC_` version ≤ 2.27, no libstdc++ symbols, NEEDED ⊆ {libc, libm, libpthread, libdl,
-   librt}, no RPATH/RUNPATH, BIND_NOW, RELRO, non-executable stack, no FFmpeg protocol / encoder /
-   audio-decoder symbols, `CONFIG_GPL/NONFREE/VERSION3 0`; plus the allow-listed demuxers, decoders
-   and bsf must be present. Any failure stops the build.
+   librt}, no RPATH/RUNPATH, BIND_NOW, RELRO, non-executable stack, `CONFIG_GPL/NONFREE/VERSION3 0`, and
+   the FFmpeg components are **exactly** the allow-list (decoders, the one encoder `aac`, demuxers, parsers,
+   bsfs; no muxer, protocol, device, filter or hwaccel), checked twice: in the unstripped binary's symbol table (where
+   `aac_latm` and `mpegtsraw`, defined in the same files but never registered, are accepted) and in
+   FFmpeg's `config.mak`; swresample on, avfilter/avdevice/network off. Any failure stops the build (0.1.6: the
+   audit's exit code is checked; up to 0.1.5 a `| tee` hid it). `test_audit.sh` then proves that one extra
+   hwaccel, filter, encoder, device demuxer or protocol in a test ELF, and one extra hwaccel, filter, indev or
+   encoder line in a copy of `config.mak`, each fail the audit. `test_atrans` runs with gcc 7.5 against the
+   release FFmpeg too.
+   **glibc floor of 0.1.6: exactly `GLIBC_2.27`** (0.1.5: 2.17). The audio code pulls libm's float functions
+   `expf`, `logf`, `powf`, `log2f`, `exp2f` at their 2.27 versions. Still within the rule (≤ 2.27), but with no
+   margin: the unit's glibc 2.27 is VERIFIED only through its `libdl-2.27.so` (MGU_COMPATIBILITY §1), so "the
+   player starts at all on the unit" is the first car check of 0.1.6 (CAR_TEST_PLAN, PLAYER_CHECKLIST §1).
 5. **Release test** (`release/test_release.sh`): the whole integration suite (§9) against the
    release binary in the Debian 12 dev image (with the FAKE MSDK and slow-DNS shims) and, without
    the shims, in a plain Ubuntu 18.04 container (glibc 2.27) to prove the binary loads and plays
-   there.
+   there. That image has no ffmpeg: the AAC cuts its tests make are kept (`--keep-cuts`) and measured in
+   a third step in the dev image (`--measure-kept`), so sync and sound on glibc 2.27 are checked too (0.1.6).
 
 **Relinking** (LGPL-2.1 §6): build FFmpeg (modified or not) with the configure line from
 `ffmpeg-*-CONFIGURE_LINE.txt` in a glibc ≤ 2.27 userland, unpack `cinedrive-playerd-objects.tar`

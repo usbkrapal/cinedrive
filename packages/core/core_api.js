@@ -152,8 +152,13 @@ function buildCommands(d) {
     H['library.bookmark.list'] = a => d.library.bookmarkList(a);
     H['library.progress.save'] = a => {
         if ((a.item.season !== undefined || a.item.episode !== undefined) && a.item.tmdbType !== 'tv') throw ipcError('bad_args', 'item: season/episode only for tv');
+        // ADR-0034: the periodic save while playing ({durable: false}) is not fsynced on Core's loop
+        if (d.activity) { if (a.durable === false) d.activity.periodicSave(); else d.activity.durableSave(); }
+        const t0 = process.hrtime();
         const r = d.library.progressSave(a);
-        d.playback.onProgressSaved(a.item, a.posMs);
+        d.playback.onProgressSaved(a.item, a.posMs, a.durable !== false);
+        // timed with the selection-history record it may write: all of it runs on Core's loop
+        if (d.saveTook) { const t = process.hrtime(t0); d.saveTook(t[0] * 1000 + t[1] / 1e6, a.durable !== false); }
         return r;
     };
     H['library.progress.get'] = a => d.library.progressGet(a);
@@ -183,6 +188,7 @@ function buildCommands(d) {
         if (st.error) out.settings.error = st.error;
         if (d.settings.tmdbKeyError && d.settings.tmdbKeyError()) out.settings.tmdbKeyError = d.settings.tmdbKeyError();
         if (d.reports) { out.reportRelay = d.reports.relay(); out.reportsPending = d.reports.pending(); }
+        if (d.relayDiag) { try { out.relay = d.relayDiag(); } catch (e) { /* diagnostics only */ } }      // 1.4 (ADR-0034)
         return out;
     };
 

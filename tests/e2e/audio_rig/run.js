@@ -8,7 +8,7 @@ const fs = require('fs'), os = require('os'), path = require('path'), cp = requi
 const CASES = require('./cases');
 
 const ROOT = path.resolve(__dirname, '../../..');
-const FLAGS = ['samples', 'expect-freeze', 'list', 'help'], VALUES = ['player', 'code', 'only', 'jobs', 'out', 'film', 'film-seconds', 'long', 'car', 'player-args', 'link', 'car-film'];
+const FLAGS = ['samples', 'expect-freeze', 'list', 'help'], VALUES = ['player', 'code', 'only', 'jobs', 'out', 'film', 'film-seconds', 'long', 'car', 'player-args', 'link', 'car-film', 'audio-tag'];
 const a = {};
 for (let i = 2; i < process.argv.length; i++) {
     const k = process.argv[i].replace(/^--/, '');
@@ -94,7 +94,7 @@ function prepare(filmDir) {
 }
 function runCase(id) {
     const name = id.replace('/', '_'), opt = [];
-    ['car', 'player-args', 'link'].forEach(k => { if (a[k]) opt.push('--' + k, a[k]); });
+    ['car', 'player-args', 'link', 'audio-tag'].forEach(k => { if (a[k]) opt.push('--' + k, a[k]); });
     if (a.samples) opt.push('--samples', '/out/' + name + '.csv');
     // the unit has the loader in /lib (docs/PLAYER.md); the media tmpfs is the supervisor's 64 MB one
     const sh = 'mkdir -p /out; [ -e /lib/ld-linux-x86-64.so.2 ] || ln -s /lib64/ld-linux-x86-64.so.2 /lib/ld-linux-x86-64.so.2; exec /work/node8 /work/rig/rig.js "$@"';

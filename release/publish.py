@@ -327,18 +327,31 @@ def switch_catalog(output, version):
 
 
 def release_body(version):
-    """Release notes: what the build is, and its codec, patent and LGPL position (ROADMAP Phase 9,
-    ADR-0004, docs/LICENSE_AUDIT.md section 3.1). Not legal advice; nothing here was verified on a car."""
+    """Release notes: what the build is, what is new, and its codec, patent and LGPL position (ROADMAP Phase 9,
+    ADR-0004 revision 3, ADR-0033, docs/LICENSE_AUDIT.md section 3.1). Not legal advice; nothing here was
+    verified on a car."""
     return (
         'CINEDRIVE ' + version + ' for BMW iDrive 7 (MGU Store). Experimental, not verified on a car. '
         'No content, sources, servers or keys are included. See docs/INSTALL.md.\n\n'
         'Codecs: the player cinedrive-playerd decodes H.264 and HEVC (HEVC gated) with FFmpeg 5.1 '
-        '(libavcodec, LGPL-2.1-or-later, statically linked, no GPL or nonfree parts) or the head unit\'s '
-        'own hardware decoder. No encoder of any kind is shipped. AAC audio is not decoded: it is passed '
-        'through to the car\'s own media player.\n\n'
-        'Patents: H.264, HEVC and AAC are covered by patent pools. The LGPL and MIT licences grant no '
-        'patent rights. CINEDRIVE is free and non-commercial; it is not sold or bundled with hardware. '
-        'This is not legal advice (docs/LICENSE_AUDIT.md section 3.1, ADR-0004).\n\n'
+        '(libavcodec, LGPL-2.1-or-later, statically linked, no GPL, nonfree or version3 parts, no network '
+        'protocols) or the head unit\'s own hardware decoder. AAC sound that ADTS can carry is copied to the '
+        'car\'s own media player as before. Other sound (AC-3, E-AC-3, DTS core, TrueHD, MP3, MP2, Opus, '
+        'Vorbis, FLAC, PCM, and AAC that ADTS cannot carry) is decoded, mixed to stereo with libswresample and '
+        'encoded again as AAC-LC with FFmpeg\'s native AAC encoder, the only encoder in the build '
+        '(ADR-0033).\n\n'
+        'Also new in 0.1.6: https films are relayed by a separate Core process (ADR-0034, setting '
+        '\u00abTLS 1.2 \u0434\u043b\u044f TorrServer\u00bb, off by default); progressive JPEG posters; experimental and off '
+        'by default: the film title and TMDB poster on the car\'s media display (setting '
+        '\u00ab\u041d\u0430\u0437\u0432\u0430\u043d\u0438\u0435 \u0438 \u043f\u043e\u0441\u0442\u0435\u0440 '
+        '\u043d\u0430 \u043f\u0440\u0438\u0431\u043e\u0440\u0430\u0445 (\u044d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u043e)\u00bb). '
+        'None of it was checked on a car. Details: CHANGELOG.md.\n\n'
+        'Patents: H.264, HEVC and AAC (decoding and encoding) are covered by patent pools. The owner\'s '
+        'position is that the AC-3 and DTS core patents have expired; MP3 patents expired in 2017; Opus, '
+        'Vorbis and FLAC are royalty-free by their makers\' terms. Whether every patent on E-AC-3, TrueHD and '
+        'the AAC encoder has expired was not verified. The LGPL and MIT licences grant no patent rights. '
+        'CINEDRIVE is free and non-commercial; it is not sold or bundled with hardware. This is not legal '
+        'advice (docs/LICENSE_AUDIT.md section 3.1, ADR-0033).\n\n'
         'LGPL compliance assets on this release: ffmpeg-<version>.tar.xz (unmodified source), '
         'ffmpeg-<version>-CONFIGURE_LINE.txt, LICENSE.FFmpeg-LGPL-2.1.txt, cinedrive-playerd-objects.tar, '
         'cinedrive-playerd-BUILDINFO.txt and cinedrive-playerd-SHA256SUMS. To relink the player with your '

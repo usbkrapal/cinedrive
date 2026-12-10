@@ -207,13 +207,17 @@ describe('release/build.py tool package (FIXTURE native placeholders)', function
         assert.notStrictEqual(r.status, 0);
         assert.ok(/dry-run preparation is never published/.test(r.stderr), r.stderr);
     });
-    it('publish.py release body states codecs, the patent position and the LGPL assets (ROADMAP Phase 9)', function () {
+    it('publish.py release body states what is new, codecs, the patent position and the LGPL assets (ROADMAP Phase 9)', function () {
         if (!python()) return this.skip('python3 not available');
         const r = py(['-I', '-c', 'import sys; sys.path.insert(0, "release"); import publish; print(publish.release_body("9.9.9"))']);
         assert.strictEqual(r.status, 0, r.stderr);
-        ['CINEDRIVE 9.9.9', 'not verified on a car', 'H.264', 'HEVC', 'No encoder', 'AAC audio is not decoded', 'patent', 'LGPL-2.1-or-later',
-            'ffmpeg-<version>.tar.xz', 'CONFIGURE_LINE', 'cinedrive-playerd-objects.tar', 'cinedrive-playerd-BUILDINFO.txt', 'docs/PLAYER.md section 11']
+        ['CINEDRIVE 9.9.9', 'not verified on a car', 'H.264', 'HEVC', 'AC-3', 'E-AC-3', 'DTS', 'TrueHD', 'AAC encoder', 'the only encoder',
+            'libswresample', 'ADR-0033', 'not verified', 'patent', 'LGPL-2.1-or-later', 'no GPL, nonfree or version3',
+            'ffmpeg-<version>.tar.xz', 'CONFIGURE_LINE', 'cinedrive-playerd-objects.tar', 'cinedrive-playerd-BUILDINFO.txt', 'docs/PLAYER.md section 11',
+            'CHANGELOG.md', 'experimental', 'ADR-0034', 'TLS 1.2 для TorrServer', 'Название и постер на приборах (экспериментально)', 'progressive JPEG']
             .forEach(w => assert.ok(r.stdout.indexOf(w) >= 0, 'release body lacks ' + w));
+        // the 0.1.5 statements are false since the AAC encoder and the audio decoders ship (ADR-0033)
+        ['No encoder', 'AAC audio is not decoded'].forEach(w => assert.ok(r.stdout.indexOf(w) < 0, 'release body still says ' + w));
     });
     it('publish.py stage_compliance: LGPL files are checked against their checksums, the lock and the packaged player', () => {
         const work = path.join(dir, 'compliance');

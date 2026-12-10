@@ -8,7 +8,11 @@
 #   2. highest GLIBC_ symbol version needed <= 2.27; no GLIBCXX/CXXABI (no libstdc++)
 #   3. NEEDED only libc.so.6 libm.so.6 libpthread.so.0 libdl.so.2 librt.so.1
 #   4. no RPATH/RUNPATH; BIND_NOW + RELRO; non-executable stack
-#   5. no FFmpeg network/protocol code or encoders linked (symbol and string spot checks)
+#   5. FFmpeg components: exactly the allow-list below (ffmpeg_configure.sh), nothing else: from the
+#      symbol table (unstripped binary) and, with FFMPEG_CONFIG_H, from config.mak. Every component kind
+#      FFmpeg 5.1 has is checked: decoder encoder hwaccel demuxer muxer parser bsf protocol indev outdev
+#      filter. No protocol, no muxer, no device, no filter, no hwaccel, one encoder (aac).
+#      (test_audit.sh, run by in_container.sh, proves that extra components of each kind fail.)
 #   6. with FFMPEG_CONFIG_H: CONFIG_GPL 0, CONFIG_NONFREE 0, CONFIG_VERSION3 0
 set -eu
 BIN=${1:?usage: audit_elf.sh BINARY [config.h]}
@@ -47,14 +51,61 @@ echo "$DYN" | grep -q 'BIND_NOW\|FLAGS.*NOW' && ok "BIND_NOW" || bad "no BIND_NO
 readelf -l -W "$BIN" | grep -q 'GNU_RELRO' && ok "RELRO" || bad "no RELRO"
 readelf -l -W "$BIN" | grep 'GNU_STACK' | grep -q 'RWE' && bad "executable stack" || ok "non-executable stack"
 
-# FFmpeg pieces that must not be in the binary (symbols survive in .symtab only if not stripped;
-# strings survive stripping: protocol and encoder names are registered by name).
-SYMS=$(readelf -s -W "$BIN" 2>/dev/null || true)
-for s in ff_http_protocol ff_tcp_protocol ff_tls_protocol ff_file_protocol ff_aac_encoder ff_h264_encoder \
-         ff_aac_decoder ff_ac3_decoder ff_eac3_decoder ff_dca_decoder; do
-    echo "$SYMS" | grep -q " $s\$" && bad "symbol $s linked"
-done
-ok "no FFmpeg protocol/encoder/audio-decoder symbols"
+# The exact FFmpeg components (ffmpeg_configure.sh; ADR-0004 revision 3 for the audio ones). A change here
+# needs the same change there and a review of LGPL-only and of the patent note in docs/PLAYER.md §11.
+ALLOW_DECODER="aac ac3 dca eac3 flac h264 hevc mp2float mp3float opus pcm_bluray pcm_f32be pcm_f32le pcm_f64le \
+pcm_s16be pcm_s16le pcm_s24be pcm_s24le pcm_s32be pcm_s32le pcm_u8 truehd vorbis"
+ALLOW_ENCODER="aac"
+ALLOW_DEMUXER="matroska mov mpegts"
+ALLOW_PARSER="aac ac3 dca flac h264 hevc mlp mpegaudio opus vorbis"
+ALLOW_BSF="aac_adtstoasc h264_mp4toannexb hevc_mp4toannexb"
+ALLOW_MUXER=""
+ALLOW_PROTOCOL=""
+ALLOW_INDEV=""
+ALLOW_OUTDEV=""
+ALLOW_FILTER=""
+ALLOW_HWACCEL=""
+# Linked but never registered (codec_list.c / demuxer_list.c follow the configure line): FFmpeg defines them
+# in the same source file as an allowed one (aacdec.c, mpegts.c). Accepted in the symbol table only.
+SIBLING_DECODER="aac_latm"
+SIBLING_DEMUXER="mpegtsraw"
+words() { tr ' ' '\n' | sed '/^$/d' | sort -u | tr '\n' ' '; }
+compare() { # KIND FOUND (space-separated)
+    want=$(eval "echo \$ALLOW_$(echo "$1" | tr a-z A-Z)" | words)
+    got=$(echo "$2" | words)
+    if [ "$want" = "$got" ]; then ok "$3 $1: ${got:-none}"; else bad "$3 $1: got '${got}', allowed '${want}'"; fi
+}
+SYMS=$(readelf -s -W "$BIN" 2>/dev/null | awk '$4 == "OBJECT" && $7 != "UND" { print $8 }' || true)
+if echo "$SYMS" | grep -q '^ff_h264_decoder$'; then
+    # (devices are ff_*_demuxer / ff_*_muxer objects in libavdevice: the demuxer and muxer lists hold them)
+    for kind in decoder encoder hwaccel demuxer muxer parser bsf protocol; do
+        found=$(echo "$SYMS" | sed -n "s/^ff_\(.*\)_$kind\$/\1/p" | tr '\n' ' ')
+        for x in $(eval "echo \${SIBLING_$(echo "$kind" | tr a-z A-Z):-}"); do found=$(echo " $found " | sed "s/ $x / /"); done
+        compare "$kind" "$found" "symbols:"
+    done
+    # libavfilter's filters are ff_vf_*, ff_af_*, ff_asrc_*, ff_vsrc_*, ff_asink_*, ff_vsink_*, ff_avf_*, ff_avsrc_*
+    # (not "*_filter": libavcodec has tables of that name, e.g. ff_silk_model_ltp_filter of the Opus decoder)
+    found=$(echo "$SYMS" | sed -n 's/^ff_\(vf\|af\|asrc\|vsrc\|asink\|vsink\|avf\|avsrc\)_\(.*\)$/\1_\2/p' | tr '\n' ' ')
+    compare filter "$found" "symbols:"
+else
+    ok "symbols stripped: the component list is checked on the unstripped binary (in_container.sh)"
+fi
+if [ -n "$CONF" ]; then
+    # FFmpeg 5.1 keeps the component switches in config.mak (and config_components.h), not in config.h
+    MAK="$(dirname "$CONF")/config.mak"
+    if [ -f "$MAK" ]; then
+        for kind in decoder encoder hwaccel demuxer muxer parser bsf protocol indev outdev filter; do
+            K=$(echo "$kind" | tr a-z A-Z)
+            found=$(sed -n "s/^CONFIG_\(.*\)_${K}=yes\$/\1/p" "$MAK" | grep -v '^FRAME_THREAD$' | tr A-Z a-z | tr '\n' ' ')
+            compare "$kind" "$found" "config.mak:"
+        done
+    else
+        bad "no config.mak next to $CONF"
+    fi
+    grep -q '^#define CONFIG_SWRESAMPLE 1' "$CONF" && grep -q '^#define CONFIG_AVFILTER 0' "$CONF" \
+        && grep -q '^#define CONFIG_AVDEVICE 0' "$CONF" && grep -q '^#define CONFIG_NETWORK 0' "$CONF" \
+        && ok "config.h: swresample on; avfilter, avdevice, network off" || bad "config.h: library set"
+fi
 
 if [ -n "$CONF" ]; then
     for k in GPL NONFREE VERSION3; do

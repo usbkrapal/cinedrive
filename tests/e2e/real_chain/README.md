@@ -87,6 +87,29 @@ TorrServer's cache is emptied before each case, so every jump goes to a part tha
   with their times). `<case>.csv`: the samples. Limits: 10/20/40 s for a jump at 20/6/2.5 Mbit/s, 30 s after the link is
   back, 45 s after a restart, 3 s of standing picture or silence without a text.
 
+### Cases stutter-* and relay-restart (ADR-0034, 0.1.6)
+
+```sh
+CINEDRIVE_RC_FILM=DIR CINEDRIVE_RC_SLOW_FSYNC=1 CINEDRIVE_RC_CASES='^stutter-' [CINEDRIVE_RC_PLAY_S=300] \
+  [CINEDRIVE_RC_ROOT=SNAPSHOT_OF_0.1.5] [CINEDRIVE_RC_CORE_RELAY=0] sh tests/e2e/real_chain/run_car_film.sh
+```
+
+The https film (`film.mp4`, 1.57 Mbit/s) over a 2 Mbit/s link (about 1.3x, +60 ms round trip) for `PLAY_S` seconds.
+`slow_fsync.c` (built in `cinedrive-native-dev`, LD_PRELOAD on Core only) delays every fsync/fdatasync of Core by
+a random 0.5-3 s in `stutter-fsync*` (0 in `stutter-plain` / `stutter-jpeg`); `*-jpeg` keeps two `image.get` of
+ever new posters running on Core's loop. `report.json` → `stutter`: `playS`, `waitS`, `underruns` (Playing →
+waiting), the play and wait stretches, and how often the shown picture stood still more than 1 s.
+`relay-restart` (20 Mbit/s) kills Core's relay process (0.1.6) after 40 s of film and checks that the film goes
+on by itself (the player reconnects to the same URL). `CINEDRIVE_RC_CORE_RELAY=0` runs 0.1.6 with the relay inside
+Core (only the fsync fix).
+
+## Results of the stutter cases (2026-12-09, branch https016; not a car)
+
+Link 1.9 Mbit/s, `CINEDRIVE_RC_CAR_RMEM="4096 65536 262144"`, fsync 0.5-3 s, 300 s: 0.1.5 play 241.3 s / wait 58.7 s,
+12 underruns; 0.1.5 without the slow fsync 300 / 0; 0.1.6 300 / 0, also with JPEG load and with the relay inside
+Core. With the default receive buffers at 2 Mbit/s 0.1.5 did not stutter. relay-restart: back in 0.9 s, the film
+went on by itself. Details: STATUS.md "0.1.6".
+
 ## Results after the 0.1.3 integration (2026-12-06, same setup; not a car)
 
 `CINEDRIVE_RC_PHASES="full https"`: **full pass 22/0, https pass 9/0**. https: prepare 3.1 s, «Смотреть» → Playing

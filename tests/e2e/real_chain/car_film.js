@@ -14,7 +14,7 @@ const { startServers, KEYS } = require('../fake_e2e_servers');
 const { startMock } = require('../../contract/mock_servers');
 const { waitSocket } = require('../e2e_stack');
 const { parserResults } = require('./run_real');
-const { analyse } = require('./car_film_measure');
+const { analyse, stutter } = require('./car_film_measure');
 
 const ROOT = path.resolve(__dirname, '..', '..', '..'), OUT = '/out', RUN = '/run/cd', TS = process.env.TS_URL;
 const wait = ms => new Promise(r => setTimeout(r, ms));
@@ -43,7 +43,19 @@ async function link(mbit, rtt) {
     await sh('seeder', q(1, mbit)); await sh('ts', q(rtt / 2, mbit)); await sh('car', q(rtt / 2, 0));
     log('--- link ' + mbit + ' Mbit/s, round trip +' + rtt + ' ms');
 }
-const rtt = { 20: 100, 6: 120, 4: 100, 2.5: 250 };
+const rtt = { 20: 100, 6: 120, 4: 100, 2.5: 250, 2: 60, 1.9: 60, 1.8: 60 };
+/** ADR-0034: Core's fsync delay (slow_fsync.c, LD_PRELOAD on Core only): "MIN MAX" ms or "0". */
+const FSYNC_FILE = RUN + '/link/fsync_ms';
+const setFsync = spec => { fs.writeFileSync(FSYNC_FILE + '.new', spec + '\n'); fs.renameSync(FSYNC_FILE + '.new', FSYNC_FILE); log('--- Core fsync delay: ' + spec + ' ms'); };
+const PLAY_S = Number(process.env.PLAY_S) > 0 ? Number(process.env.PLAY_S) : 300;
+/** the relay process of Core 0.1.6 (ADR-0034), found by its command line; 0 when there is none */
+function relayPid() {
+    for (const d of fs.readdirSync('/proc')) {
+        if (!/^\d+$/.test(d)) continue;
+        try { if (/relay_main\.js/.test(fs.readFileSync('/proc/' + d + '/cmdline', 'utf8'))) return Number(d); } catch (e) { /* gone */ }
+    }
+    return 0;
+}
 /** A tunnel: every packet of the car is lost, both ways, no error is returned; then the same link again. */
 const tunnelOn = () => sh('car', 'tc qdisc add dev eth0 ingress\ntc filter add dev eth0 parent ffff: matchall action drop\ntc qdisc replace dev eth0 root netem delay 30ms loss 100%');
 const tunnelOff = d => sh('car', 'tc qdisc del dev eth0 ingress\ntc qdisc replace dev eth0 root netem delay ' + d + 'ms');
@@ -74,7 +86,27 @@ const restart = (what, jump) => ({ file: 'film.mp4', mbit: 20, run: async x => {
     if (jump) { await x.play(3); await x.jump(15, 'direct', 45); } else await x.play(240);
     await x.settled(200); await x.play(30);
 } });
+/** ADR-0034: a film over https at about 1.3x its bitrate (film.mp4: 1.57 Mbit/s, link 2 Mbit/s) for PLAY_S
+ *  seconds; Core's fsync slowed to 0.5-3 s (or not), JPEG decodes on Core's loop (or not). */
+const STUTTER_MBIT = Number(process.env.STUTTER_MBIT) > 0 ? Number(process.env.STUTTER_MBIT) : 2;
+const stutterCase = (fsyncSpec, jpeg) => ({ file: 'film.mp4', mbit: STUTTER_MBIT, fsync: fsyncSpec, jpeg: !!jpeg, run: async x => {
+    x.mark('measure ' + PLAY_S + ' s', { measure: true });
+    await x.play(PLAY_S);
+} });
 const CASES = {
+    'stutter-plain': stutterCase('0'), 'stutter-fsync': stutterCase('500 3000'), 'stutter-fsync-jpeg': stutterCase('500 3000', true),
+    'stutter-jpeg': stutterCase('0', true),
+    // the relay process dies while a film plays: the player reconnects to the same URL (same port, same token)
+    'relay-restart': { file: 'film.mp4', mbit: 20, fsync: '0', run: async x => {
+        await x.play(40);
+        const pid = relayPid();
+        if (!pid) throw new Error('no relay process (Core 0.1.5 or the fallback)');
+        x.mark('relay process killed', { recoverS: 30 });
+        process.kill(pid, 'SIGKILL');
+        await x.play(5);
+        x.relayAfter = relayPid();
+        await x.settled(150); await x.play(30);
+    } },
     'jumps-20': jumps('film.mp4', 20, 'direct'), 'jumps-6': jumps('film.mp4', 6, 'direct'), 'jumps-2.5': jumps('film.mp4', 2.5, 'direct'),
     'jumps-4': jumps('film.mp4', 4, 'direct'), 'jumps-1080-4': jumps('film1080.mp4', 4, 'direct'),
     'presses-20': { file: 'film.mp4', mbit: 20, run: async x => { await x.play(20); for (const m of [15, 30, -15, -30]) { await x.jump(m, 'press', 10); await x.play(15); } } },
@@ -127,6 +159,7 @@ async function main() {
         q.on('error', reject); q.setTimeout(5000, () => q.abort()); q.end(body ? JSON.stringify(body) : undefined);
     });
     const tsUp = async () => { for (let i = 0; i < 90; i++) { try { return await ts('GET', '/echo'); } catch (e) { await wait(1000); } } throw new Error('TorrServer not reachable'); };
+    try { log('car tcp_rmem ' + fs.readFileSync('/proc/sys/net/ipv4/tcp_rmem', 'utf8').trim()); } catch (e) { /* not Linux */ }
     log('TorrServer ' + await tsUp());
     await waitSocket(RUN + '/player.sock', 60000); await waitSocket(RUN + '/player-ctl.sock', 60000);
 
@@ -135,10 +168,14 @@ async function main() {
     let core = null;
     const startCore = () => {
         const o = fs.openSync(OUT + '/core.log', 'a');
+        const extra = {};
+        if (fs.existsSync('/work/slow_fsync.so')) { extra.LD_PRELOAD = '/work/slow_fsync.so'; extra.SLOW_FSYNC_FILE = FSYNC_FILE; }
+        if (process.env.CORE_RELAY === '0') extra.CINEDRIVE_RELAY_PROCESS = '0';
         core = cp.spawn(process.execPath, ['-r', path.join(ROOT, 'dev/tmdb_mock_preload.js'), path.join(ROOT, 'services/cinedrive-core/main.js')], { stdio: ['ignore', o, o], env: Object.assign({}, process.env, { CINEDRIVE_PLATFORM: 'emu',
-            CINEDRIVE_STATE_DIR: dir + '/state', CINEDRIVE_CORE_SOCK: sock, CINEDRIVE_PLAYER_CTL_SOCK: RUN + '/player-ctl.sock', CINEDRIVE_LOG_LEVEL: 'DEBUG', NODE_EXTRA_CA_CERTS: ca, CINEDRIVE_TMDB_KEY: KEYS.tmdb, CINEDRIVE_DEV_TMDB_MOCK: servers.tmdbOrigin }) });
+            CINEDRIVE_STATE_DIR: dir + '/state', CINEDRIVE_CORE_SOCK: sock, CINEDRIVE_PLAYER_CTL_SOCK: RUN + '/player-ctl.sock', CINEDRIVE_LOG_LEVEL: 'DEBUG', NODE_EXTRA_CA_CERTS: ca, CINEDRIVE_TMDB_KEY: KEYS.tmdb, CINEDRIVE_DEV_TMDB_MOCK: servers.tmdbOrigin }, extra) });
         fs.closeSync(o);
     };
+    setFsync('0');
     startCore();
     await waitSocket(sock, 30000);
     const admin = await connectCore({ path: sock, version: 'car-film' });
@@ -178,6 +215,21 @@ async function main() {
     }, 40);
     const moving = ms => { const a = S[S.length - 1], b = S.filter(s => s.t <= a.t - ms).pop(); return !!b && a.pic !== null && b.pic !== null && a.pic - b.pic > ms * 0.7 && a.pic - b.pic < ms * 1.5; };
 
+    /* ADR-0034: JPEG decodes on Core's loop while a film plays: image.get of ever new poster paths (the
+       TMDB mock answers every /fixturePoster*.jpg with the FIXTURE 300x450 JPEG), two at a time */
+    const jpegLoad = (() => {
+        let on = false, n = 0, ok = 0, failed = 0, client = null;
+        const one = async () => {
+            while (on) {
+                const k = n++;
+                try { await client.call('image.get', { path: '/fixturePoster' + k + '.jpg', size: 'w342', w: 300, h: 450 }); ok++; } catch (e) { failed++; await wait(50); }
+            }
+        };
+        return {
+            start: () => { on = true; n = 0; ok = 0; failed = 0; connectCore({ path: sock, version: 'car-film-jpeg' }).then(c => { client = c; one(); one(); }, e => log('jpeg load: ' + e.message)); log('--- JPEG decodes on Core start'); },
+            stop: () => { on = false; if (client) client.close(); client = null; log('--- JPEG decodes: ' + ok + ' done, ' + failed + ' failed'); return { decoded: ok, failed: failed }; }
+        };
+    })();
     const report = [];
     for (const name of names) {
         const C = CASES[name], rel = manifest.releases.filter(r => r.id === C.file)[0], marks = [];
@@ -244,6 +296,8 @@ async function main() {
             await u.until(() => u.top().id === 'sources', 20000, 'sources');
             await u.until(() => u.top().model.status === 'done' && u.keys(/^src:\d+$/).length > 0, 30000, 'rows');
             await link(C.mbit, rtt[C.mbit]);
+            if (C.fsync) setFsync(C.fsync);
+            if (C.jpeg) jpegLoad.start();
             const F = film.files[C.file];
             v0 = F.video0Ms; aShift = F.audioShiftMs; pl = u.top(); shown = null; S = [];
             const top = u.top();
@@ -255,8 +309,15 @@ async function main() {
             await x.settled(150);
             await C.run(x);
         } catch (e) { r.error = String(e && e.message || e); log('CASE ERROR ' + (e && e.stack || e)); try { await tunnelOff(30); } catch (x2) { /* no tunnel */ } }
+        if (C.jpeg) r.jpeg = jpegLoad.stop();
+        // ADR-0034: Core's own view (0.1.6: relay process, RSS, loop stalls, slow saves, TLS of the last relay)
+        try { const dc = await connectCore({ path: sock, version: 'car-film-diag' }); const d = await dc.call('diag.status', {}); dc.close(); if (d.relay) { r.relayDiag = d.relay; log('RELAY ' + name + ' ' + JSON.stringify(d.relay)); } } catch (e) { log('diag.status: ' + e.message); }
+        if (C.fsync) { r.fsync = C.fsync; setFsync('0'); }
+        if (x.relayAfter !== undefined) r.relayRestarted = x.relayAfter > 0;
         const samples = S || []; S = null;
         Object.assign(r, analyse(samples, marks, r));
+        const mm = marks.filter(k => k.measure)[0];
+        if (mm) { r.stutter = stutter(samples, mm.t); log('STUTTER ' + name + ' ' + JSON.stringify(r.stutter)); }
         report.push(r);
         fs.writeFileSync(OUT + '/' + name + '.csv', 'ms,pic,snd,pos,state,retry,msg\n' + samples.filter((s, i) => i % 5 === 0).map(s => [Math.round(s.t - T0), s.pic === null ? '' : Math.round(s.pic), s.snd === null ? '' : Math.round(s.snd), s.pos, s.state, s.retry ? 1 : 0, JSON.stringify(s.msg)].join(',')).join('\n') + '\n');
         fs.writeFileSync(OUT + '/report.json', JSON.stringify({ version: appJson.version, cases: report, car: car.stats, uiErrors: u.warns.filter(w => /^ERROR/.test(w)) }, null, 1) + '\n');

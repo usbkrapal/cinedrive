@@ -13,8 +13,8 @@
 // removed (ownership set persisted in the `torrents` collection; ADR-0016 §2).
 //
 //   const pb = createPlayback({ settings, sources, library, history, http, stateDir, playerCtlPath, log });
-//   pb.open(); pb.files(args, ctx); pb.prepare(args, ctx); pb.onProgressSaved(item, posMs);
-//   pb.caps() -> {hevc}; pb.ctlState() -> connected|down|unknown; pb.info() -> {ctl, version, hevc}; pb.probe(entry, signal); pb.close()
+//   pb.open(); pb.files(args, ctx); pb.prepare(args, ctx); pb.onProgressSaved(item, posMs, durable);
+//   pb.caps() -> {hevc, audioTranscode}; pb.ctlState() -> connected|down|unknown; pb.info() -> {ctl, version, hevc}; pb.probe(entry, signal); pb.close()
 //   pb.diag() -> diag.status.player {ctl, version?, hw?, lastPrepare?, lastPlayerError?} (API 1.2, 0.1.3)
 //
 // 0.1.3 (car finding: «Открытие…» closed after ~1 s): every player-ctl call during prepare has its
@@ -63,6 +63,7 @@ const RESUME_FILES_MS = 40000;      // a release opened again: the wait for its 
 const TAIL_BYTES = 2 * 1048576;     // mp4 moov-at-end: warm the last 2 MiB
 const TAIL_MS = 20000;
 const TITLE_BYTES = 512;            // session.open title limit in native/player main.c (bytes)
+const CAR_TAG_WAIT_MS = 2000;       // session.open waits this long at most for the car's media tag (car_media_tag.js)
 const TAIL_EXT = /\.(?:mp4|m4v|mov)$/i;
 const CODE_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
 const safeCode = v => { const t = String(v === undefined || v === null ? '' : v).slice(0, 64); return CODE_RE.test(t) ? t : undefined; };
@@ -93,7 +94,8 @@ function createPlayback(opts) {
     const hashes = new Map();           // sourceId -> infohash
     const lastPrepared = new Map();     // itemKey -> {result, recorded}
     const runId = crypto.randomBytes(8).toString('hex');
-    let ts = null, tsSig = null, ctl = null, ctlState = 'unknown', ctlConnecting = null, caps = { hevc: false }, playerVersion = '';
+    let ts = null, tsSig = null, ctl = null, ctlState = 'unknown', ctlConnecting = null, caps = { hevc: false, audioTranscode: true }, playerVersion = '';
+    let tagCap = false;             // the player takes session.open audioTag (0.1.6)
     let playerHw = null, lastPrepare = null, lastPlayerError = null;
     const tails = new Set();            // in-flight tail prefetches (cancelled on close)
     const relay = opts.streamProxy || null;
@@ -144,9 +146,13 @@ function createPlayback(opts) {
         return { client: ts, entry: t };
     }
 
-    /** caps + hw from the player's hello or ctl status (same fields, native/player main.c caps_json) */
+    /** caps + hw from the player's hello or ctl status (same fields, native/player main.c caps_json). Before the first
+     *  hello audioTranscode is true: the player of this package turns non-AAC sound into AAC (ADR-0033); one that does
+     *  not say `audio_transcode` (older, or built without the decoders) makes such releases a minus again. */
     function learnCaps(h) {
-        caps = { hevc: !!h && Array.isArray(h.caps) && h.caps.indexOf('hevc') >= 0 };
+        const list = h && Array.isArray(h.caps) ? h.caps : [];
+        caps = { hevc: list.indexOf('hevc') >= 0, audioTranscode: list.indexOf('audio_transcode') >= 0 };
+        tagCap = list.indexOf('audio_tag') >= 0;
         playerHw = hwOf(h);
     }
 
@@ -319,6 +325,7 @@ function createPlayback(opts) {
         if (lp.tail) f.tail = lp.tail;
         if (tr.retried) f.retried = true;
         if (tr.relay) f.relay = true;
+        if (tr.tls12) f.tls12 = true;
         tr.stages.forEach(s => { f[s.name + 'Ms'] = s.ms; });
         log.info('playback prepare', f);          // codes and timings only: never the URL, the token or credentials
     }
@@ -343,6 +350,9 @@ function createPlayback(opts) {
         }
         tr.stage = 'preload';
         tr.tail = rec.resumed ? null : prefetchTail(t, file, ctx.signal);
+        // the car's media display (setting player.carInfo, off by default): the poster comes while the preload runs
+        const carTag = opts.carTag && settings.value('player.carInfo') === true
+            ? opts.carTag.tag({ title: a.title || rec.media.title, item: a.item, posterPath: a.posterPath }, { signal: ctx.signal }) : null;
         // Preload (bounded). A stall or error here does not stop playback: the player buffers too.
         if (!rec.resumed) try {
             await t.client.preload(t.hash, file.fileIndex, {
@@ -389,12 +399,21 @@ function createPlayback(opts) {
         if (!now || now.entryId !== entry.entryId || now.url !== entry.url || (now.user || '') !== (entry.user || '') || (now.password || '') !== (entry.password || '')) throw ipcError('bad_state', 'torrserver settings changed');
         const so = { session: session, url: req.url, title: clipUtf8(text(a.title || rec.media.title, 4096), TITLE_BYTES) || 'CINEDRIVE', ttlMs: SESSION_TTL_MS };
         if (entry.user || entry.password) so.auth = { user: entry.user || '', password: entry.password || '' };
+        if (carTag && tagCap) {
+            // at most CAR_TAG_WAIT_MS more here; a player without the cap (older) gets no tag
+            const b64 = await Promise.race([carTag, new Promise(r => { const t = setTimeout(() => r(null), Math.max(0, Math.min(CAR_TAG_WAIT_MS, left() - 2000))); if (t.unref) t.unref(); })]);
+            if (b64) so.audioTag = b64;
+            log.info('car media tag ' + (b64 ? 'on' : 'none'));        // never the title
+        }
         ctx.event('playback.progress', { sourceId: a.sourceId, stage: 'opening' });
         tr.stage = 'open';
         let proxied = null;
         if (relay && relay.needsProxy(req.url)) {
             tr.relay = true;                    // a flag only: the relay URL and its token are secrets
-            try { proxied = await relay.register({ url: req.url, headers: req.headers, name: file.path }); } catch (e) {
+            // ADR-0034: «TLS 1.2 для TorrServer» pins the relay's upstream connections to TLS 1.2
+            const tls12 = settings.value('torrserver.tls12') === true;
+            if (tls12) tr.tls12 = true;
+            try { proxied = await relay.register({ url: req.url, headers: req.headers, name: file.path, tls12: tls12 }); } catch (e) {
                 log.warn('stream relay not available', { code: safeCode(e && e.code) || 'error' });
                 throw ipcError('upstream', 'relay');
             }
@@ -490,10 +509,11 @@ function createPlayback(opts) {
             if (ctl) { try { ctl.close(); } catch (e) { /* ignore */ } } ctl = null;
         },
         files: files, prepare: prepare, runId: runId,
-        onProgressSaved: (item, posMs) => {
+        onProgressSaved: (item, posMs, durable) => {
             const lp = lastPrepared.get(itemKey(item));
             if (!lp || lp.recorded || posMs < PLAYED_MS || !history) return;
-            lp.recorded = history.record(lp.result) !== false;
+            // a periodic save while the film plays: no fsync on Core's loop (ADR-0034)
+            lp.recorded = history.record(lp.result, { durable: durable !== false }) !== false;
         },
         caps: () => caps,
         ctlState: () => (ctl && !ctl.closed ? 'connected' : ctlState),

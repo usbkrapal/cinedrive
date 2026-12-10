@@ -119,8 +119,11 @@ ADR-0021 + [CORE_API.md](CORE_API.md) (Core contract), [PLAYER_CLIENT.md](PLAYER
   same position. In motion this follows `drive.restricted()`, like «Найти другую озвучку».
 - **Audio list** (`player_tracks.js`, `audio_tracks.js`, `player_tracks.test.js`): the audio button opens a panel at the
   right, the film plays on. A row per track: language, the track's title if the player sends one (since 0.1.5;
-  one line, a long one ends in «…»), number, codec, channels; the sounding one is marked. Tracks other than AAC are greyed («пока не
-  поддерживается»); a press says so. Choosing one re-opens the file at the same position. Back, a long press, a tilt to
+  one line, a long one ends in «…»), number, codec, channels («Дорожка 2 · AC3 · 5.1»); the sounding one is marked. Whether a
+  track plays comes from the player's `info.audio[].playable` (0.1.6, ADR-0033: AC3, E-AC3, DTS, TrueHD, MP3, FLAC … are
+  turned into AAC and are not greyed); a player without that field plays AAC only. A track it cannot play is greyed
+  («пока не поддерживается») and a press says so («Звук WMA пока не поддерживается»). A file refused for its sound names
+  the codec on the error card («Ошибка воспроизведения: плеер не умеет воспроизводить звук WMA»). Choosing one re-opens the file at the same position. Back, a long press, a tilt to
   the left, the cross and a tap outside close it. It is a focus trap: the panels do not hide, the next episode waits. In
   motion it works where the audio button did; in mode 3 the off switch is inside the trap, above the panel, acts on the
   first touch and is one tilt up. «Найти другую озвучку» stands under the list, always in sight; a list that scrolls ends
@@ -135,7 +138,9 @@ ADR-0021 + [CORE_API.md](CORE_API.md) (Core contract), [PLAYER_CLIENT.md](PLAYER
   track cannot be played, a message says so and the list opens; while moving only a toast, and once per series.
 - **Dubbing in Sources** (`dub_text.js`, `sources_dubbing.test.js`): the first badge of every source is its dubbing
   («Русский · Дубляж», «Оригинал · Английский», «Озвучка не указана»; SELECTION.md §5), then the sound format when the
-  title states it. «Русские: N» hides sources without stated Russian sound (kept until the app restarts); the status
+  title states it: «Звук AAC», «Звук AC3» (0.1.6: AC3, E-AC3, DTS, TrueHD, MP3, FLAC play, ADR-0033), «Звук AC3 не играет»
+  only when Core's verdict says the player cannot take it (a 0.1.5 player) or for an unknown codec. Where the row shows the
+  verdict's reason for such sound (only the engine's `compat` mode makes it a `minus`): «Звук AC3: плеер переводит в AAC». «Русские: N» hides sources without stated Russian sound (kept until the app restarts); the status
   line (up to 3 lines) always says how many are hidden, also beyond 120 rows. Badges that do not fit go to a second line, a
   long studio name is cut; the seeders stand in the last line. The next episode starts by itself only from the same
   torrent, the same release (an episode's name does not matter), or an "ok" source with the same language and kind, and

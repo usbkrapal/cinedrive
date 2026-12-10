@@ -34,6 +34,7 @@ node tests/e2e/audio_rig/selftest.js                  # checks the rig itself, 2
 | `--car k=v,...` | any setting of `DEFAULTS` in `fake_car.js`, e.g. `openDelayMs=300,gapMs=500,tickMs=1000` |
 | `--player-args "..."` | extra player options (the launcher passes none) |
 | `--car-film DIR` | the car cases with the film of `carfilm.py` (below) |
+| `--audio-tag on` | the FAKE Core sends a FIXTURE `audioTag` (title + 30 KB picture): every cut starts with an ID3 tag (player.carInfo, PLAYER.md §4.3) |
 | `--samples` | also writes `<case>.csv`: ms, picture film ms, sound film ms, position, should play, file |
 
 Exit code: 0 all ok, 1 some case over a limit, 2 the rig could not run. Results: the table, `summary.json`,
@@ -97,7 +98,7 @@ network). Not run here: the UI itself (a popup only hides its surface; the gate'
 - `setTime` 0 is ignored, dropped before the first tick of a new connection, and past the end it stops the
   player with ITEM_UNPLAYABLE.
 - A connection with nothing played goes back to the radio after 10 s. A second connect is refused.
-- Files need o+r, folders o+x, plain ADTS.
+- Files need o+r, folders o+x, plain ADTS (an ID3v2 tag in front is skipped).
 - A method, field or event that is not in `app.json` fails and is reported as a broken car rule.
 
 Variants (`cases.js`): `normal`, `events`, `never-starts`, `freeze-play` / `freeze-stop` (mid-file, state

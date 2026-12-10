@@ -69,8 +69,67 @@ many 62 "$(printf '%0130d' 0 | tr 0 '"')" "$OUT/fixture_tracks_62.mkv"
 # HEVC (unsupported video path)
 $FF -f lavfi -i "$V720:duration=2" -f lavfi -i "$TONE:duration=2" -c:v libx265 -preset ultrafast \
     -x265-params log-level=error -pix_fmt yuv420p -c:a aac "$OUT/fixture_hevc_aac.mkv"
-# H.264 + AC-3 only (unsupported audio path, ADR-0004)
+# H.264 + AC-3 only (0.1.6: turned into AAC, docs/PLAYER.md §4.3a)
 $FF -f lavfi -i "$V720:duration=2" -f lavfi -i "$TONE:duration=2" $X264 -c:a ac3 "$OUT/fixture_h264_ac3.mkv"
+# H.264 + ALAC: an audio codec the player still refuses
+$FF -f lavfi -i "$V720:duration=2" -f lavfi -i "$TONE:duration=2" $X264 -c:a alac "$OUT/fixture_h264_alac.mp4"
+
+# Sound that is turned into AAC (§4.3a), for the sync measurements: silence with 50 ms bursts of 1 kHz at 0.5
+# every PERIOD s from 2 s; in 5.1 the bursts take turns in the centre, front left and back left channel.
+# The encoders are the test image's (Debian's FFmpeg); the release has none of them.
+burst() { # PERIOD -> the 5.1 and the stereo expressions in $B51 and $B20
+    B="gte(t\,2)*lt(mod(t-2\,$1)\,0.05)*0.5*sin(2*PI*1000*t)"; K="mod(floor((t-2)/$1)\,3)"
+    B51="$B*eq($K\,1)|0|$B*eq($K\,0)|0|$B*eq($K\,2)|0"; B20="$B|$B"
+}
+SV="testsrc2=size=320x180:rate=25"
+SX="-c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 25"
+sync_clip() { # NAME SECONDS LAYOUT(51|20) AUDIO-ARGS...
+    N=$1; D=$2; L=$3; shift 3
+    if [ "$L" = 51 ]; then E="$B51"; C=5.1; else E="$B20"; C=stereo; fi
+    $FF -f lavfi -i "$SV:duration=$D" -f lavfi -i "aevalsrc='$E':c=$C:s=48000:d=$D" $SX "$@" "$OUT/$N"
+}
+burst 3
+sync_clip fixture_sync_ac3.mkv 12 51 -c:a ac3 -b:a 448k
+sync_clip fixture_sync_ac3.ts 12 51 -c:a ac3 -b:a 448k
+sync_clip fixture_sync_eac3.mkv 12 51 -c:a eac3 -b:a 640k
+sync_clip fixture_sync_eac3.mp4 12 51 -c:a eac3 -b:a 640k
+sync_clip fixture_sync_dts.mkv 12 51 -c:a dca -strict -2 -b:a 1509k
+sync_clip fixture_sync_truehd.mkv 12 51 -c:a truehd -strict -2
+sync_clip fixture_sync_mp3.mkv 12 20 -c:a libmp3lame -b:a 192k
+sync_clip fixture_sync_mp2.mkv 12 20 -c:a mp2 -b:a 192k
+# every MP2 packet damaged (each byte changed): the decoder refuses the whole track
+$FF -i "$OUT/fixture_sync_mp2.mkv" -c copy -bsf:a noise=amount=1 "$OUT/fixture_broken_mp2.mkv"
+sync_clip fixture_sync_opus.mkv 12 51 -c:a libopus -b:a 256k -mapping_family 1
+sync_clip fixture_sync_vorbis.mkv 12 51 -c:a libvorbis -q:a 5
+# first-order ambisonics (Opus mapping family 2): the burst in W (ACN 0) only
+$FF -f lavfi -i "$SV:duration=12" -f lavfi -i "aevalsrc='$B|0|0|0':c=quad:s=48000:d=12" $SX -c:a libopus -b:a 128k \
+    -mapping_family 2 "$OUT/fixture_sync_opus_ambisonic.mkv"
+sync_clip fixture_sync_flac.mkv 12 51 -c:a flac
+sync_clip fixture_sync_pcm16.mkv 12 20 -c:a pcm_s16le
+sync_clip fixture_sync_pcm24.mkv 12 51 -c:a pcm_s24le
+sync_clip fixture_sync_mp3_44k.mp4 12 20 -c:a libmp3lame -ar 44100 -b:a 160k
+# AAC that ADTS cannot carry (channel layout in a program config element): decoded and encoded again
+sync_clip fixture_sync_aac_pce.mkv 12 51 -c:a aac -aac_pce 1 -af "aformat=channel_layouts=5.1(side)"
+# 30 s, three tracks: English AAC stereo, Russian AC-3 5.1, Russian DTS 5.1 (choice, seek, switch)
+sync_clip fixture_sync_tracks_src.mkv 30 51 -c:a flac
+$FF -i "$OUT/fixture_sync_tracks_src.mkv" -map 0:v -map 0:a -map 0:a -map 0:a -c:v copy -c:a:0 aac -ac:a:0 2 -b:a:0 160k \
+    -c:a:1 ac3 -b:a:1 448k -c:a:2 dca -strict -2 -b:a:2 1509k \
+    -metadata:s:a:0 language=eng -metadata:s:a:1 language=rus -metadata:s:a:2 language=rus -metadata:s:a:2 title="DTS FIXTURE" \
+    "$OUT/fixture_sync_tracks.mkv"
+rm -f "$OUT/fixture_sync_tracks_src.mkv"
+# 30 s AC-3 5.1 with a hole of 1 s (8-9 s: filled with silence) and one of 5 s (18-23 s: a new chain)
+sync_clip fixture_sync_ac3_30s.mkv 30 51 -c:a ac3 -b:a 448k
+$FF -i "$OUT/fixture_sync_ac3_30s.mkv" -c copy -bsf:a "noise=amount=0:drop='between(pts*tb,8,9)+between(pts*tb,18,23)'" \
+    "$OUT/fixture_sync_ac3_holes.mkv"
+# MPEG-TS: AC-3 stereo for 10 s, then AC-3 5.1 (the layout changes in the middle of the track)
+sync_clip fixture_tmp_a.ts 10 20 -c:a ac3 -b:a 192k -muxdelay 0 -muxpreload 0
+$FF -i "$OUT/fixture_sync_ac3_30s.mkv" -ss 10 -t 10 -c copy -output_ts_offset 10 -muxdelay 0 -muxpreload 0 "$OUT/fixture_tmp_b.ts"
+cat "$OUT/fixture_tmp_a.ts" "$OUT/fixture_tmp_b.ts" > "$OUT/fixture_sync_ac3_layout.ts"
+rm -f "$OUT/fixture_tmp_a.ts" "$OUT/fixture_tmp_b.ts"
+# 20 minutes, AC-3 5.1 448k, a burst every 10 s, tiny picture (long play, drift)
+burst 10
+$FF -f lavfi -i "testsrc2=size=160x96:rate=5:duration=1200" -f lavfi -i "aevalsrc='$B51':c=5.1:s=48000:d=1200" \
+    -c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 50 -c:a ac3 -b:a 448k "$OUT/fixture_sync_ac3_20min.mkv"
 # H.264 10-bit (refused: MGVF is 8-bit I420)
 $FF -f lavfi -i "$V720:duration=1" -c:v libx264 -preset ultrafast -pix_fmt yuv420p10le -an "$OUT/fixture_h264_10bit.mkv"
 # 30 s high-bitrate clip for the bounded-memory test (~30 Mbit/s)

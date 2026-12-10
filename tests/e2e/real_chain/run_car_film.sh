@@ -9,6 +9,12 @@
 #      CINEDRIVE_RC_OUT     output folder; CINEDRIVE_RC_CASES: regex over the case names (car_film.js CASES)
 #      CINEDRIVE_RC_ROOT    code and dist/ player to test (default: this checkout), e.g. a frozen snapshot
 #      CINEDRIVE_RC_KEEP=1  keep the containers
+#      CINEDRIVE_RC_SLOW_FSYNC=1  build slow_fsync.c (LD_PRELOAD for Core only; cases stutter-* set its delay;
+#                           ADR-0034) in image $CINEDRIVE_RC_SHIM_IMAGE (default cinedrive-native-dev: Ubuntu 18.04 + gcc)
+#      CINEDRIVE_RC_CAR_RMEM="MIN DEF MAX"  net.ipv4.tcp_rmem of the car's network namespace (player, app; Linux default
+#                           4096 131072 6291456): a smaller maximum caps how much TorrServer can send while Core's loop is blocked
+#      CINEDRIVE_RC_STUTTER_MBIT  link of the stutter-* cases (default 2)
+#      CINEDRIVE_RC_CORE_RELAY=0  Core relays inside its own process as 0.1.5 did (CINEDRIVE_RELAY_PROCESS=0)
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=${CINEDRIVE_RC_ROOT:-$(cd "$HERE/../../.." && pwd)}
@@ -55,6 +61,12 @@ NID=$(docker create --platform "$PLATFORM" node:8.16.2-slim true)
 docker cp "$NID:/usr/local/bin/node" "$T/work/node/bin/node"; docker rm -f "$NID" >/dev/null
 (cd "$ROOT" && COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf - apps packages services dev tests test/lib test/run.js fixtures package.json) | (cd "$T/work" && tar -xf -)
 cp "$HERE"/*.js "$HERE"/*.sh "$T/work/tests/e2e/real_chain/"       # the rig from here, the product from ROOT
+if [ "${CINEDRIVE_RC_SLOW_FSYNC:-0}" = 1 ]; then
+    SID=$(docker create --platform "$PLATFORM" -w /b "${CINEDRIVE_RC_SHIM_IMAGE:-cinedrive-native-dev}" gcc -O2 -Wall -shared -fPIC -o /b/slow_fsync.so /b/slow_fsync.c -ldl)
+    docker cp "$HERE/slow_fsync.c" "$SID:/b/slow_fsync.c"
+    docker start -a "$SID" >&2 && docker cp "$SID:/b/slow_fsync.so" "$T/work/slow_fsync.so"; docker rm -f "$SID" >/dev/null
+    [ -f "$T/work/slow_fsync.so" ] || { echo "slow_fsync.so not built" >&2; exit 2; }
+fi
 
 docker network create --internal "$NET" >/dev/null
 docker volume create "$VOL" >/dev/null
@@ -82,7 +94,8 @@ cpin "$T/ts" opt "$TAG-ts:/"
 docker start "$TAG-ts" >/dev/null
 TS_IP=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$NET\").IPAddress}}" "$TAG-ts")
 
-docker create --name "$TAG-player" --platform "$PLATFORM" --network "$NET" -v "$VOL:/run/cd" ubuntu:18.04 sh -c '
+set --; [ -n "${CINEDRIVE_RC_CAR_RMEM:-}" ] && set -- --sysctl "net.ipv4.tcp_rmem=$CINEDRIVE_RC_CAR_RMEM"
+docker create --name "$TAG-player" --platform "$PLATFORM" --network "$NET" "$@" -v "$VOL:/run/cd" ubuntu:18.04 sh -c '
     [ -e /lib/ld-linux-x86-64.so.2 ] || ln -s /lib64/ld-linux-x86-64.so.2 /lib/ld-linux-x86-64.so.2
     exec /p/cinedrive-playerd-x86_64 --socket /run/cd/player.sock --ctl-socket /run/cd/player-ctl.sock --mgvf /run/cd/shm/mgu-video-cinedrive --media-dir /run/cd/media --hw off --dns-lease ""' >/dev/null
 mkdir -p "$T/p"; cp "$BIN" "$T/p/"; cpin "$T" p "$TAG-player:/"
@@ -94,7 +107,8 @@ for n in car:player ts:ts seeder:seeder; do
     docker cp "$HERE/link_agent.sh" "$TAG-l-${n%:*}:/link_agent.sh"
     docker start "$TAG-l-${n%:*}" >/dev/null
 done
-docker create --name "$TAG-app" --platform "$PLATFORM" --network "container:$TAG-player" -v "$VOL:/run/cd" -w /work -e "CASES=${CINEDRIVE_RC_CASES:-}" -e "TS_URL=https://$TS_IP:8091" ubuntu:18.04 \
+docker create --name "$TAG-app" --platform "$PLATFORM" --network "container:$TAG-player" -v "$VOL:/run/cd" -w /work -e "CASES=${CINEDRIVE_RC_CASES:-}" -e "TS_URL=https://$TS_IP:8091" \
+    -e "CORE_RELAY=${CINEDRIVE_RC_CORE_RELAY:-}" -e "PLAY_S=${CINEDRIVE_RC_PLAY_S:-}" -e "STUTTER_MBIT=${CINEDRIVE_RC_STUTTER_MBIT:-}" ubuntu:18.04 \
     sh -c 'mkdir -p /out; exec /work/node/bin/node --max-old-space-size=1500 tests/e2e/real_chain/car_film.js' >/dev/null
 cpin "$T" work "$TAG-app:/"
 log "TorrServer https://$TS_IP:8091, player $(shasum -a 256 "$BIN" | cut -c1-12)"

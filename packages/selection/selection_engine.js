@@ -9,9 +9,11 @@
 //   E.pickAuto(list, mode)              -> best playable entry or null ('manual' never picks)
 //
 // ctx = {mode, prefs:{maxResolution:'720p'|'1080p'|'2160p', allowHevc, audioLang, uiLanguage},
-//        caps:{hevc:bool}, want:{tmdbType, season?, episode?}, historyBonus?:(result)->int}
+//        caps:{hevc:bool, audioTranscode?:bool}, want:{tmdbType, season?, episode?}, historyBonus?:(result)->int}
 // Rules (all predictions from release titles; UNVERIFIED ON CAR):
-//   - preferred: 720p, H.264, AAC (ADR-0003 SW decode budget, ADR-0004 AAC-only car audio);
+//   - preferred: 720p, H.264, AAC (ADR-0003 SW decode budget; AAC is copied, ADR-0004);
+//   - other sound (AC-3, E-AC-3, DTS, TrueHD, FLAC, MP3) plays: the player turns it into AAC (ADR-0033, player-ctl
+//     hello cap "audio_transcode"; caps.audioTranscode false = an older player: such sound is a minus, as in 0.1.5);
 //   - never auto 4K/HDR: 2160p is `unsupported` unless the user set maxResolution 2160p AND the mode
 //     is max_quality, and even then it is only a `warn`; HDR, Dolby Vision and 3D are `unsupported`;
 //   - HEVC only when the user allowed it AND the player says it can (player-ctl hello cap "hevc");
@@ -36,14 +38,19 @@ const RES_POINTS = {
     manual: { '1080p': 90, '720p': 120, '480p': 40, '360p': 0 }
 };
 const AUDIO_MINUS = { ac3: ['audio_ac3', -120], eac3: ['audio_eac3', -150], dts: ['audio_dts', -200], truehd: ['audio_truehd', -250] };
+// ADR-0033: the player turns this sound into AAC. A small cost each (CPU of the audio thread; DTS and TrueHD releases
+// are bigger files), so that AAC stays first among equal releases; the dubbing and the picture count far more.
+const AUDIO_TRANSCODED = { ac3: ['audio_ac3', -10], eac3: ['audio_eac3', -10], dts: ['audio_dts', -20], truehd: ['audio_truehd', -40], flac: [null, -10], mp3: [null, -10], mp2: [null, -10], opus: [null, -10], vorbis: [null, -10] };
 const SEVERITY_ORDER = { block: 0, minus: 1, plus: 2, info: 3 };
 const TEN_BIT = /(?:^|[^A-Za-z0-9])(?:10[\s._-]?bit|hi10p?)(?![A-Za-z0-9])/i;
 const REMUX = /(?:^|[^A-Za-z0-9])remux(?![A-Za-z0-9])/i;
 // Season-pack evidence beyond a bare "Season N" / "Сезон N" (which is also how movie titles read:
 // "Open Season 2", "Сезон охоты 2"): an S-tag, NxNN, TV-N, a "complete"/"seasons"/episode word.
 const SERIES_EVIDENCE = /(?:(?:^|[^A-Za-z0-9])(?:S\d{1,2}(?![0-9A-Za-z])|\d{1,2}x\d{2,3}(?![0-9])|tv-?\d{1,2}(?![0-9])|complete(?![A-Za-z])|seasons(?![A-Za-z])|episodes?(?![A-Za-z]))|сезоны|сери[яийю]|эпизод|полный\s+сезон|весь\s+сезон|\d\s*из\s*\d)/i;
-// Sound the player cannot take (AAC only, docs/PLAYER.md §4.3), as the title states it.
+// Sound an older player cannot take (AAC only, ADR-0004 rev 2), as the title states it: then a `minus` (a `block` in
+// compat). With the player of ADR-0033 the same codes come as `info` and are no reason to rank a release lower.
 const DEAF = ['audio_ac3', 'audio_eac3', 'audio_dts', 'audio_truehd'];
+const deaf = x => DEAF.indexOf(x.code) >= 0 && x.severity !== 'info';
 // A copy filmed in a cinema; the short names in upper case only ("cam", "ts" are words)
 const POOR_COPY = [/(?:^|[^A-Za-z0-9])(?:HD-?)?(?:CAM(?:-?Rip)?|TS(?:-?Rip)?|TC)(?![A-Za-z0-9])/, /(?:^|[^A-Za-z0-9])(?:cam-?rip|tele-?sync|tele-?cine)(?![A-Za-z0-9])|экранк/i];
 const POOR_POINTS = 200;
@@ -139,10 +146,18 @@ function evaluate(r, ctx) {
     else if (q.hdr) add('hdr', 'block', -600, q.hdr);
     if (q.is3d) add('is_3d', 'block', -600);
 
-    // --- audio (ADR-0004: AAC passthrough only; others may play without sound)
+    // --- audio (ADR-0004: AAC is copied; ADR-0033: the player turns the others into AAC; an older one cannot)
     const ac = (r.acodec || []).map(s => String(s).toLowerCase());
-    if (ac.indexOf('aac') >= 0) add('aac_ok', 'plus', mode === 'compat' ? 150 : 80);
-    else if (ac.length) {
+    const made = caps.audioTranscode !== false ? ac.filter(a => AUDIO_TRANSCODED[a]) : [];
+    // AAC needs no CPU for its sound: a bonus, smaller when the others play too
+    if (ac.indexOf('aac') >= 0) add('aac_ok', 'plus', mode === 'compat' ? 150 : caps.audioTranscode !== false ? 30 : 80);
+    else if (made.length) {
+        // the cheapest one plays (the player picks the track by language, then AAC); compat: still a minus
+        let best = null;
+        made.forEach(a => { const m = AUDIO_TRANSCODED[a]; if (!best || m[1] > best[1]) best = m; });
+        if (best[0]) add(best[0], mode === 'compat' ? 'minus' : 'info', mode === 'compat' ? -100 : best[1], 'transcode');
+        else score += mode === 'compat' ? -100 : best[1];
+    } else if (ac.length) {
         let worst = null;
         ac.forEach(a => { const m = AUDIO_MINUS[a]; if (m && (!worst || m[1] < worst[1])) worst = m; });
         if (worst) add(worst[0], mode === 'compat' ? 'block' : 'minus', mode === 'compat' ? -600 : worst[1]);
@@ -237,7 +252,7 @@ function rankOf(verdict, r, mode) {
     if (mode === 'manual') return 100000 - Math.min(99999, s);
     const seedBucket = 47 - Math.min(47, Math.floor(Math.log(s + 1) / Math.LN2 * 5));
     const has = c => (verdict.reasons || []).some(x => c.indexOf(x.code) >= 0);
-    const first = has(['lang_match']) && !has(DEAF.concat('no_seeders', 'low_seeders', 'remux_huge')) && !POOR_COPY.some(re => re.test(r.title || '')) && !(verdict.reasons || []).some(x => x.code === 'audio_unknown' && x.detail);
+    const first = has(['lang_match']) && !(verdict.reasons || []).some(deaf) && !has(['no_seeders', 'low_seeders', 'remux_huge']) && !POOR_COPY.some(re => re.test(r.title || '')) && !(verdict.reasons || []).some(x => x.code === 'audio_unknown' && x.detail);
     const tier = verdict.level === 'unsupported' ? 3 : isMismatch(verdict) ? 2 : first ? 0 : 1;
     const sc = Math.max(-1000, Math.min(1000, verdict.score));
     return Math.min(100000, tier * TIER + Math.round((1000 - sc) / 2000 * SCORE_STEPS) * 48 + seedBucket);

@@ -11,6 +11,11 @@ echo "== build (sanitize=$SAN)"
 cmake -S . -B build -DCD_SANITIZE=$SAN >out/cmake.log
 cmake --build build -j"$(nproc)" >out/build.log 2>&1 || { cat out/build.log; exit 1; }
 if grep -E "warning|error" out/build.log; then echo "build: compiler warnings are errors here"; exit 1; fi
+if [ "${CD_PLAYER_BENCH:-0}" = 1 ]; then
+    echo "== audio transcoder measurement (no tests)"
+    sh test/bench_audio.sh build/atrans_tool /tmp/cd-bench 2>&1 | tee out/bench_audio.log
+    exit 0
+fi
 echo "== unit tests"
 (cd build && ctest --output-on-failure)
 echo "== test media (synthetic)"

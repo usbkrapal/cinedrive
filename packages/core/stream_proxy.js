@@ -9,11 +9,19 @@
 // certificate verification, optional extra `ca`, uplink lease DNS) and relays the bytes; the player
 // never sees the upstream URL or the TorrServer credentials.
 //
-//   const proxy = createStreamProxy({ log, ca?, clock? });
+//   const proxy = createStreamProxy({ log, ca?, clock?, port?, onEvent? });
 //   proxy.needsProxy(url)                       -> true for https URLs
-//   const r = await proxy.register({ url, headers, name? });   // starts the listener on first use
+//   const r = await proxy.register({ url, headers, name?, token?, ageMs?, tls12? });   // starts the listener on first use
+//       tls12: this token's upstream connections offer TLS 1.2 only (setting torrserver.tls12, ADR-0034)
 //       r = { token, url: http URL on 127.0.0.1:<port>, path /s/<token>[/<name>] }
 //   proxy.revoke(token); proxy.revokeAll(); proxy.stats(); await proxy.close();
+//
+// Since 0.1.6 this runs inside the relay process (services/cinedrive-core/relay_main.js, ADR-0034), and in
+// Core only as the fallback. For that host: opts.port asks for that listener port first (a restarted relay
+// takes its old port, so the player's URL stays valid), register() takes a token the host already has
+// (64 hex) and its age, and opts.onEvent(name, data) reports 'ended' {token, why}, 'state'
+// {tokens, active, relays} after every change and 'relay' (the summary of a finished relay). None
+// carries a URL or a header.
 //
 // Rules:
 // - Listens on 127.0.0.1, random port. Path /s/<token>[/<name>]; the token is 256 random bits
@@ -41,6 +49,9 @@
 //   abort its open relays. Lifetimes use a monotonic clock: the car's wall clock may jump when the
 //   time syncs, and that must not end a running playback.
 // - Logs never carry URLs, tokens, paths or headers: status, byte counts, durations, error codes.
+//   'stream proxy relay' also has (ADR-0034) the TLS protocol, cipher name and whether the session was
+//   resumed (https), maxGapMs (the longest wait for upstream bytes while the player was ready for them)
+//   and kbps (bytes over the body's time); stats().last and the 'relay' event carry the same.
 
 const http = require('http'), https = require('https'), crypto = require('crypto');
 const URL = require('url').URL;
@@ -91,6 +102,15 @@ function createStreamProxy(opts) {
     const sockets = new Set();          // open player connections (ended by close())
     const pending = new Map();          // connection without an accepted request -> its timer
     let server = null, port = 0, starting = null, closed = false, sweeper = null, active = 0;
+    let lastRelay = null, relaysDone = 0;
+    const onEvent = typeof opts.onEvent === 'function' ? opts.onEvent : null;
+    function emit(name, data) { if (onEvent) { try { onEvent(name, data); } catch (e) { /* the host's problem */ } } }
+    function emitState() {
+        if (!onEvent) return;
+        let relays = 0;
+        tokens.forEach(e => { relays += e.relays.size; });
+        emit('state', { tokens: tokens.size, active: active, relays: relays });
+    }
 
     function start() {
         if (closed) return Promise.reject(Object.assign(new Error('stream proxy closed'), { code: 'ECLOSED' }));
@@ -109,8 +129,16 @@ function createStreamProxy(opts) {
                 pending.set(c, t);
             });
             s.on('clientError', (e, sock) => { try { sock.destroy(); } catch (x) { /* ignore */ } });
-            s.once('error', e => { starting = null; reject(e); });
-            s.listen(0, bindHost, () => {
+            const want = opts.port > 0 && opts.port < 65536 ? Math.floor(opts.port) : 0;
+            const onListenError = e => {
+                // the old port is taken (another program got it while the relay restarted): any free one
+                if (want && (e.code === 'EADDRINUSE' || e.code === 'EACCES')) { s.once('error', onListenError2); s.listen(0, bindHost, listening); return; }
+                starting = null; reject(e);
+            };
+            const onListenError2 = e => { starting = null; reject(e); };
+            s.once('error', onListenError);
+            s.listen(want, bindHost, listening);
+            function listening() {
                 if (closed) { starting = null; s.close(); reject(Object.assign(new Error('stream proxy closed'), { code: 'ECLOSED' })); return; }
                 server = s;
                 port = s.address().port;
@@ -118,9 +146,12 @@ function createStreamProxy(opts) {
                 sweeper = setInterval(sweep, cfg.sweepMs);
                 if (sweeper.unref) sweeper.unref();
                 if (s.unref) s.unref();
-                log.info('stream proxy listening', { port: port });
+                s.removeListener('error', onListenError);
+                s.removeListener('error', onListenError2);
+                s.on('error', e => log.warn('stream proxy listener error', { code: safeCode(e) }));
+                log.info('stream proxy listening', { port: port, asked: want || undefined });
                 resolve({ port: port });
-            });
+            }
         });
         return starting;
     }
@@ -141,6 +172,8 @@ function createStreamProxy(opts) {
         e.relays.forEach(r => r.cancel(why));
         e.headers = null;
         log.info('stream proxy token ended', { why: why, requests: e.requests, bytes: e.bytes });
+        emit('ended', { token: token, why: why });
+        emitState();
         return true;
     }
 
@@ -150,16 +183,19 @@ function createStreamProxy(opts) {
     }
 
     /**
-     * @param {{url:string, headers?:Object<string,string>, name?:string}} a
+     * @param {{url:string, headers?:Object<string,string>, name?:string, token?:string, ageMs?:number}} a
+     *        token/ageMs: a token the relay host already gave out (a restarted relay takes its tokens back)
      * @returns {Promise<{token:string, url:string}>}
      */
-    function register(a) {
+    /** Checks an upstream description; throws EINVAL. @returns {{url:string, headers:Object}} */
+    function checked(a) {
         let u;
         try {
             if (!a || typeof a.url !== 'string') throw new Error('url');
+            if (a.token !== undefined && !/^[0-9a-f]{64}$/.test(String(a.token))) throw new Error('token');
             u = new URL(a.url);
             if ((u.protocol !== 'http:' && u.protocol !== 'https:') || u.username || u.password || !u.hostname) throw new Error('url');
-        } catch (e) { return Promise.reject(Object.assign(new Error('stream proxy: bad upstream url'), { code: 'EINVAL' })); }
+        } catch (e) { throw Object.assign(new Error('stream proxy: bad upstream url'), { code: 'EINVAL' }); }
         const headers = {};
         const h = a.headers || {};
         Object.keys(h).forEach(k => {
@@ -167,15 +203,46 @@ function createStreamProxy(opts) {
             if (lk === 'range' || lk === 'host' || lk === 'connection' || lk === 'accept-encoding') return;
             if (h[k] !== undefined && h[k] !== null) headers[k] = String(h[k]);
         });
+        return { url: a.url, headers: headers };
+    }
+
+    function addEntry(a, c) {
+        while (tokens.size >= cfg.maxTokens) drop(tokens.keys().next().value, 'evicted');
+        const token = a.token ? String(a.token) : crypto.randomBytes(32).toString('hex');
+        const old = tokens.get(token);         // the host registers it again: no 'ended' for it
+        if (old) { tokens.delete(token); old.relays.forEach(r => r.cancel('replaced')); }
+        const now = clock();
+        const age = a.ageMs > 0 ? Math.min(Math.floor(a.ageMs), cfg.maxAgeMs) : 0;
+        tokens.set(token, { url: c.url, headers: c.headers, tls12: a.tls12 === true, created: now - age, lastUsed: now, relays: new Set(), requests: 0, bytes: 0 });
+        emitState();
+        return token;
+    }
+
+    /**
+     * @param {{url:string, headers?:Object<string,string>, name?:string, token?:string, ageMs?:number, tls12?:boolean}} a
+     *        token/ageMs: a token the relay host already gave out (a restarted relay takes its tokens back)
+     * @returns {Promise<{token:string, url:string}>}
+     */
+    function register(a) {
+        let c;
+        try { c = checked(a); } catch (e) { return Promise.reject(e); }
         return start().then(() => {
             if (closed) throw Object.assign(new Error('stream proxy closed'), { code: 'ECLOSED' });
-            while (tokens.size >= cfg.maxTokens) drop(tokens.keys().next().value, 'evicted');
-            const token = crypto.randomBytes(32).toString('hex');
-            const now = clock();
-            tokens.set(token, { url: a.url, headers: headers, created: now, lastUsed: now, relays: new Set(), requests: 0, bytes: 0 });
+            const token = addEntry(a, c);
             const name = safeName(a.name);
             return { token: token, url: 'http://' + bindHost + ':' + port + '/s/' + token + (name ? '/' + name : '') };
         });
+    }
+
+    /** Tokens of a relay that was started again, taken back before the listener opens (no 404 window).
+     *  @returns {number} how many were valid */
+    function restore(list) {
+        let n = 0;
+        (Array.isArray(list) ? list : []).forEach(a => {
+            if (!a || !a.token) return;
+            try { addEntry(a, checked(a)); n++; } catch (e) { /* skipped */ }
+        });
+        return n;
     }
 
     function reply(res, status, extra) {
@@ -222,7 +289,11 @@ function createStreamProxy(opts) {
         entry.lastUsed = clock();
         entry.requests++;
         active++;
-        let done = false, bytes = 0, status = 0, body = null;
+        emitState();
+        let done = false, bytes = 0, status = 0, body = null, tls = null;
+        // body pacing (ADR-0034): the longest wait for upstream bytes while the player was ready for them
+        // (time spent waiting for the player to drain is not counted), and when the body started
+        let firstAt = 0, lastAt = 0, drainAt = 0, maxGapMs = 0;
         function finish(result, code) {
             if (done) return;
             done = true;
@@ -232,7 +303,17 @@ function createStreamProxy(opts) {
             active--;
             const f = { method: method, status: status, result: result, bytes: bytes, ms: clock() - started };
             if (code) f.code = code;
+            if (tls) { f.tls = tls.protocol; f.cipher = tls.cipher; f.resumed = tls.resumed; }
+            if (bytes > 0) {
+                const bodyMs = Math.max(1, lastAt - firstAt);
+                f.maxGapMs = maxGapMs;
+                f.kbps = Math.round(bytes * 8 / bodyMs);          // bits per ms = kbit/s, over the body's time
+            }
+            lastRelay = { result: result, status: status, bytes: bytes, ms: f.ms, maxGapMs: f.maxGapMs | 0, kbps: f.kbps | 0, tls: f.tls || null, cipher: f.cipher || null, resumed: f.resumed === true, at: clock() };
+            relaysDone++;
+            emit('relay', lastRelay);
             log.info('stream proxy relay', f);
+            emitState();
         }
         // Player gone (or the token revoked): abort the upstream request.
         res.on('close', () => {
@@ -254,6 +335,7 @@ function createStreamProxy(opts) {
         };
         if (end !== null) so.end = end;
         if (opts.ca) so.ca = opts.ca;
+        if (entry.tls12 && /^https:/i.test(entry.url)) so.secureProtocol = 'TLSv1_2_method';      // setting torrserver.tls12 (ADR-0034)
         if (opts.lookup) so.lookup = opts.lookup;
         if (opts.agent) so.agent = opts.agent;
         else so.agent = /^https:/i.test(entry.url) ? agents.https : agents.http;
@@ -261,6 +343,7 @@ function createStreamProxy(opts) {
         try { p = Promise.resolve(upstream(so)); } catch (e) { p = Promise.reject(e); }
         p.then(up => {
             body = up.body;
+            if (up.tls) tls = up.tls;
             body.on('error', () => {});
             if (done || src.token.aborted) { src.cancel('late'); return; }
             status = up.status;
@@ -285,7 +368,14 @@ function createStreamProxy(opts) {
                 src.cancel('head done');
                 return;
             }
-            body.on('data', c => { bytes += c.length; });
+            body.on('data', c => {
+                const now = clock();
+                if (!firstAt) firstAt = now;
+                else { const g = now - Math.max(lastAt, drainAt); if (g > maxGapMs) maxGapMs = g; }
+                lastAt = now;
+                bytes += c.length;
+            });
+            res.on('drain', () => { drainAt = clock(); });
             body.on('error', e => {
                 // stream() unpipes before it errors: no 'end' follows; the status line is out
                 try { body.unpipe(res); } catch (x) { /* ignore */ }
@@ -307,12 +397,13 @@ function createStreamProxy(opts) {
         needsProxy: url => /^https:\/\//i.test(String(url || '')),
         start: start,
         register: register,
+        restore: restore,
         revoke: token => drop(String(token || ''), 'revoked'),
         revokeAll: () => { Array.from(tokens.keys()).forEach(t => drop(t, 'revoked')); },
         stats: () => {
             let relays = 0;
             tokens.forEach(e => { relays += e.relays.size; });
-            return { listening: !!(server && port), port: port, tokens: tokens.size, active: active, relays: relays };
+            return { listening: !!(server && port), port: port, tokens: tokens.size, active: active, relays: relays, done: relaysDone, last: lastRelay };
         },
         close: () => {
             closed = true;

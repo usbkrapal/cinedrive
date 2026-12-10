@@ -283,6 +283,10 @@ Mitigations:
 - Keep CINEDRIVE free and non-commercial; do not sell it or bundle it with hardware.
 - Do not ship an HEVC or AAC **encoder**. Decide per codec whether to include FFmpeg's software
   HEVC/AAC decoders; document the choice in the release notes.
+  **Superseded for 0.1.6 by the owner's decision in [ADR-0033](adr/0033-non-aac-sound.md):** FFmpeg's native AAC
+  encoder and the LGPL decoders for AC-3, E-AC-3, DTS (core), TrueHD, MP3, MP2, Opus, Vorbis, FLAC, AAC and PCM ship in
+  the release player, with libswresample; still no GPL, nonfree or version3 parts, no external codec library, no other
+  encoder. The patent position recorded there is the owner's (AC-3 and DTS patents expired), not legal advice.
 
 ### 3.2 SQLite
 

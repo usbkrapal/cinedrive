@@ -88,6 +88,13 @@ session tokens are lost, so the UI must ask Core for a new session). Core's `war
 `sources.find`) sends ctl `status` (1.5 s) on an open connection to refresh the capabilities. Details:
 PLAYER.md.
 
+**Non-AAC sound (0.1.6).** With `audio_transcode` in `hello.caps` the player turns AC-3, E-AC-3, DTS, TrueHD, MP3,
+MP2, Opus, Vorbis, FLAC and PCM tracks into AAC itself (PLAYER.md §4.3a); `audioCut` files are AAC-LC stereo 48 kHz
+ADTS as before. Each `info.audio[]` entry carries `playable` (copied or turned into AAC) and `transcode` (turned
+into AAC); the UI decides "playable" from `playable` when it is present, else AAC only (`audio_tracks.js`), and
+`player_schemas.js` keeps both fields. Core reads `audio_transcode` from the ctl hello for Source Selection (ADR-0033).
+`unsupported_audio_codec` remains for any other codec.
+
 **After a Core restart** an https relay token is gone. The UI opens the same release again by itself
 (`player_outage.js`, ADR-0029 «Core restart during a film»), and so does «Повторить». Only when that release is
 gone (`expired`) `screen_player.js` closes the player (saving the position) and opens Sources for the same item,
@@ -122,7 +129,8 @@ The UI also removes op 19 within one frame of the gate closing. **Unverified on 
 
 ### 2.3 Sound (`packages/platform/media_audio_bridge.js`, ADR-0004 revision 2)
 
-`audioCut` replies `{fileId, path, startMs, untilMs, dueMonoMs, posMs, bytes, final}`: a closed ADTS file that
+`audioCut` replies `{fileId, path, startMs, untilMs, dueMonoMs, posMs, bytes, tagBytes?, final}` (`tagBytes`, 0.1.6: the ID3 tag
+in front of the `bytes` of sound when the session has an `audioTag`): a closed ADTS file that
 never changes, from the film position + `aheadMs` to the newest sound read. `startMs` / `untilMs` are film
 times, `dueMonoMs` is when the film clock reaches `startMs`, `final` = it holds the film's last sound (`minMs`
 does not apply there). The client checks the shape (`bad_reply`). Errors: `bad_state` (not Playing, or detail
@@ -149,7 +157,7 @@ Same framing; `hello {proto:1, app:"cinedrive-core"}` first (else `error proto` 
 
 | Command | Args | Reply |
 |---|---|---|
-| `session.open` | `session`, `url` (the client checks http/https, the player accepts only http: Core passes its relay URL for an https TorrServer, ADR-0029; ≤ 2048, **no userinfo**), `auth? {user, password}` (HTTP Basic, in memory only), `title?` ≤ 512 UTF-8 bytes, `ttlMs?` 1000..600000 | `{expiresInMs}` |
+| `session.open` | `session`, `url` (the client checks http/https, the player accepts only http: Core passes its relay URL for an https TorrServer, ADR-0029; ≤ 2048, **no userinfo**), `auth? {user, password}` (HTTP Basic, in memory only), `title?` ≤ 512 UTF-8 bytes, `ttlMs?` 1000..600000, `audioTag?` (0.1.6, cap `audio_tag`: base64 of one ID3v2.3 tag ≤ 40960 bytes, PLAYER.md §4.3 "Car media display"; refused with `bad_request audioTag` unless it is v2.3.0 without flags, whole frames and no TPE1) | `{expiresInMs}` |
 | `session.revoke` | `session` | `{revoked}` |
 | `status` | – | `{state, sessions}` |
 

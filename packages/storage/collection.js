@@ -7,8 +7,18 @@
 //   const c = new Collection({ dir, name: 'bookmarks', schema: 1, budget: 5000,
 //                              migrations: { 2: (value, key) => newValue | null }, validate: v => bool });
 //   const info = c.open();   // {count, schema, readOnly, migratedFrom, recovered:{tornBytes, badLines, snapshot}}
-//   c.put(key, value) -> {evicted: [keys]};  c.del(key) -> bool;  c.get(key);  c.getEntry(key) -> {v, t};  c.has(key)
-//   c.list({limit, offset, order: 'recent' | 'oldest'}) -> [{k, v, t}];  c.size;  c.compact();  c.close()
+//   c.put(key, value, {durable?}) -> {evicted: [keys]};  c.del(key) -> bool;  c.get(key);  c.getEntry(key) -> {v, t};  c.has(key)
+//   c.list({limit, offset, order: 'recent' | 'oldest'}) -> [{k, v, t}];  c.size;  c.compact();  c.sync();  c.close()
+//   c.maintain() -> {synced, compacted}: fsync lazy lines and run a due compaction (call it only when no film plays)
+//
+// Durability (ADR-0034): put(k, v) writes and fsyncs before it returns. put(k, v, {durable: false})
+// writes the line into the page cache only (no fsync on the caller's thread: Core's single event loop);
+// it is on disk after the kernel's writeback (Linux default about 30 s) or after the next durable write,
+// sync() or close(), which fsync the same file. A power cut may lose the non-durable lines written
+// since then; open() drops a torn tail as before. opts.compactGate () -> bool: false defers a due
+// compaction (4 fsyncs) until a later write finds the gate open, or the log is past half of maxLogBytes,
+// or until maintain() runs while the gate is open (Core does that every few seconds once a film has ended:
+// for an https film the leave save still finds the gate closed, ADR-0034).
 //
 // Files in dir (0600; dir 0700):
 //   <name>.snap.json   {"schema":S,"collection":name,"count":n,"seq":q,"records":[{"k","v","t"}, ...]}
@@ -73,6 +83,9 @@ class Collection {
         this.compactFailures = 0;
         this.compactSkip = 0;
         this.doFsync = opts.fsync !== false;
+        this.compactGate = typeof opts.compactGate === 'function' ? opts.compactGate : null;
+        this.dirty = false;             // lines written without fsync since the last fsync of the log
+        this.stats = { lazyWrites: 0, deferredCompactions: 0 };
         this.clock = typeof opts.clock === 'function' ? opts.clock : Date.now;
         this.fs = opts.fs || realFs;
         this.log = opts.log || null;
@@ -241,11 +254,12 @@ class Collection {
         if (this.fd === null) throw err('ECLOSED', 'collection not open');
     }
 
-    _append(entries) {
+    _append(entries, lazy) {
         const buf = Buffer.from(entries.map(e => JSON.stringify(e) + '\n').join(''), 'utf8');
         try {
             A.writeAll(this.fs, this.fd, buf);
-            if (this.doFsync) this.fs.fsyncSync(this.fd);
+            if (this.doFsync && !lazy) { this.fs.fsyncSync(this.fd); this.dirty = false; }
+            else if (lazy) { this.dirty = true; this.stats.lazyWrites++; }
         } catch (e) {
             try { this.fs.ftruncateSync(this.fd, this.logSize); } catch (e2) {
                 // A partial line may still be in the file; appending after it would merge the next
@@ -260,7 +274,8 @@ class Collection {
         this.logLines += entries.length;
     }
 
-    put(k, v) {
+    /** @param {{durable?: boolean}} [opts] durable false: no fsync now (see the header) */
+    put(k, v, opts) {
         this._checkWritable();
         if (!validKey(k)) throw err('EINVAL', 'invalid key');
         let json;
@@ -280,7 +295,7 @@ class Collection {
                 ops.push({ op: 'del', k: old, t: t, n: this.seq + 1 + ops.length });
             }
         }
-        this._append(ops);
+        this._append(ops, !!opts && opts.durable === false);
         this.seq += ops.length;
         this.map.delete(k);
         this.map.set(k, { v: value, t: t, s: this.schema });
@@ -330,6 +345,11 @@ class Collection {
     // collection read-only ('log_full') instead of growing without bound.
     _maybeCompact() {
         if (this.logLines < this.compactLines && this.logSize < this.compactBytes) return;
+        if (this.compactGate && this.logSize < this.maxLogBytes / 2) {
+            let open = true;
+            try { open = this.compactGate() !== false; } catch (e) { open = true; }
+            if (!open) { this.stats.deferredCompactions++; return; }
+        }
         if (this.compactSkip > 0 && this.logSize < this.maxLogBytes) { this.compactSkip--; return; }
         try { this.compact(); } catch (e) {
             this.compactFailures++;
@@ -361,12 +381,38 @@ class Collection {
         if (this.fd !== null) {
             fs.ftruncateSync(this.fd, 0);
             if (this.doFsync) fs.fsyncSync(this.fd);
+            this.dirty = false;
         }
         this.logSize = 0;
         this.logLines = 0;
     }
 
+    /**
+     * Idle work: fsync lazy lines and run a compaction that is due (deferred by the gate). The caller
+     * calls it only while no film plays; the gate is not asked again.
+     * @returns {{synced:boolean, compacted:boolean}}
+     */
+    maintain() {
+        if (!this.opened || this.fd === null || this.readOnly) return { synced: false, compacted: false };
+        const synced = this.sync();
+        if (this.logLines < this.compactLines && this.logSize < this.compactBytes) return { synced: synced, compacted: false };
+        const gate = this.compactGate;
+        this.compactGate = null;
+        const before = this.logLines;
+        try { this._maybeCompact(); } finally { this.compactGate = gate; }
+        return { synced: synced, compacted: this.logLines < before };
+    }
+
+    /** fsync lines written with {durable: false}. @returns {boolean} true when there were some */
+    sync() {
+        if (!this.dirty || this.fd === null) return false;
+        try { if (this.doFsync) this.fs.fsyncSync(this.fd); } catch (e) { this._warn('log fsync failed', { code: e && e.code }); return false; }
+        this.dirty = false;
+        return true;
+    }
+
     close() {
+        if (this.fd !== null) this.sync();
         if (this.fd !== null) { try { this.fs.closeSync(this.fd); } catch (e) { /* ignore */ } }
         this.fd = null;
         this.opened = false;

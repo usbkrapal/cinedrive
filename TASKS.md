@@ -1,4 +1,4 @@
-# CINEDRIVE tasks (phases 1-5 and releases 0.1.0, 0.1.1, 0.1.2, 0.1.3, 0.1.5)
+# CINEDRIVE tasks (phases 1-5 and releases 0.1.0, 0.1.1, 0.1.2, 0.1.3, 0.1.5; 0.1.6 unreleased)
 
 Source of scope: [docs/ROADMAP.md](docs/ROADMAP.md). Areas (owners): **ui**, **emulator**, **player**,
 **providers**, **core**; **scaffold** for repo-wide infrastructure. Every task also meets the
@@ -7,6 +7,72 @@ SPDX, notices). `[desk]` = laptop/Docker only; `[car]` = needs the car and a hum
 
 Status markers: `[ ]` open, `[~]` in progress, `[x]` done (desk acceptance met; evidence noted). `[x]`
 never means anything was checked on the car.
+
+## 0.1.6 (unreleased) [desk], then [car]
+
+Branches https016, jpeg016, cluster016 and codec016 are merged into one tree; their task ids repeated and are renumbered here.
+
+### https film without stops (ADR-0034)
+
+- [x] **REL-41 Periodic progress saves without fsync, compactions wait while playing** (ui + core + storage): API 1.4
+  `durable`. *Evidence:* `durable.test.js`, `progress_durable.test.js`. Desk only.
+- [x] **REL-42 The https relay in its own Node process** (core): `relay_host.js`, `relay_main.js`, restart on the same
+  port, fallback in Core. *Evidence:* `relay_host.test.js`, STATUS "0.1.6". Desk only.
+- [x] **REL-43 Loop-stall, slow-save and TLS diagnostics** (core + ui): `diag.status.relay`, report `status.relay`,
+  Diagnostics line. *Evidence:* `relay_diag.test.js`, `relay_diag_ui.test.js`. Desk only.
+- [x] **REL-44 Setting «TLS 1.2 для TorrServer»** (core + ui). *Evidence:* `tls12.test.js`, `tls12_setting.test.js`.
+- [x] **REL-45 Desk proof with slowed fsync** (tests/e2e/real_chain cases `stutter-*`, `relay-restart`). *Evidence:* STATUS "0.1.6".
+
+### Progressive JPEG pictures
+
+- [x] **REL-46 Progressive JPEG pictures** (core + ui): progressive decode in `jpeg_decoder.js`, the next smaller TMDB
+  size once for an unusable size, placeholder without retries for unusable pictures, growing UI retry pause.
+  *Evidence:* STATUS "0.1.6". Desk only.
+- [ ] **REL-47 Car check of pictures** (human) [car]: posters, backdrops and cast photos on Home, details and a
+  person; no `picture not usable` lines for progressive JPEG in Core's log; the film does not stutter while a screen
+  full of pictures loads.
+
+### Title and poster on the car's media display (experimental, off by default)
+
+- [x] **REL-48 ID3 tag with title and poster in front of the sound files** (core + ui + player): setting `player.carInfo`,
+  `packages/core/car_media_tag.js`, `session.open audioTag` (cap `audio_tag`), `native/player/src/id3tag.[ch]`, PLAYER.md
+  §4.3 "Car media display". *Evidence:* STATUS "0.1.6". Desk only.
+- [ ] **REL-49 Car check of the media display** (human) [car]: CAR_TEST_PLAN section K; what the car's bar shows with the
+  tag on, and whether the file bar still freezes the film or not.
+
+### «Звук AC3, E-AC3, DTS» (ADR-0033)
+
+- [x] **REL-50 Non-AAC sound turned into AAC in the player** (player): decoders, downmix, FFmpeg's AAC encoder,
+  libswresample in the LGPL release FFmpeg, exact component audit; ADR-0004 revision 3, PLAYER.md §4.3a.
+  *Evidence:* STATUS "0.1.6". Desk only.
+- [x] **REL-51 App, Core and docs for it** (ui + core + selection): `info.audio[].playable` in the audio list and
+  «Язык озвучки», cap `audio_transcode` in Core, Source Selection ranks AC-3/E-AC-3/DTS/TrueHD releases as playable,
+  sound badges, a refused codec named in the error, FAKE player/Core and simulator film; ADR-0033, CHANGELOG 0.1.6.
+  *Evidence:* STATUS "0.1.6". Desk only.
+
+### Integration and car test of 0.1.6
+
+- [x] **REL-52 Integration, version 0.1.6** (release): `package.json`, `app.json`, `mgu-repo.json`, Core's default and the
+  app version at 0.1.6; CORE_API 1.4 stays additive. *Evidence:* STATUS "0.1.6". Desk only.
+- [ ] **REL-53 Tag and publish 0.1.6** (owner/lead): move `BUILD_FLOOR` to the release date (REL-13), the release player
+  build, `cinedrive` and `cinedrive-d` together.
+- [ ] **REL-54 Car test of 0.1.6** (human) [car]: the https film for 10 minutes (first check of CAR_TEST_PLAN), the four
+  sound checks (AC3 5.1 Russian, DTS, sync, CPU and heat; sections Z0-Z4), pictures (REL-47), section K (REL-49), then a
+  manual report.
+- [ ] **REL-55 Open after 0.1.6** (player + ui): the CPU of the sound thread on the Apollo Lake (no figure from the
+  car; `status.transcode` is not in the error report); a real DTS-HD stream; a 6-channel track without a layout is
+  taken as 5.1; the `fast` AAC coder if the car's CPU is short.
+
+## 0.1.7 (planned) [desk], then [car]
+
+- [ ] **REL-56 Sound clock: late getter answers and event age** (ui): `play/late-ticks` (the 2 s stall watchdog fires while a
+  getter answer is on its way, 4 false stalls in 20 s end the recovery) and `play/events` (an event value is up to 250 ms old in
+  the FAKE car, treated as fresh). A fix that waits for an answer on its way and uses events as a lower limit passed the rig 4 of 4
+  but raised getter calls to about 7 per second in some cases; it needs a car report first (does the real car send events at
+  what age, how late are its answers). Present since 0.1.5. *Evidence:* STATUS "Audio rig, 0.1.6". Desk, then [car].
+- [ ] **REL-57 e2e assertion «the player takes the clock»** (ui): the bridge sends no clock tick when the sound is already inside
+  the player's dead band (|sync| about 150 ms), so the AC-3 5.1 fixture failed in 1 of 3 runs. Make the assertion accept that
+  case. Test only. *Evidence:* STATUS "Release test results". Desk.
 
 ## Release 0.1.5: 0.1.4's content, dubbing, «Фильтр», rows of 50, TMDB hosts and DNS [desk], then [car]
 

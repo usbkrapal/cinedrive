@@ -441,7 +441,7 @@ describe('core: service over core.sock', () => {
         assert.strictEqual(h.ok, true);
         assert.strictEqual(h.version, '0.1.0-test');
         assert.strictEqual(h.proto, 1);
-        assert.strictEqual(h.api, '1.3.0');
+        assert.strictEqual(h.api, '1.4.0');
         assert.strictEqual(h.platform, 'emu');
         assert.strictEqual(h.net.tmdb, 'unknown');
         assert.strictEqual(h.net.cached, false);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 'use strict';
 // image.get (docs/CORE_API.md §5, ARCHITECTURE §6.4, ADR-0025): fetch a TMDB image, decode
-// (JPEG baseline / PNG, pure JS, size-capped), scale, premultiply, write <imgDir>/<key>.rgba.
+// (JPEG baseline and progressive / PNG, pure JS, size-capped), scale, premultiply, write <imgDir>/<key>.rgba.
 //
 //   const svc = createImageService({ store, http, log });
 //   await svc.get({path, size, w?, h?, fit}, signal) -> {key, file, w, h, stride, bytes, format, premultiplied}
@@ -15,12 +15,18 @@
 //   aborted too.
 // - At most `maxDecodes` (1) decodes at a time. Every CPU-heavy step yields to the event loop about
 //   every 8 ms: JPEG decode, PNG unfilter + RGBA conversion, premultiply and resize (slice_runner.js).
-//   Size caps: ≤ 8192 px per side; JPEG ≤ 9 Mpx, PNG ≤ 4 Mpx (maxPngPixels).
+//   Size caps: ≤ 8192 px per side; JPEG ≤ 9 Mpx (progressive ≤ 4 Mpx), PNG ≤ 4 Mpx (maxPngPixels).
 // - Errors (ipc codes): not_found (404 / bad path), tls, dns, unreachable, timeout, canceled, upstream (other
-//   statuses, not an image, progressive JPEG or other unsupported format, too big).
-// - A picture in a format we cannot decode (progressive JPEG, too many pixels) is remembered for
-//   BAD_MS, so the UI's retry every 15 s does not download it again. Measured 2026-12-06 from a desk:
-//   image.tmdb.org serves some sizes of some pictures (often cast photos) as progressive JPEG.
+//   statuses, not an image, unsupported format, too big).
+// - Progressive JPEG decodes since 0.1.6. Measured 2026-12-06 and 2026-12-09 from a desk: image.tmdb.org
+//   serves some sizes of some pictures as progressive JPEG and other sizes of the same picture as
+//   baseline, with no fixed rule per size.
+// - A size that cannot be used (a format we cannot decode, too many pixels, a body over 2 MiB, an HTTP
+//   4xx other than 404/408/429) is tried once more at the next smaller TMDB size (SIZE_LADDER): TMDB
+//   encodes each size on its own. The picture keeps the key of the asked size; the size that worked is
+//   remembered for the next time the file is evicted. When the smaller size fails too, the picture is
+//   remembered for BAD_MS, so the UI's retries do not download it again (the reply's detail says
+//   `unsupported image format` / `image too large` / `image refused`; the UI then shows its placeholder).
 // - The reason behind `upstream` is logged (WARN, the same reason at most once a minute).
 // Logs: host only, never the path's query (there is none) or headers.
 
@@ -35,6 +41,11 @@ const { onlyHost, IMAGE_HOST, OFFICIAL_IMAGE_BASE } = require('../providers/tmdb
 const logSilent = require('../log/log').silent;
 
 const BAD_MS = 3600000, BAD_MAX = 500, NOTE_MS = 60000;
+// TMDB sizes, smallest first (core_api IMAGE_SIZES); the fallback is the next smaller one
+const SIZE_LADDER = ['w92', 'w154', 'w185', 'w300', 'w342', 'w500', 'w780', 'w1280', 'original'];
+function smallerSize(size) { const i = SIZE_LADDER.indexOf(size); return i > 0 ? SIZE_LADDER[i - 1] : null; }
+/** An upstream error that belongs to this size of the picture (another size may work). */
+function sizeFault(e, what) { e.sizeFault = what; return e; }
 const PATH_RE = /^\/[A-Za-z0-9._-]{1,200}$/;
 
 /** File key of a request. The image base is part of it: pictures an older version fetched from a
@@ -55,6 +66,12 @@ function createImageService(opts) {
     const pngCaps = { maxSide: decodeCaps.maxSide, maxPixels: Math.min(decodeCaps.maxPixels, opts.maxPngPixels || PNG_MAX_PIXELS) };
     const inflight = new Map();         // key -> {p, waiters, cancel}
     const bad = new Map();              // key -> {what, at}: undecodable pictures, oldest first
+    const sizeFor = new Map();          // key -> the smaller size that worked (bounded like `bad`)
+    function bounded(map, key, value) {
+        map.delete(key);
+        if (map.size >= BAD_MAX) map.delete(map.keys().next().value);
+        map.set(key, value);
+    }
     const noted = new Map();            // reason -> time of its last log line
     const clock = typeof opts.clock === 'function' ? opts.clock : Date.now;
     /** @param {string} why a fixed text, a status or a decoder message (no path, no URL) */
@@ -65,7 +82,7 @@ function createImageService(opts) {
         noted.set(why, now);
         log.warn('picture not usable', { why: why });
     }
-    const stats = { fetched: 0, decoded: 0, failed: 0, aborted: 0, busy: 0 };
+    const stats = { fetched: 0, decoded: 0, failed: 0, aborted: 0, busy: 0, smaller: 0 };
 
     /** Counting semaphore whose waiters leave the queue when their token aborts. */
     function semaphore(max) {
@@ -88,8 +105,8 @@ function createImageService(opts) {
     }
     const decodes = semaphore(maxDecodes), fetches = semaphore(maxFetches);
 
-    async function fetchImage(a, signal) {
-        const url = OFFICIAL_IMAGE_BASE + '/' + a.size + a.path;
+    async function fetchImage(a, size, signal) {
+        const url = OFFICIAL_IMAGE_BASE + '/' + size + a.path;
         let res;
         try {
             res = await http.request({ method: 'GET', url: url, headers: { Accept: 'image/jpeg, image/png', 'User-Agent': 'CINEDRIVE' }, timeoutMs: timeoutMs, maxBytes: maxInput, signal: signal });
@@ -98,7 +115,7 @@ function createImageService(opts) {
             if (code === 'ECANCELED') throw ipcError('canceled');
             if (code === 'ETIMEDOUT') throw ipcError('timeout', 'images');
             if (code === 'ETOOBIG') note('larger than 2 MiB');
-            if (code === 'ETOOBIG') throw ipcError('upstream', 'image larger than 2 MiB');
+            if (code === 'ETOOBIG') throw sizeFault(ipcError('upstream', 'image too large'), 'image too large');
             if (e && e.tls) throw ipcError('tls', 'images');
             // same split as core_errors.networkKind (contract 1.1): the name did not resolve -> dns
             if (code === 'ENET') throw ipcError(e.dns ? 'dns' : 'unreachable', 'images');
@@ -106,7 +123,13 @@ function createImageService(opts) {
         }
         stats.fetched++;
         if (res.status === 404) throw ipcError('not_found', 'image');
-        if (res.status !== 200) { note('HTTP ' + (res.status | 0)); throw ipcError('upstream', 'images HTTP ' + res.status); }
+        if (res.status !== 200) {
+            const st = res.status | 0;
+            note('HTTP ' + st);
+            const e = ipcError('upstream', 'images HTTP ' + st);
+            // a 4xx refuses this request (e.g. a size TMDB does not serve), asking again gets the same
+            throw st >= 400 && st < 500 && st !== 408 && st !== 429 ? sizeFault(e, 'image refused') : e;
+        }
         return Buffer.isBuffer(res.body) ? res.body : Buffer.from(res.body || '');
     }
 
@@ -120,10 +143,11 @@ function createImageService(opts) {
         throw Object.assign(new Error('not a JPEG or PNG'), { code: 'EFORMAT' });
     }
 
-    async function produce(a, key, signal) {
+    /** One picture at one TMDB size -> the stored file's meta. */
+    async function produceAt(a, size, key, signal) {
         await fetches.acquire(signal);
         let body;
-        try { body = await fetchImage(a, signal); } finally { fetches.release(); }
+        try { body = await fetchImage(a, size, signal); } finally { fetches.release(); }
         await decodes.acquire(signal);
         let img;
         try {
@@ -141,13 +165,39 @@ function createImageService(opts) {
             const what = e && /UNSUPPORTED/.test(e.code) ? 'unsupported image format' : e && /TOO_LARGE/.test(e.code) ? 'image too large' : 'bad image data';
             note(String(e && e.message || 'error').slice(0, 60));
             // the same bytes would come again; bad data may be a broken transfer and is asked again
-            if (what !== 'bad image data') {
-                bad.delete(key);
-                if (bad.size >= BAD_MAX) bad.delete(bad.keys().next().value);
-                bad.set(key, { what: what, at: clock() });
-            }
-            throw ipcError('upstream', what);
+            const err = ipcError('upstream', what);
+            throw what !== 'bad image data' ? sizeFault(err, what) : err;
         } finally { decodes.release(); }
+    }
+
+    async function produce(a, key, signal) {
+        const known = sizeFor.get(key);
+        let first = null;
+        for (let size = known || a.size; ;) {
+            try {
+                const m = await produceAt(a, size, key, signal);
+                if (size !== a.size) bounded(sizeFor, key, size);
+                return m;
+            } catch (e) {
+                if (first) {
+                    // the smaller size failed too: remembered only when that is a fault of the picture
+                    // as well (a timeout or a 404 there proves nothing; the asked size's error is told)
+                    if (e && e.sizeFault) bounded(bad, key, { what: first.sizeFault, at: clock() });
+                    throw e && (e.sizeFault || e.ipcCode !== 'canceled') ? first : e;
+                }
+                if (!(e && e.sizeFault)) throw e;
+                const alt = size === a.size ? smallerSize(size) : null;
+                if (!alt) {
+                    if (known) sizeFor.delete(key);
+                    bounded(bad, key, { what: e.sizeFault, at: clock() });
+                    throw e;
+                }
+                stats.smaller++;
+                note(e.sizeFault + ' at ' + size + ', trying ' + alt);
+                first = e;
+                size = alt;
+            }
+        }
     }
 
     function reply(m) {

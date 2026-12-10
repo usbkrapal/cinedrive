@@ -65,4 +65,27 @@ function analyse(S, marks, r) {
     return { steps: steps, failures: failures };
 }
 
-module.exports = { analyse: analyse, runs: runs };
+/**
+ * Cases stutter-* (ADR-0034): from `from` on, how the film went. Player states from the UI model: Playing
+ * vs waiting (Buffering, Reconnecting, Opening, ...); an underrun is Playing -> waiting. Also the picture
+ * that really stood still longer than 1 s (from the MGVF frames: analyse() must have run first).
+ * @returns {{playS, waitS, underruns, playRunsS: number[], waitRunsS: number[], stoodCount, stoodS, stoodMaxS}}
+ */
+function stutter(S, from) {
+    const w = S.filter(s => s.t >= from);
+    const waiting = st => !!st && st !== 'Playing' && st !== 'Paused' && st !== 'Ended' && st !== 'Idle';
+    let playMs = 0, waitMs = 0, underruns = 0, playFrom = null, waitFrom = null;
+    const plays = [], waits = [];
+    for (let i = 1; i < w.length; i++) {
+        const a = w[i - 1], b = w[i], dt = b.t - a.t;
+        if (a.state === 'Playing') playMs += dt; else if (waiting(a.state)) waitMs += dt;
+        if (b.state === 'Playing' && a.state !== 'Playing') { if (waitFrom !== null) waits.push(sec(b.t - waitFrom)); waitFrom = null; playFrom = b.t; }
+        if (a.state === 'Playing' && waiting(b.state)) { underruns++; if (playFrom !== null) plays.push(sec(b.t - playFrom)); playFrom = null; waitFrom = b.t; }
+    }
+    if (w.length && w[0].state === 'Playing' && playFrom === null && !plays.length && !underruns) playFrom = w[0].t;
+    const stood = runs(w, x => x.still > 1000, 0);
+    return { playS: sec(playMs), waitS: sec(waitMs), underruns: underruns, playRunsS: plays, waitRunsS: waits,
+        stoodCount: stood.length, stoodS: sec(stood.reduce((t, x) => t + x.to - x.from, 0)), stoodMaxS: sec(Math.max.apply(null, [0].concat(stood.map(x => x.to - x.from)))) };
+}
+
+module.exports = { analyse: analyse, runs: runs, stutter: stutter };

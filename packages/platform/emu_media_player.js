@@ -26,9 +26,11 @@ const MP_IFACE = 'de.bmw.infotainment.entertainment.mediaplayer.MediaPlayer';
 const TICK_MS = 250, IDLE_ROUTE_MS = 10000;
 const RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
 
-/** Length in ms of the complete ADTS frames in a buffer. */
+/** Length in ms of the complete ADTS frames in a buffer. An ID3v2 tag in front (title and poster for the car's media
+ *  display, player.carInfo) is skipped, as audio players do; whether BMW's MediaPlayer does is a car check. */
 function adtsMs(b) {
     let i = 0, ms = 0;
+    if (b.length >= 10 && b[0] === 0x49 && b[1] === 0x44 && b[2] === 0x33) i = 10 + ((b[6] & 127) << 21 | (b[7] & 127) << 14 | (b[8] & 127) << 7 | (b[9] & 127));
     while (i + 7 <= b.length && b[i] === 0xff && (b[i + 1] & 0xf6) === 0xf0) {
         const n = ((b[i + 3] & 3) << 11) | (b[i + 4] << 3) | (b[i + 5] >> 5), rate = RATES[(b[i + 2] >> 2) & 15];
         if (n < 7 || !rate || i + n > b.length) break;

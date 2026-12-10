@@ -74,22 +74,61 @@ sees the view with the verdict. `cancel {target}` ends the search with `sources.
    omitted → resume from saved progress. Player-ctl unreachable → `player_down`.
 8. **Torrents CINEDRIVE did not add are never dropped, removed or wiped** (ADR-0016 §2).
 9. Player caps: the `hevc` capability in the player-ctl hello feeds the Selection Engine.
+10. **https TorrServer** (ADR-0029, ADR-0034): the stream goes through the relay, which since 0.1.6 runs in its
+    own Node process (`packages/core/relay_host.js` forks `services/cinedrive-core/relay_main.js` on the first https
+    film; same node and uid, environment built from scratch, `--max-old-space-size=64`). Core keeps the registry
+    and the API; tokens and `Authorization` travel only over the fork's IPC channel. A dead process is started
+    again on the same port with the same tokens (handed back before it listens; a token revoked while it starts is
+    revoked there right after); an exit by SIGTERM or with code 0 is not a crash and is restarted only while a film
+    is relayed. After 5 deaths in 10 minutes or if it cannot start, Core relays in its own loop as in 0.1.5
+    (`diag.status.relay.mode` `core`), on the process's old port so the running film's URL still works. Setting
+    `torrserver.tls12` pins the relay's upstream to TLS 1.2. Desk A/B: `CINEDRIVE_RELAY_PROCESS=0`.
+
+### 4.1 What may block Core's loop (ADR-0034)
+
+- **Saves while playing**: `library.progress.save {durable: false}` (the UI's save every 10 s) writes the
+  timecode and history lines without fsync; pause, stop, end, leaving and Core's stop fsync. Compactions (4
+  fsyncs) wait while a film plays (30 s after a periodic save, until a durable save) or is relayed, at most until
+  the log is half of its ceiling; every 10 s, once the gate is open, Core fsyncs lazy lines and runs the deferred
+  compactions (`library.maintain()`), so after an https film they run between films, not during the next one. The
+  selection-history record (`playok`) from a periodic save is written without fsync too. Worst loss in a power
+  cut: about 40-50 s of position (writeback 30-35 s + journal commit up to 5 s + the 10 s save interval, Linux
+  defaults; the car's settings are unknown).
+- `progress.save slow` times the whole command, including the selection-history record it may write.
+- **Watch it**: `loop stall {ms, relays}` (Core, and the same from the relay process) when the 250 ms
+  monotonic timer is more than 500 ms late (one line per 10 s, `more` counts the rest), `progress.save slow
+  {ms, durable, relays}` above 200 ms, and the `stream proxy relay` line's `tls`, `cipher`, `resumed`, `maxGapMs`,
+  `kbps`. `diag.status.relay` and the report's `status.relay` carry the counters.
 
 ## 5. Images (`image.get`)
 
 - Fetch `https://image.tmdb.org/t/p/<size><path>` (path pattern checked; no key on image requests), ≤ 2 MiB,
   15 s timeout, one fetch per identical request in flight.
-- Decode with our own pure-JS decoders (`jpeg_decoder.js` baseline/extended Huffman JPEG,
-  `png_decoder.js`), caps before allocation (≤ 8192 px per side; JPEG ≤ 9 Mpx, PNG ≤ 4 Mpx), PNG
-  inflate capped while streaming (zlib bombs stop), progressive JPEG and interlaced PNG refused
-  (`upstream`).
+- Decode with our own pure-JS decoders (`jpeg_decoder.js` baseline/extended and, since 0.1.6,
+  progressive Huffman JPEG; `png_decoder.js`), caps before allocation (≤ 8192 px per side; JPEG ≤ 9 Mpx,
+  progressive JPEG ≤ 4 Mpx and ≤ 64 scans, PNG ≤ 4 Mpx), PNG inflate capped while streaming (zlib bombs
+  stop). Refused (`upstream`): arithmetic-coded, lossless, 12-bit and CMYK JPEG, interlaced PNG.
+- TMDB serves some sizes of some pictures as progressive JPEG and other sizes of the same picture as
+  baseline, with no fixed rule per size (desk probe 2026-12-09: 8 posters/backdrops × 10 sizes, every
+  size from w92 to original was progressive for some picture). So asking for "baseline sizes" cannot
+  work; the decoder handles both.
+- A size that cannot be used (unsupported format, too many pixels, body over 2 MiB, HTTP 4xx other
+  than 404/408/429) is fetched once more at the next smaller TMDB size; the result keeps the asked
+  key, and the size that worked is remembered. If that size is a fault of the picture too, the
+  picture is remembered for an hour (no download on retries) and the reply's detail is `unsupported
+  image format`, `image too large` or `image refused`; the UI then keeps its placeholder for the
+  session. Transient failures (timeouts, 5xx, `busy`) are asked again by the UI after 15 s, 30 s,
+  60 s ... at most 5 min per picture (`apps/cinedrive/picture_source.js`).
 - One decode at a time. **Every CPU-heavy step runs in ~8 ms slices** and yields to the event loop
   between them (`slice_runner.js`): JPEG decode, PNG unfilter + RGBA conversion, premultiply and
   resize. PNG memory: one inflate buffer of the declared size, unfiltered in place, plus the RGBA
   output (16-bit RGBA at the 4 Mpx cap: 32 + 16 MiB). Desk measurement (Apple Silicon, Node 23,
   `image.get` with a 1024 px result): 2000×2000 PNG 8-bit 191 ms, longest event-loop gap 12 ms,
   RSS +42 MB; 16-bit 220 ms, gap 15 ms, +74 MB; 3000×3000 JPEG 640 ms, gap 24 ms. On Apollo Lake
-  under Node 8.16.2 the totals will be longer: UNVERIFIED ON CAR.
+  under Node 8.16.2 the totals will be longer: UNVERIFIED ON CAR. Progressive JPEG (0.1.6,
+  `node --expose-gc dev/jpeg_bench.js`; numbers in STATUS.md "0.1.6"): a decode step is at most one
+  block row of one scan or about 16 K pixels of colour conversion, so a slice runs over its 8 ms by
+  at most a few ms on the desk.
 - Resize (`cover` / `contain` / `none`, ≤ 1024 px), area averaging on premultiplied RGBA.
 - Store `<imgDir>/<key>.rgba` mode 0640, emptied at start. LRU budget ¾ of `cache.maxMB`, and **on
   mgu at most 32 MiB** (`IMG_RAM_CAP_MGU`, `core_service.imageBudget`): the car's image dir
@@ -110,10 +149,8 @@ packages/selection/test/*.test.js packages/images/test/*.test.js services/cinedr
 ## 7. Known gaps (0.1.0)
 
 - `sources.mode` (selection mode) is not in contract v1: Core runs `auto` until the key exists.
-- Progressive JPEG is refused: such a picture stays a placeholder. Measured from a desk on 2026-12-06:
-  image.tmdb.org serves some pictures, mostly cast photos, as progressive JPEG in some sizes. Core
-  remembers such a picture for an hour (no new download on the UI's 15 s retry) and logs
-  `picture not usable` with the reason.
+- (Fixed in 0.1.6) Progressive JPEG was refused in 0.1.0 to 0.1.5, so such pictures stayed placeholders
+  (`picture not usable` / `JPEG: unsupported progressive JPEG` in the car's 0.1.5 log).
 - No automatic TorrServer failover to a non-primary entry during playback.
 - `settings.set` drops a stored parser/TorrServer secret when the entry's URL origin (scheme, host,
   port) changes and no new secret is sent (`settings.js` `sameOrigin`). CORE_API.md §settings still

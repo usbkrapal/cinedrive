@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: MIT -->
-# CINEDRIVE Core API (UI ↔ Core on `core.sock`), proto 1, API 1.3.0
+# CINEDRIVE Core API (UI ↔ Core on `core.sock`), proto 1, API 1.4.0
 
 The contract between the UI app and `cinedrive-core`. The **code is the normative table**:
 [`packages/core_api/schemas.js`](../packages/core_api/schemas.js) (methods, events, errors, limits),
@@ -28,7 +28,7 @@ Status (0.1.0): **implemented by the real Core** (`services/cinedrive-core` + `p
 - First message `{"cmd":"hello","proto":1,"app":"cinedrive","version":"0.1.0"}`; reply event
   `{"ev":"hello","proto":1,"version":"…","caps":[…]}`. `caps` contains the families
   `settings catalog image sources playback library diag cancel`, `api/1.0`, (since 1.1) `api/1.1` and
-  (since 1.2) `report`, `api/1.2`, (since 1.3) `api/1.3`. A command before
+  (since 1.2) `report`, `api/1.2`, (since 1.3) `api/1.3`, (since 1.4) `api/1.4`. A command before
   hello or a different `proto` → `{"ev":"error","code":"proto"}` and close (UI: "update required").
 - Request `{"id":<u32>,"cmd":"<method>", …args}`; reply `{"ev":"reply","id","ok":true,"data"}` or
   `{"ev":"reply","id","ok":false,"err","detail"?}`; events `{"ev":"<name>","seq":n, …}` (`seq`
@@ -69,6 +69,10 @@ ignores all of it (unknown events are dropped, unknown reply fields are not vali
 - Section «Фильтр» (additive): `catalog.discover` arguments `genreMatch`, `yearFrom`, `yearTo`, `minVotes`,
   `originCountry`, `releasedOnly` (§5) and the setting `catalog.filter` (§4). An older Core drops the new arguments
   (wider results) and refuses to save the setting; Store installs update both together.
+
+**1.4.0** (0.1.6, additive; ADR-0034, https film without stops): `library.progress.save` argument `durable`
+(§8), `diag.status.relay` (§9), setting `torrserver.tls12` (§4). A 1.3 Core drops `durable` (the save is
+fsynced as before) and refuses to store `torrserver.tls12`; a 1.3 UI ignores `relay`.
 
 A 1.0 UI is **not** fully compatible with a 1.1 Core: its `core_client` validates every reply
 against its own schema, whose `settings.test` status enum has no `dns`, so such a reply is rejected
@@ -155,12 +159,14 @@ values?, min?, max?, pattern?, secret?, fields?, of?}]}` for building forms;
 | `torrservers` | list ≤ 4 of `{entryId, name?, url, user?, password (secret), primary}`, `[]` | exactly one `primary` when non-empty |
 | `torrserver.saveToDb` | bool, false | |
 | `torrserver.keyedLinkConsent` | bool, false | standing consent for keyed torrent links (ADR-0016) |
+| `torrserver.tls12` | bool, false | 1.4: «TLS 1.2 для TorrServer»: the https relay offers TLS 1.2 only, from the next film (ADR-0034) |
 | `player.resume`, `player.autoNext` | bool, true | |
 | `player.seekStepS` | 5/10/15/30/60, 10 | |
 | `player.audioLang` | auto/ru/en/original/any, auto | «Язык озвучки»; auto = the interface language; `any` added in 0.1.5 without an API bump (app and Core are updated together) |
 | `player.maxResolution` | 720p/1080p/2160p, 1080p | feeds the Source Selection Engine |
 | `player.fullScreen` | bool, true | film over the whole display (ADR-0030); added without an API bump; an older Core without it = off |
 | `player.allowHevc` | bool, false | HEVC gated (ADR-0003) |
+| `player.carInfo` | bool, false | 0.1.6, experimental, not checked on a car: title, poster and «start / length» on the car's media display (PLAYER.md §4.3 "Car media display"); added without an API bump; an older Core without it = off |
 | `playback.drivingMode` | `pause`\|`audioOnly`\|`videoForPassengers`, `pause` | ADR-0020 |
 | `playback.vimConsent` | `{version, acceptedAt}` or absent | set `{version:N}` (Core stamps `acceptedAt`), `{version:0}` revokes |
 | `playback.vimArmed` | bool, false | |
@@ -232,6 +238,12 @@ JPEG/PNG (input ≤ 2 MiB), scales (`cover` = exactly `w`x`h` cropped; `contain`
 A on the car, ARCHITECTURE §6.4). `bytes == w*h*4 == stride*h`. The UI reads the file **right
 away** (Core may evict older files LRU within `cache.maxMB`) and checks the size; on ENOENT it asks
 again. `key` is stable for the same `(path, size, w, h, fit)`.
+Since 0.1.6 (no contract bump: same codes, only the detail texts are fixed): when the asked size
+cannot be used Core tries the next smaller TMDB size once and answers under the asked key; when the
+picture cannot be used at all the error is `upstream` with detail `unsupported image format`,
+`image too large` or `image refused`, and Core will not download it again for an hour. The UI treats
+these like `not_found` (placeholder, no retry); other `upstream`, `timeout` and `busy` are transient
+(docs/CORE.md §5).
 
 ## 6. Sources and the Source Selection Engine
 
@@ -263,7 +275,8 @@ dolby_vision is_3d aac_ok audio_ac3 audio_eac3 audio_dts audio_truehd audio_atmo
 audio_multichannel container_unknown container_ok remux_huge size_huge size_unknown no_seeders
 low_seeders old_release season_pack episode_match episode_mismatch season_mismatch lang_match
 lang_unknown lang_other keyed_link`. Default sort: `rank` ascending (engine order). The engine itself
-(rules from ADR-0003 HEVC gate, ADR-0004 AAC-only car audio, PLAYER.md SW decode ≤ 1080p,
+(rules from ADR-0003 HEVC gate, ADR-0004 AAC files to the car with ADR-0033 non-AAC sound turned into AAC by the
+player: `audio_ac3` … then come as `info` with detail `transcode`, PLAYER.md SW decode ≤ 1080p,
 `player.maxResolution`, `player.allowHevc`) is Core/provider work; `dev/fake_core/fixture_sources.js`
 has an illustrative version. Verdicts are predictions from release titles, **unverified on car**.
 
@@ -283,6 +296,8 @@ has an illustrative version. Verdicts are predictions from release titles, **unv
      (API_COMPATIBILITY §8 decision 2) and sent `session.open {session, url, auth?, title, ttlMs}`
      on `player-ctl.sock` (docs/PLAYER_CLIENT.md §3). `startMs` absent in the request = stored
      progress when `player.resume` and not watched, else 0.
+   - 0.1.6, additive: `posterPath?` (a TMDB image path) is used only with `player.carInfo` on: Core fetches the poster
+     (w154 JPEG, w92 when that is over 32 KiB) and sends `session.open audioTag` (PLAYER_CLIENT.md §3).
    - `player_down` when player-ctl is not reachable.
    - 0.1.5, additive (no version bump), ADR-0029 «Core restart during a film»: `release {infohash (40 lowercase hex),
      title, keyed?}` names the torrent, never a link or credentials; the argument takes exactly these fields. Given back
@@ -292,8 +307,8 @@ has an illustrative version. Verdicts are predictions from release titles, **unv
      sends `release` only if a reply had it, so an older Core never sees the field.
 3. The UI sends `open {session, startMs, autoplay}` on `player.sock` within `expiresInMs` (60 s,
    one use). **The UI never sees the URL or the TorrServer credentials.**
-4. While playing, the UI saves `library.progress.save` every 10 s and on pause/stop/end
-   (ARCHITECTURE §5.3 step 5).
+4. While playing, the UI saves `library.progress.save` every 10 s with `durable: false` (1.4, ADR-0034: no fsync on
+   Core's loop) and on pause/stop/end/leave durably (ARCHITECTURE §5.3 step 5).
 
 ## 8. Library
 
@@ -302,7 +317,7 @@ has an illustrative version. Verdicts are predictions from release titles, **unv
 | `library.bookmark.add` | `item, title, posterPath?, year?` | `{key, count, evicted}`; stores ids, title, poster path, year only (TMDB cache rule) |
 | `library.bookmark.remove` | `item` | `{removed}` |
 | `library.bookmark.list` | `limit≤100, offset` | `{items:[{key, item, title, posterPath?, year?, addedAt?}], total}` newest first |
-| `library.progress.save` | `item, posMs, durationMs, title?, posterPath?, year?` | `{key, watched}`; also moves the title to the top of history; an episode saved below 30 s does not replace `last` while that one has 30 s or more |
+| `library.progress.save` | `item, posMs, durationMs, title?, posterPath?, year?, durable? (1.4, default true)` | `{key, watched}`; `durable: false` writes without fsync (lost in a power cut until the kernel writes it back, about 40-50 s with Linux defaults and the 10 s save interval, or the next durable save; ADR-0034) and keeps compactions waiting while the film plays; also moves the title to the top of history; an episode saved below 30 s does not replace `last` while that one has 30 s or more |
 | `library.progress.get` | `item` | `{key, found, posMs?, durationMs?, watched?, updatedAt?}` |
 | `library.history.list` | `limit≤100, offset` | `{items:[HistoryEntry], total}` one entry per title, newest first |
 | `library.history.remove` | `item` | `{removed}` (progress records stay) |
@@ -317,7 +332,7 @@ Changes emit `library.changed {what: bookmarks|history|progress, key?}`.
 - `diag.status` → `{ok, version, proto, api, runId? (0.1.5: one run of Core), uptimeS, platform: mgu|emu|fake, net:{state, tmdb, …1.1 fields below},
   settings:{loaded, error?, tmdbKey, tmdbKeySource?: builtin|user|none, tmdbKeyError?: invalid|unreadable, parsers, torrservers}, storage:{readOnly, bookmarks, history,
   progress}, cache:{imageBytes, jsonBytes, maxBytes}, player:{ctl: connected|down|unknown},
-  reportRelay?: configured|none (1.2), reportsPending?: 0..5 (1.2)}`. No
+  reportRelay?: configured|none (1.2), reportsPending?: 0..5 (1.2), relay? (1.4, below)}`. No
   URLs or secrets. `tmdbKeySource` (ADR-0026): `builtin` = the build's key, `user` = a stored key (no
   built-in one), `none` = this build has no TMDB key. `tmdbKeyError` (only when the build's key is
   not in use): the package's key file is there but damaged (`invalid`) or cannot be read
@@ -332,6 +347,11 @@ Changes emit `library.changed {what: bookmarks|history|progress, key?}`.
   clock, ISO), `clockBehind` (before the build date), `buildFloor` (`YYYY-MM-DD`).
   1.3: `tmdbDns?` as `settings.test.dns` (§4).
   `diag.status.runtime {node, openssl}`: `process.version`, `process.versions.openssl` of Core.
+- 1.4 `diag.status.relay` (ADR-0034; codes, counts, timings only): `{mode: child|core, why?: start_failed|
+  restart_failed|crashes|off, restarts, relays (open now), rssMB? (the relay process), tls12 (the setting),
+  last? {result, status, bytes, ms, maxGapMs, kbps, tls?, cipher?, resumed, agoS} (the last finished relay),
+  loop {count, maxMs, lastMs?, lastAgoS?} (Core's 'loop stall' > 500 ms), relayLoop {…} (the relay process's),
+  slowSaves {count, maxMs} (progress saves > 200 ms)}`. The report carries the same as `status.relay`.
 - 1.1 `diag.net {target: tmdb}` → `{target, dns:{ok, ms, source: lease|system|quad9_doh|quad9_plain|literal, addresses,
   cause?, quad9Cause?}, https:{ok, ms, status?, cause?, tls?}, clockSuspect?}`: resolves the TMDB API host the
   way every request does and makes one HTTPS `GET /configuration` **without the key**; any HTTP

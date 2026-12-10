@@ -10,7 +10,8 @@
 //      errors, the driving message), progress with times, seeking (player_seek.js), play/pause,
 //      audio list (player_tracks.js; another track re-opens the file through a fresh session), subtitles (only when the
 //      player reports any), next episode. Without a picture (audio only while moving, or not yet armed): the podcast view.
-//   4. Progress: library.progress.save every 10 s while playing and on pause, stop, end and leaving.
+//   4. Progress: library.progress.save every 10 s while playing ({durable: false}, ADR-0034) and on pause,
+//      stop, end and leaving (durable).
 //   5. Car audio: bindAudioToPlayer plays finished cuts of the film's sound on the car's MediaPlayer (ADR-0004).
 //      The picture never waits for it: trouble is one line («Восстанавливаем звук…», «Без звука: …»), shown when
 //      no error, wait or driving text is. Its facts stay in app.soundStats for a report.
@@ -393,6 +394,8 @@ function playerScreen(app, args) {
         if (!force && m.posMs === m.lastSavedPos) return;
         m.lastSaveAt = app.now(); m.lastSavedPos = m.posMs;
         const a = { item: args.item, posMs: Math.max(0, Math.min(m.posMs, m.durationMs)), durationMs: m.durationMs, title: args.title };
+        // ADR-0034: the periodic save while playing is not fsynced on Core's loop; pause, stop, end, leave are
+        if (!force) a.durable = false;
         if (args.posterPath) a.posterPath = args.posterPath;
         if (args.year) a.year = args.year;
         app.call('library.progress.save', a).catch(e => app.log.warn('progress.save: ' + (e && e.code)));
@@ -452,6 +455,7 @@ function playerScreen(app, args) {
     function prepareArgs() {
         const a = { sourceId: args.sourceId, item: args.item, title: args.title, startMs: Math.round(m.posMs), consentKeyedLink: args.consent === true };
         if (args.file && args.file.fileIndex) { a.fileIndex = args.file.fileIndex; if (m.release) a.release = m.release; }
+        if (args.posterPath) a.posterPath = args.posterPath;
         return a;
     }
     function prepared(r) { if (r.release) m.release = r.release; m.relayRun = r.relayRun; outage.reset(); }
@@ -618,10 +622,17 @@ function playerScreen(app, args) {
         playerOsd.updateProgress(app, m);
         app.host.invalidate();
     }
+    /** The sound the player refused, by name («WMA»): its error's detail ("wmav2"), else the track it took; ''
+     *  when unknown or when the detail names a fault of a codec it knows ("ac3 decoder_init", "aac aac_config_bad"). */
+    function refusedCodec() {
+        const d = String(m.error.detail || ''), tr = tracks().filter(x => x.selected)[0];
+        return /^[a-z0-9_]{2,24}$/.test(d) ? T.codecName({ codec: d }) : !d && tr && tr.codec ? T.codecName(tr) : '';
+    }
     function statusText() {
         const d = decision();
         if (m.error && !m.reopening) {
-            const code = m.error.code;
+            const code = m.error.code, codec = code === 'unsupported_audio_codec' ? refusedCodec() : '';
+            if (codec) return app.t('player.error', { msg: app.t('player.errorCode.unsupported_audio_codec.named', { codec: codec }) });
             const named = app.t('player.errorCode.' + code);
             const msg = named !== 'player.errorCode.' + code ? named : kit.errorText(app, { code: code });
             return app.t('player.error', { msg: msg });

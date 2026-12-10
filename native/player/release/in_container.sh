@@ -23,8 +23,8 @@ LOADER=/lib/ld-linux-x86-64.so.2
 CFLAGS="-std=c11 -D_GNU_SOURCE -O2 -g -fPIE -Wall -Wextra -Wno-unused-parameter -Wformat=2 -Wshadow -Werror \
 -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fdebug-prefix-map=/src=. -Isrc -Ithird_party/mfx -I$FF/include"
 LDFLAGS="-pie -Wl,-z,relro,-z,now -Wl,-z,noexecstack -Wl,--as-needed -Wl,--build-id=sha1 -Wl,--dynamic-linker=$LOADER"
-LIBS="$FF/lib/libavformat.a $FF/lib/libavcodec.a $FF/lib/libswscale.a $FF/lib/libavutil.a -lm -lpthread -ldl"
-SRCS="state json adts mgvf http dns source log tracks vdec msdk player main"
+LIBS="$FF/lib/libavformat.a $FF/lib/libavcodec.a $FF/lib/libswresample.a $FF/lib/libswscale.a $FF/lib/libavutil.a -lm -lpthread -ldl"
+SRCS="state json adts mgvf http dns source log tracks id3tag vdec msdk atrans player main"
 
 echo "== toolchain"; cat /etc/cinedrive-release.versions
 echo "== compile"
@@ -39,18 +39,24 @@ echo "== link"
 $CC $LDFLAGS -o obj/cinedrive-playerd obj/*.o $LIBS
 
 echo "== unit tests (gcc 7.5 / glibc 2.27)"
-for t in state json adts tracks mgvf http_url dns net_timeouts; do
+for t in state json adts tracks id3tag mgvf http_url dns net_timeouts; do
     # shellcheck disable=SC2086
-    $CC $CFLAGS -o "obj/test_$t" "test/test_$t.c" obj/state.o obj/json.o obj/adts.o obj/mgvf.o obj/http.o obj/dns.o obj/source.o obj/log.o obj/tracks.o -lm -lpthread
+    $CC $CFLAGS -o "obj/test_$t" "test/test_$t.c" obj/state.o obj/json.o obj/adts.o obj/mgvf.o obj/http.o obj/dns.o obj/source.o obj/log.o obj/tracks.o obj/id3tag.o -lm -lpthread
     "obj/test_$t"
 done
+# the audio transcoder against the release FFmpeg itself (PCM in, AAC out, decoded again by the AAC decoder)
+# shellcheck disable=SC2086
+$CC $CFLAGS -o obj/test_atrans test/test_atrans.c obj/atrans.o obj/adts.o $LIBS
+obj/test_atrans
 
 echo "== audit (unstripped)"
-sh release/audit_elf.sh obj/cinedrive-playerd "$FF/config.h" | tee "$OUT/audit.txt"
-for s in ff_h264_decoder ff_hevc_decoder ff_matroska_demuxer ff_mov_demuxer ff_mpegts_demuxer ff_h264_mp4toannexb_bsf; do
-    readelf -s -W obj/cinedrive-playerd | grep -q " $s\$" || { echo "missing $s" | tee -a "$OUT/audit.txt"; exit 1; }
-done
-echo "audit ok:   allow-listed FFmpeg components present" | tee -a "$OUT/audit.txt"
+# (not `| tee`: the pipeline's status would be tee's and a failed audit would pass)
+arc=0
+sh release/audit_elf.sh obj/cinedrive-playerd "$FF/config.h" > "$OUT/audit.txt" || arc=$?
+cat "$OUT/audit.txt"
+[ "$arc" -eq 0 ] || { echo "audit failed"; exit 1; }
+echo "== audit catches extra components (negative test)"
+sh release/test_audit.sh obj/cinedrive-playerd "$FF/config.h" obj/test_audit
 
 echo "== package"
 objcopy --only-keep-debug obj/cinedrive-playerd "$OUT/cinedrive-playerd-x86_64.debug"
