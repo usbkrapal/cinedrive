@@ -21,7 +21,7 @@ function libraryScreen(app) {
 
     function open(entry) { app.open('details', { tmdbType: entry.item.tmdbType, tmdbId: entry.item.tmdbId, card: { title: entry.title } }); }
     function remove(entry) {
-        app.call('library.history.remove', { item: { tmdbType: entry.item.tmdbType, tmdbId: entry.item.tmdbId } }).then(() => load('history'), e => app.toast(kit.errorText(app, e)));
+        app.call('library.history.remove', { item: { tmdbType: entry.item.tmdbType, tmdbId: entry.item.tmdbId } }).then(() => load('history'), e => kit.toastError(app, e, 'library.history.remove'));
     }
 
     scr.build = function (ctx) {
@@ -35,7 +35,7 @@ function libraryScreen(app) {
         pg.add(tabs);
         const slot = m.slots[m.tab];
         if (slot.status === 'idle' || (slot.status === 'loading' && !slot.data)) pg.add(kit.cardRow(ctx, 'lib:loading', app.t('common.loading'), { status: 'loading' }, null, {}));
-        else if (slot.status === 'error') pg.add(kit.messageBox(ctx, 'lib:msg', app.t('home.rowError'), kit.errorText(app, slot.error), [{ key: 'lib:retry', label: app.t('common.retry'), onPress: () => load(m.tab) }]));
+        else if (slot.status === 'error') pg.add(kit.errorBox(ctx, 'lib:msg', app.t('home.rowError'), slot.error, [{ key: 'lib:retry', label: app.t('common.retry'), onPress: () => load(m.tab) }], null, { op: 'library.' + m.tab }));
         else {
             const items = slot.data.items || [];
             if (!items.length) pg.add(kit.para(ctx, 'lib:empty', app.t('library.empty.' + m.tab)));

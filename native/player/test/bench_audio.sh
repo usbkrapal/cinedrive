@@ -2,14 +2,17 @@
 # SPDX-License-Identifier: MIT
 # CPU and memory of the audio transcoder (docs/PLAYER.md §4.3a), inside the dev image only:
 #   CD_PLAYER_BENCH=1 sh native/player/test/run_docker.sh
+#   sh bench_audio.sh ATRANS_TOOL DIR --pcm   (0.1.7: the PCM mode, decode + downmix + resample, no encoder)
 # Makes 10-minute FIXTURE tracks (pink noise in every channel; then quiet and silent AC-3, E-AC-3 and DTS,
 # which cost the AAC encoder more after the AC-3 decoders' dither) with the
 # test image's encoders and turns each into AAC with build/atrans_tool on one thread: cpuMs is that
 # thread's CPU time (CLOCK_THREAD_CPUTIME_ID) for decode + downmix + resample + encode, scaled to one hour
 # of film; rssKb the tool's peak RSS. Desk numbers (linux/amd64 in Docker), not the car's.
 set -eu
-TOOL=${1:?usage: bench_audio.sh ATRANS_TOOL DIR}
-DIR=${2:?usage: bench_audio.sh ATRANS_TOOL DIR}
+TOOL=${1:?usage: bench_audio.sh ATRANS_TOOL DIR [--pcm]}
+DIR=${2:?usage: bench_audio.sh ATRANS_TOOL DIR [--pcm]}
+MODE=""
+[ "${3:-}" = "--pcm" ] && MODE="-p"
 SECS=${CD_BENCH_SECS:-600}
 mkdir -p "$DIR"
 FF="ffmpeg -hide_banner -loglevel error -y"
@@ -19,9 +22,10 @@ bench() { # NAME ENCODER-ARGS...
     F="$DIR/fixture_bench_$1.mka"; shift
     [ -f "$F" ] || $FF -filter_complex "$BED" "$@" "$F"
     printf '%s ' "$(basename "$F")"
-    "$TOOL" "$F"
+    # shellcheck disable=SC2086
+    "$TOOL" "$F" $MODE
 }
-echo "== audio transcoder: ${SECS} s of 5.1 pink noise per codec, one thread ($(nproc) CPUs in the container)"
+echo "== audio transcoder${MODE:+ (PCM mode)}: ${SECS} s of 5.1 pink noise per codec, one thread ($(nproc) CPUs in the container)"
 grep -m1 'model name' /proc/cpuinfo || true
 bench ac3_448k -c:a ac3 -b:a 448k
 bench eac3_640k -c:a eac3 -b:a 640k

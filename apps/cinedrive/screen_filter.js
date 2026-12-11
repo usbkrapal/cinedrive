@@ -36,7 +36,7 @@ function filterScreen(app) {
     /* ---------- results: up to 50 posters in the background, then «Показать ещё» (card_pager.js), as in Browse ---------- */
     // setFilter() and load() clear the pager: until the answer for the new choices is there no page is asked, and a page
     // of the old ones that is still on its way is dropped. m.items (on screen) keeps the old posters meanwhile.
-    const pager = P.createPager({ app: app, maxPages: kit.MAX_GRID_PAGES, fetch: page => discover(page), changed: grown, failed: e => { app.toast(kit.errorText(app, e)); U.refreshSoon(app, scr); } });
+    const pager = P.createPager({ app: app, maxPages: kit.MAX_GRID_PAGES, fetch: page => discover(page), changed: grown, failed: e => { kit.toastError(app, e, 'catalog.discover'); U.refreshSoon(app, scr); } });
     const discover = page => app.call('catalog.discover', F.discoverArgs(m.f, page, genres(), thisYear()));
     function sync() { m.items = pager.items; m.page = pager.page; m.totalPages = pager.totalPages; }
     function loadFirst() {
@@ -279,7 +279,7 @@ function filterScreen(app) {
     function results(ctx, pg) {
         const t = ctx.theme, size = cardSize(ctx);
         if (m.status === 'loading' || m.status === 'idle') pg.add(kit.cardRow(ctx, 'flt:loading', app.t('common.loading'), { status: 'loading' }, null, { size: size }));
-        else if (m.status === 'error') pg.add(kit.messageBox(ctx, 'flt:msg', app.t('home.rowError'), kit.errorText(app, m.error), [{ key: 'flt:retry', label: app.t('common.retry'), onPress: guard(load) }]));
+        else if (m.status === 'error') pg.add(kit.errorBox(ctx, 'flt:msg', app.t('home.rowError'), m.error, [{ key: 'flt:retry', label: app.t('common.retry'), onPress: guard(load) }], null, { op: 'catalog.discover' }));
         else if (!m.items.length) {
             const ways = F.loosen(m.f).slice(0, 4);
             pg.add(kit.messageBox(ctx, 'flt:empty', app.t('browse.empty'), ways.length ? app.t('filter.loosen') : '', ways.map(w => ({ key: 'flt:loosen:' + w.id, label: app.t('filter.loosen.' + w.id), onPress: guard(() => change(w.patch)) }))));

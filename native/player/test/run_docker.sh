@@ -8,6 +8,7 @@
 #   CD_PLAYER_PLAY_S=1200 sh native/player/test/run_docker.sh -k transcode_real_time   # 20 min of real-time play
 #   CD_PLAYER_BENCH=1 sh native/player/test/run_docker.sh   # audio transcoder CPU/RSS measurement only (test/bench_audio.sh;
 #                                                            CD_BENCH_SECS=120 for shorter tracks, default 600)
+#   CD_PLAYER_BENCH=pcm sh native/player/test/run_docker.sh   # the same for the 0.1.7 PCM mode (no encoder)
 #
 # The source is copied into a throwaway container with `docker cp` (no bind mounts: they do not work
 # with every Docker VM). Test clips are generated inside the container with ffmpeg (synthetic

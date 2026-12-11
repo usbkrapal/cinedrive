@@ -4,7 +4,7 @@
 // runtime/check.js (MIT, ours). Waits up to 20 s for a fresh status file of this version with the
 // supervisor running, Core running and core.sock owned C:A 0660. The player is reported, not
 // required: until the player supports sessions (PLAYER_CLIENT.md) it may be in backoff, and
-// browsing still works.
+// browsing still works. The player's audio group (status.json `audio`) is shown, never required.
 //
 // It passes with a note, without waiting, in two cases where the service cannot be serving yet and
 // that is expected (mgu-lampa runtime/check.js passed the first one too):
@@ -45,6 +45,27 @@ function inspect(options) {
     return '';
 }
 
+/**
+ * One informational line about the player's audio group from status.json `audio` (setup.js
+ * audioIdentity), or '' when the status has none. Never a failure: without the group films play
+ * silent and the screen names the reason (plan 0.1.7 §4.1). options: {id, fs, map}
+ */
+function audioNote(options) {
+    const io = options.fs || fs, id = options.id || identity(), map = options.map || (p => p);
+    let a;
+    try {
+        const st = io.lstatSync(map(id.statusFile));
+        if (!st.isFile() || st.size > 16384) return '';
+        a = JSON.parse(io.readFileSync(map(id.statusFile), 'utf8')).audio;
+    } catch (e) { return ''; }
+    if (!a || typeof a !== 'object') return '';
+    const group = /^[a-z_][a-z0-9_-]{0,31}$/.test(a.group) ? a.group : 'audio';
+    const plugin = a.smartxPlugin === true ? '' : '; SmartX ALSA plugin not found';
+    if (Number.isInteger(a.gid) && a.gid > 0) return 'cinedrive-d: film sound group ' + group + ' gid ' + a.gid + plugin;
+    const reason = typeof a.reason === 'string' ? a.reason.replace(/[^a-z_]/g, '').slice(0, 32) : 'unknown';
+    return 'cinedrive-d: warning: no usable ' + group + ' group (' + reason + '): films will play without sound' + plugin;
+}
+
 /** true / false when uids.txt could be read, null when it could not (then the status decides). */
 function appRegistered(options) {
     if (options.appRegistered) return options.appRegistered();
@@ -69,7 +90,7 @@ async function waitReady(options) {
     }
 }
 
-module.exports = { inspect, waitReady, appRegistered };
+module.exports = { inspect, waitReady, appRegistered, audioNote };
 if (require.main === module) {
     (async () => {
         if (process.getuid() !== 0) throw new Error('Root check required');
@@ -79,5 +100,7 @@ if (require.main === module) {
         console.log(r.ready ? 'cinedrive-d: Core is serving core.sock'
             : r.waitingForReboot ? 'cinedrive-d: the service starts after the head-unit restart required by recmgr'
                 : 'cinedrive-d: waiting for the CINEDRIVE app to be installed');
+        const note = r.ready ? audioNote({}) : '';
+        if (note) console.log(note);
     })().catch(e => { console.error(e.message); process.exitCode = 1; });
 }

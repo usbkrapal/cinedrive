@@ -6,7 +6,11 @@
 #
 # 1. native files (Ubuntu 18.04 builder), 2. a dry-run tool package (release/build.py), 3. a fresh
 # node:8.16.2-slim container (linux/amd64) running native/launcher/test/container_test.js as root,
-# 4. peer_uid.node load check on node:8.9.4-slim. Nothing here talks to a head unit.
+# 4. peer_uid.node load check on node:8.9.4-slim, 5. the launcher's exact argv starts the REAL
+# release player (real_player_test.sh, ubuntu:18.04) when one is given:
+#      CINEDRIVE_PLAYER_BIN=<release cinedrive-playerd>   (default: build/player/cinedrive-playerd if present)
+#      CINEDRIVE_REQUIRE_REAL_PLAYER=1                     fail instead of skipping without one (release)
+# Nothing here talks to a head unit.
 set -eu
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 PLATFORM=linux/amd64
@@ -43,4 +47,27 @@ set +e
 docker start -a "$CID"
 STATUS894=$?
 set -e
-[ "$STATUS" -eq 0 ] && [ "$STATUS894" -eq 0 ]
+docker rm -f "$CID" >/dev/null 2>&1 || true
+CID=""
+
+# Case 7 of the group rule: the real player accepts the launcher's argv (incl. --smartx-gid).
+PLAYER_BIN=${CINEDRIVE_PLAYER_BIN:-}
+if [ -z "$PLAYER_BIN" ] && [ -f "$ROOT/build/player/cinedrive-playerd" ]; then PLAYER_BIN=$ROOT/build/player/cinedrive-playerd; fi
+STATUSREAL=0
+if [ -n "$PLAYER_BIN" ]; then
+    mkdir -p "$STAGE/real"
+    cp "$NATIVE/bin/cinedrive-launch" "$PLAYER_BIN" "$ROOT/native/launcher/test/real_player_test.sh" "$STAGE/real/"
+    [ "$(basename "$PLAYER_BIN")" = cinedrive-playerd ] || mv "$STAGE/real/$(basename "$PLAYER_BIN")" "$STAGE/real/cinedrive-playerd"
+    CID=$(docker create --platform "$PLATFORM" -w /work "${CINEDRIVE_GLIBC227_IMAGE:-ubuntu:18.04}" sh /work/real_player_test.sh)
+    docker cp "$STAGE/real/." "$CID:/work"
+    set +e
+    docker start -a "$CID"
+    STATUSREAL=$?
+    set -e
+elif [ "${CINEDRIVE_REQUIRE_REAL_PLAYER:-0}" = 1 ]; then
+    echo "run_docker.sh: no release player for the real-player argv case (set CINEDRIVE_PLAYER_BIN)" >&2
+    STATUSREAL=1
+else
+    echo "skip real player argv case: no release player (set CINEDRIVE_PLAYER_BIN or build build/player)"
+fi
+[ "$STATUS" -eq 0 ] && [ "$STATUS894" -eq 0 ] && [ "$STATUSREAL" -eq 0 ]

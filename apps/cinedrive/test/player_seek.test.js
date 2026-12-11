@@ -351,17 +351,13 @@ describe('seeking in motion (ADR-0020): as the seek buttons, nothing more', () =
         assert.strictEqual(t.h.app.drive.decision().video, mode === 'videoForPassengers');
         if (mode === 'pause') { t.c.cmds.length = 0; ['Buffering', 'Playing'].forEach(s => t.c.emit('state', { state: s })); assert.ok(t.c.cmds.indexOf('pause') >= 0, 'still paused by the car'); }
     })));
-    it('mode 3: one tilt up from the buttons still reaches the off switch; a touch on it works in the seek mode', () => film({ mode3: true }, async t => {
+    it('mode 3 (rev 6): no off switch in motion; a tilt up from the buttons goes to the line as parked', () => film({ mode3: true }, async t => {
         t.h.gate.set(false); t.h.clk.advance(1);
+        assert.ok(!t.h.find('pl:vimOff'));
         t.h.host.focus.focus('pl:toggle', 'rotate');
         t.input({ tilt: 'up' });
-        assert.strictEqual(t.focus(), 'pl:vimOff');
-        t.enter();
-        const f = t.frame('pl:vimOff'), p = [f.x + 50, f.y + 44];
-        t.touch(1, p); t.touch(3, p);
-        assert.strictEqual(t.h.app.drive.decision().video, false);
-        assert.ok(!t.mode());
-        assert.deepStrictEqual(t.sent(), []);
+        assert.strictEqual(t.focus(), 'pl:seek');
+        assert.strictEqual(t.h.app.drive.decision().video, true);
         await t.h.settle();
     }));
 });

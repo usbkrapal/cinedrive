@@ -27,6 +27,17 @@ describe('check.js inspect', () => {
         r.fs.fake.set(r.map(r.id.coreSock), { uid: 3941, gid: 12345, perm: 0o660 });
         assert.strictEqual(inspect(), '');
     });
+    it('audioNote: shows the audio group, never a failure', () => {
+        const note = () => check.audioNote({ id: r.id, map: r.map, fs: r.fs });
+        status({ audio: { group: 'mgu_alsa', gid: 2023, smartxPlugin: true } });
+        assert.strictEqual(note(), 'cinedrive-d: film sound group mgu_alsa gid 2023');
+        assert.strictEqual(inspect(), '', 'ready regardless');
+        status({ audio: { group: 'mgu_alsa', gid: null, smartxPlugin: false, reason: 'forbidden_gid' } });
+        assert.strictEqual(note(), 'cinedrive-d: warning: no usable mgu_alsa group (forbidden_gid): films will play without sound; SmartX ALSA plugin not found');
+        assert.strictEqual(inspect(), '', 'a missing audio group does not fail the check');
+        status();
+        assert.strictEqual(note(), '');
+    });
     it('reasons', () => {
         status({ version: '0.0.9' }); assert.strictEqual(inspect(), 'version-mismatch');
         status({ at: new Date(NOW - 120000).toISOString() }); assert.strictEqual(inspect(), 'status-stale');

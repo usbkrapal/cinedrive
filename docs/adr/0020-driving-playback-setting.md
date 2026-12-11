@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # ADR-0020: "Playback while driving" setting
 
-Status: accepted (owner decision, revision 3: RideTube model; revision 4: Search and Settings for passengers in mode 3; revision 5: full-screen film in motion in mode 3). Number 0020 was chosen so that the ADRs
+Status: accepted (owner decision, revision 3: RideTube model; revision 4: Search and Settings for passengers in mode 3; revision 5: full-screen film in motion in mode 3; revision 6: no off button in the player). Number 0020 was chosen so that the ADRs
 written in parallel by the build agents (0010 and later) do not collide.
 
 ## Context
@@ -43,7 +43,7 @@ The setting lives in Settings → Видеоплеер → **«Воспроиз�
 ### Drive lock (mode 3), as in RideTube
 
 - Switching mode 3 on counts only once it is done while parked. Switched on while moving, the picture stays off until the next stop.
-- Switching it off works at once, even while moving.
+- Switching it off works at once, even while moving (since revision 6 in Settings, not with a button in the player).
 - The parked "yes" is stored with the settings (`playback.vimArmed`), so a restart while moving does not take the passengers' picture away. An update or a head-unit restart are examples.
 - The speed gate still runs. A reading older than 2 s counts as moving, which matters for modes 1 and 2 and for the lock.
 - Optional later work (U-VIM): if a signal for the car's own video-in-motion coding is found and verified, mode 3 also follows it. A car that says "not allowed" then gets audio only. Until then a `vehicleAllowsVideoInMotion()` adapter returns `unknown`, and unknown does not block mode 3.
@@ -150,13 +150,32 @@ mode 3 again (parked) opens the agreement. Tests: `apps/cinedrive/test/drive_mov
 The film fills the whole display, parked and, in armed mode 3, also while moving (ADR-0030). The gate does not change:
 in motion a picture exists only in mode 3, armed while parked, with the current consent. In «Пауза» and «Только звук»
 in motion the app area is used and BMW's status strip is visible. The owner decided this after being told that icons
-shown only in that strip are covered. «Выключить видео» stays on screen while moving; showing the controls uncovers
-the strip.
+shown only in that strip are covered. «Выключить видео» stays on screen while moving (removed in revision 6); showing
+the controls uncovers the strip.
 
 The agreement gains point 6 (Russian and English): during a full-screen film the car's small status and warning icons at
 the top of the screen are covered, and the driver must rely on the instrument cluster. Its version goes from 2 to 3.
 As with version 1 before, a consent of version 2 is no longer valid: mode 3 falls back to «Пауза» and disarmed until the
 new agreement is accepted while parked. Tests: `apps/cinedrive/test/full_screen.test.js`.
+
+### Revision 6: no off button in the player (owner decision, 0.1.7)
+
+The owner tested 0.1.6 in the car and asked to remove «Выключить видео» (parked: «Не показывать в пути», `pl:vimOff`)
+from the player, moving and parked: it is in the way over the film, and RideTube, whose drive lock this ADR follows,
+has no such button. It is gone from the player's panels, from the audio list and from the full-screen film; nothing
+takes its place, and the hidden panels now leave the film bare in motion too.
+
+What stays, unchanged:
+- Pause in the player stops the film at any time, also while moving.
+- Settings → «Воспроизведение в движении» → «Пауза» or «Отозвать согласие» switch mode 3 off at once, also while
+  moving and without Core (`app.driveOff`, local first, saved when Core answers). In armed mode 3 Settings are open
+  in motion (revision 4), so this is always reachable while the passengers' picture runs; in every other mode there is
+  no picture in motion to switch off. These two rows are never refused.
+- The drive lock, the park gate (fail-closed), arming only while parked, the agreement and its version (3) do not
+  change. The agreement text does not name the button, so its version stays.
+
+Tests: `apps/cinedrive/test/drive_moving.test.js` (no off button parked or moving; «Пауза» in Settings while moving
+over the playing film removes the picture at once and pauses it), `player_osd.test.js`, `full_screen.test.js`.
 
 ## Consequences
 

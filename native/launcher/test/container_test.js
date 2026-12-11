@@ -6,14 +6,21 @@
 //
 // It installs the built package like mgu-deploy is understood to (files/ -> versions/<v>, current ->
 // it; INFERRED), adds a FIXTURE uids.txt and a FIXTURE fake player script, and checks:
-//   launcher: refuses non-root, bad arguments, untrusted entry points; --check; real privilege drop
+//   launcher: refuses non-root, bad arguments, untrusted entry points; --check; real privilege drop;
+//   the one player group rule (ADR-0024): mgu_alsa as primary + supplementary gid and
+//   --smartx-gid, refused for a gid shared with ent_alsa, a duplicated line or no line
 //   supervisor: dirs/modes/owners, symlinks, MGVF owner rule, Core as uid C with NoNewPrivs,
 //   core.sock C:A 0660 serving the app uid and refusing another uid (peer_uid.node), restarts of a
 //   killed Core and a crashing player with backoff while the supervisor stays up, a changed app uid,
 //   clean stop on SIGTERM.
 const fs = require('fs'), path = require('path'), cp = require('child_process'), net = require('net');
 
-const WORK = '/work', ROOT = '/var/opt/cinedrive-d', APP = 12345, APP2 = 12346, CORE = 3941, PLAYER = 3942;
+const WORK = '/work', ROOT = '/var/opt/cinedrive-d', APP = 12345, APP2 = 12346, CORE = 3941, PLAYER = 3942, ALSA = 2023, ENT = 2024;
+const GROUP_BASE = fs.readFileSync('/etc/group', 'utf8');
+const VIDEO = (/^video:[^:]*:([0-9]+):/m.exec(GROUP_BASE) || [])[1];
+const PLAYER_ARGS = '--socket /run/cinedrive/player/player.sock --socket-mode 0660 --peer-uid ' + APP +
+    ' --ctl-socket /run/cinedrive/player-ctl/player-ctl.sock --ctl-socket-mode 0660 --ctl-peer-uid ' + CORE +
+    ' --mgvf /dev/shm/mgu-video-cinedrive --no-create-mgvf --media-dir /run/cinedrive-media';
 const results = { pass: 0, fail: 0 };
 function ok(name, cond, detail) {
     if (cond) { results.pass++; console.log('ok   ' + name); } else { results.fail++; console.log('FAIL ' + name + (detail ? ' -- ' + detail : '')); }
@@ -35,6 +42,26 @@ function owner(p) { const s = stat(p); return s ? s.uid + ':' + s.gid + ' ' + (s
 function status() { return JSON.parse(fs.readFileSync('/run/cinedrive/status.json', 'utf8')); }
 function procStatus(pid, key) { const m = new RegExp('^' + key + ':\\s*(.*)$', 'm').exec(fs.readFileSync('/proc/' + pid + '/status', 'utf8')); return m ? m[1].trim().split(/\s+/).join(' ') : null; }
 function alive(pid) { try { process.kill(pid, 0); return true; } catch (e) { return false; } }
+/** FIXTURE /etc/group: the image's own lines plus `extra` (root 0644, as on the unit). */
+function setGroups(extra) { fs.writeFileSync('/etc/group', GROUP_BASE + (extra || '')); fs.chownSync('/etc/group', 0, 0); fs.chmodSync('/etc/group', 0o644); }
+/** The fake player's report: {uid, gid (4 ids), groups (sorted), args, nnp, mgvf, media, raw}. */
+function playerReport(text) {
+    const get = re => { const m = re.exec(text || ''); return m ? m[1].trim() : null; };
+    const groups = get(/^Groups:\s*(.*)$/m);
+    return { uid: get(/^Uid:\s*(.*)$/m), gid: get(/^Gid:\s*(.*)$/m), groups: groups === null ? null : groups.split(/\s+/).filter(Boolean).map(Number).sort((a, b) => a - b).join(' '),
+        args: get(/^args=(.*)$/m), nnp: get(/^NoNewPrivs:\s*(.*)$/m), mgvf: get(/^mgvf=(.*)$/m), media: get(/^media=(.*)$/m), raw: text };
+}
+function sortedIds(list) { return list.filter(x => x !== undefined && x !== null).map(Number).sort((a, b) => a - b).join(' '); }
+/** One direct `cinedrive-launch player` run with the FIXTURE fake player in report-and-exit mode. */
+function launchPlayer() {
+    try { fs.unlinkSync('/tmp/fake_player.out'); } catch (e) { /* first run */ }
+    fs.writeFileSync('/tmp/fake_player.exit', '');
+    const x = launch(['player', '--app-uid', String(APP)]);
+    fs.unlinkSync('/tmp/fake_player.exit');
+    let out = null;
+    try { out = fs.readFileSync('/tmp/fake_player.out', 'utf8'); } catch (e) { /* not started */ }
+    return { status: x.status, stderr: x.stderr, report: playerReport(out) };
+}
 function launch(args, opts) { return cp.spawnSync(ROOT + '/current/bin/cinedrive-launch', args, Object.assign({ encoding: 'utf8', timeout: 10000 }, opts || {})); }
 
 // A client process as uid/gid: hello on core.sock. Prints JSON {hello} or {error}.
@@ -54,8 +81,11 @@ function install() {
     // FIXTURE fake player (the real release player comes from the player area).
     fs.writeFileSync(ROOT + '/versions/' + version + '/bin/cinedrive-playerd', [
         '#!/bin/sh', '# FIXTURE fake player for the container test, not the real player',
-        '{ echo "uid=$(id -u) gid=$(id -g) groups=$(id -G)"; echo "args=$*"; grep -E "^NoNewPrivs" /proc/self/status; echo "env=$(env | sort | tr "\\n" " ")"; } > /tmp/fake_player.out',
-        '[ -f /tmp/fake_player.crash ] && exit 3', 'exec sleep 1000', ''].join('\n'), { mode: 0o755 });
+        '{ echo "uid=$(id -u) gid=$(id -g) groups=$(id -G)"; echo "args=$*"; grep -E "^(NoNewPrivs|Uid|Gid|Groups):" /proc/self/status; echo "env=$(env | sort | tr "\\n" " ")";',
+        '  if [ -w /dev/shm/mgu-video-cinedrive ]; then echo "mgvf=writable"; else echo "mgvf=not-writable"; fi',
+        '  p=/run/cinedrive-media/fixture_probe.$$; if [ -d /run/cinedrive-media ] && echo FIXTURE > "$p" 2>/dev/null; then echo "media=$(stat -c "%u:%g %a" "$p")"; rm -f "$p"; else echo "media=none"; fi',
+        '} > /tmp/fake_player.out',
+        '[ -f /tmp/fake_player.crash ] && exit 3', '[ -f /tmp/fake_player.exit ] && exit 0', 'exec sleep 1000', ''].join('\n'), { mode: 0o755 });
     // The head unit has the system Node at /usr/bin/node; the image has it in /usr/local/bin.
     if (!fs.existsSync('/usr/bin/node')) sh('cp ' + process.execPath + ' /usr/bin/node && chmod 0755 /usr/bin/node');
     // FIXTURE MainApp uid table.
@@ -93,6 +123,59 @@ async function main() {
     r = launch(['player', '--app-uid', String(APP)]);
     ok('launcher refuses a player binary not owned by root', r.status === 125 && /untrusted player/.test(r.stderr), r.stderr);
     fs.chownSync(fs.realpathSync(ROOT + '/current/bin/cinedrive-playerd'), 0, 0);
+
+    // ---- the one player group rule (ADR-0024), launcher run directly ----
+    const BASE_GROUPS = sortedIds([PLAYER, VIDEO]);
+    ok('the image has a video group (' + VIDEO + ')', !!VIDEO);
+    setGroups('mgu_alsa:x:' + ALSA + ':\nent_alsa:x:' + ENT + ':\n');
+    let p = launchPlayer();
+    ok('group rule 1: mgu_alsa is primary and supplementary (uid=3942 gid=2023 groups=3942,' + VIDEO + ',2023)', p.status === 0 && p.report.uid === [PLAYER, PLAYER, PLAYER, PLAYER].join('\t') &&
+        p.report.gid === [ALSA, ALSA, ALSA, ALSA].join('\t') && p.report.groups === sortedIds([PLAYER, VIDEO, ALSA]), p.status + ' ' + p.stderr + ' ' + JSON.stringify(p.report));
+    ok('group rule 1: argv is the old argv plus --smartx-gid 2023 at the end', p.report.args === PLAYER_ARGS + ' --smartx-gid ' + ALSA, p.report.args);
+    ok('group rule 1: NoNewPrivs, no warning', p.report.nnp === '1' && !/audio group/.test(p.stderr), p.report.nnp + ' ' + p.stderr);
+    r = launch(['--check']);
+    try { check = JSON.parse(r.stdout); } catch (e) { check = {}; }
+    ok('launcher --check reports smartxGid 2023, smartxWhy null', check.smartxGid === ALSA && check.smartxWhy === null, r.stdout);
+    setGroups('mgu_alsa:x:' + ALSA + ':\nent_alsa:x:' + ALSA + ':\n');
+    p = launchPlayer();
+    ok('group rule 2: mgu_alsa gid == ent_alsa gid -> no audio group, no --smartx-gid', p.status === 0 && p.report.gid === [PLAYER, PLAYER, PLAYER, PLAYER].join('\t') &&
+        p.report.groups === BASE_GROUPS && p.report.args === PLAYER_ARGS && /without the audio group: mgu_alsa has the gid of ent_alsa/.test(p.stderr), p.stderr + ' ' + JSON.stringify(p.report));
+    setGroups('mgu_alsa:x:' + ALSA + ':\nent_alsa:x:' + ENT + ':\nmgu_alsa:x:' + (ALSA + 10) + ':\n');
+    p = launchPlayer();
+    ok('group rule 3: a duplicated mgu_alsa line -> no audio group', p.status === 0 && p.report.gid === [PLAYER, PLAYER, PLAYER, PLAYER].join('\t') &&
+        p.report.groups === BASE_GROUPS && p.report.args === PLAYER_ARGS && /duplicated mgu_alsa/.test(p.stderr), p.stderr + ' ' + JSON.stringify(p.report));
+    r = launch(['--check']);
+    try { check = JSON.parse(r.stdout); } catch (e) { check = {}; }
+    ok('launcher --check names the refusal (smartxGid null, smartxWhy duplicated)', check.smartxGid === null && /duplicated mgu_alsa/.test(check.smartxWhy || ''), r.stdout);
+    // The duplicate refusal is the audio rule only: a repeated video line keeps the first gid (as before 0.1.7).
+    setGroups('video:x:' + (Number(VIDEO) + 1000) + ':\nmgu_alsa:x:' + ALSA + ':\n');
+    p = launchPlayer();
+    ok('a duplicated video line keeps the first video gid, with a warning', p.status === 0 && p.report.groups === sortedIds([PLAYER, VIDEO, ALSA]) &&
+        /duplicated video line/.test(p.stderr), p.stderr + ' ' + JSON.stringify(p.report));
+    setGroups('mgu_alsa:x:' + PLAYER + ':\n');
+    p = launchPlayer();
+    ok('group rule: mgu_alsa gid equal to the player uid is refused', p.status === 0 && p.report.groups === BASE_GROUPS && p.report.args === PLAYER_ARGS, p.stderr + ' ' + JSON.stringify(p.report));
+    setGroups('mgu_alsa:x:' + APP + ':\n');
+    p = launchPlayer();
+    ok('group rule: mgu_alsa gid equal to the app uid is refused', p.status === 0 && p.report.groups === BASE_GROUPS && p.report.args === PLAYER_ARGS, p.stderr + ' ' + JSON.stringify(p.report));
+    r = launch(['--check']);
+    try { check = JSON.parse(r.stdout); } catch (e) { check = {}; }
+    ok('launcher --check has no app uid: shows the gid, smartxWhy null (status.json has the app-uid view)', check.smartxGid === APP && check.smartxWhy === null, r.stdout);
+    setGroups('');
+    p = launchPlayer();
+    ok('group rule 4: no mgu_alsa line -> as before 0.1.7 (gid 3942, groups 3942,' + VIDEO + ', old argv)', p.status === 0 && p.report.gid === [PLAYER, PLAYER, PLAYER, PLAYER].join('\t') &&
+        p.report.groups === BASE_GROUPS && p.report.args === PLAYER_ARGS && /no usable mgu_alsa/.test(p.stderr), p.stderr + ' ' + JSON.stringify(p.report));
+    r = launch(['--check']);
+    try { check = JSON.parse(r.stdout); } catch (e) { check = {}; }
+    ok('launcher --check reports smartxGid null without the group', check.smartxGid === null && 'smartxGid' in check, r.stdout);
+    fs.chmodSync('/etc/group', 0o666);
+    setGroups('mgu_alsa:x:' + ALSA + ':\n');
+    fs.chmodSync('/etc/group', 0o664);
+    p = launchPlayer();
+    ok('group rule: a group-writable /etc/group is not trusted (no audio group, no video group)', p.status === 0 && p.report.groups === String(PLAYER) && p.report.args === PLAYER_ARGS, p.stderr + ' ' + JSON.stringify(p.report));
+    // The supervisor phase below runs with the audio group (case 5).
+    setGroups('mgu_alsa:x:' + ALSA + ':\nent_alsa:x:' + ENT + ':\n');
+    fs.unlinkSync('/tmp/fake_player.out');
 
     // ---- peer_uid.node on this Node ----
     const addon = require(ROOT + '/current/services/cinedrive-core/peer_uid.node');
@@ -153,12 +236,15 @@ async function main() {
     c = client(4001, 4001);
     ok('a uid outside group A cannot reach the socket', !c.hello && /EACCES|ECLOSED/.test(c.error || ''), JSON.stringify(c));
 
-    const playerOut = await until(() => fs.readFileSync('/tmp/fake_player.out', 'utf8'), 10000);
-    ok('player started through the launcher as uid P', !!playerOut && /^uid=3942 gid=3942 groups=3942( 44)?$/m.test(playerOut), playerOut);
-    ok('player gets the video group when /etc/group has one', !!playerOut && / 44$/m.test(playerOut.split('\n')[0]), playerOut && playerOut.split('\n')[0]);
-    ok('player args: sockets, peer uids, MGVF without create, media dir', !!playerOut && playerOut.indexOf('args=--socket /run/cinedrive/player/player.sock --socket-mode 0660 --peer-uid ' + APP +
-        ' --ctl-socket /run/cinedrive/player-ctl/player-ctl.sock --ctl-socket-mode 0660 --ctl-peer-uid ' + CORE + ' --mgvf /dev/shm/mgu-video-cinedrive --no-create-mgvf --media-dir /run/cinedrive-media') >= 0, playerOut);
-    ok('player has NoNewPrivs, clean env', !!playerOut && /NoNewPrivs:\s*1/.test(playerOut) && !/NODE_OPTIONS|CINEDRIVE_FIXTURE/.test(playerOut));
+    const playerOut = await until(() => { const t = fs.readFileSync('/tmp/fake_player.out', 'utf8'); return /^media=/m.test(t) ? t : null; }, 10000);
+    const pr = playerReport(playerOut);
+    ok('player started through the launcher as uid P, primary gid mgu_alsa', pr.uid === [PLAYER, PLAYER, PLAYER, PLAYER].join('\t') && pr.gid === [ALSA, ALSA, ALSA, ALSA].join('\t'), playerOut);
+    ok('player groups: P, video, mgu_alsa', pr.groups === sortedIds([PLAYER, VIDEO, ALSA]), pr.groups);
+    ok('player args: sockets, peer uids, MGVF without create, media dir, --smartx-gid', pr.args === PLAYER_ARGS + ' --smartx-gid ' + ALSA, pr.args);
+    ok('player has NoNewPrivs, clean env', pr.nnp === '1' && !/NODE_OPTIONS|CINEDRIVE_FIXTURE/.test(playerOut || ''));
+    ok('group rule 5: with primary gid 2023 the MGVF (A:P 0660) is still writable', pr.mgvf === 'writable', pr.mgvf + ' ' + owner('/dev/shm/mgu-video-cinedrive'));
+    ok('group rule 5: a file the player creates in /run/cinedrive-media is 3942:2023 0644', pr.media === PLAYER + ':' + ALSA + ' 644', pr.media);
+    ok('status.json audio: mgu_alsa gid 2023, plugin reported', JSON.stringify(s.audio) === JSON.stringify({ group: 'mgu_alsa', gid: ALSA, smartxPlugin: false }), JSON.stringify(s.audio));
 
     // ---- restarts ----
     process.kill(corePid, 'SIGKILL');
@@ -193,6 +279,7 @@ async function main() {
     // ---- Store check hook ----
     r = cp.spawnSync('/bin/sh', [ROOT + '/current/check.sh'], { encoding: 'utf8', timeout: 60000 });
     ok('check.sh passes', r.status === 0 && /Core is serving/.test(r.stdout), r.stdout + r.stderr);
+    ok('check.sh shows the audio group (informational)', /film sound group mgu_alsa gid 2023; SmartX ALSA plugin not found/.test(r.stdout), r.stdout);
 
     // ---- stop ----
     const pids = [status().children.core.pid, status().children.player.pid].filter(Boolean);

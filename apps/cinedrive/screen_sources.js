@@ -133,7 +133,8 @@ function sourcesScreen(app, args) {
         m.prep = null;                      // the canceled request's late answer is stale now
         p.cancel.cancel('watchdog');
         m.note = app.t('sources.openTimeout');
-        m.failure = { code: 'sources.playFailed:player_timeout', op: 'session.open', screen: 'sources', at: Date.now(), title: p.title, message: m.note, detail: 'opening ' + Math.round((app.now() - p.stageAt) / 1000) + ' s' };
+        // UNKNOWN (the player hung): the report button beside the note
+        m.failure = { code: 'sources.playFailed:player_timeout', op: 'session.open', screen: 'sources', at: Date.now(), title: p.title, message: m.note, detail: 'opening ' + Math.round((app.now() - p.stageAt) / 1000) + ' s', known: false };
         app.log.warn('prepare: no session.open reply for ' + OPEN_WATCHDOG_MS + ' ms: canceled');
         app.toast(m.note, 4000);
         dialogDone(p.sourceId);
@@ -143,7 +144,7 @@ function sourcesScreen(app, args) {
         app.log.error('open after prepare: ' + (e && e.stack || e));
         const err = { code: 'ui_build' };
         m.note = app.t('sources.playFailed', { err: kit.errorText(app, err) });
-        m.failure = { code: 'sources.playFailed:ui_build', op: 'app.open', screen: 'sources', at: Date.now(), title: title, message: m.note, detail: String(e && e.message || e).slice(0, 200) };
+        m.failure = { code: 'sources.playFailed:ui_build', op: 'app.open', screen: 'sources', at: Date.now(), title: title, message: m.note, detail: String(e && e.message || e).slice(0, 200), known: false };
         app.toast(kit.errorText(app, err), 4000);
         U.refreshSoon(app, scr);
     }
@@ -173,7 +174,7 @@ function sourcesScreen(app, args) {
             }
         });
         m.search = s;
-        app.track(s.started.then(r => { m.providers = r.providers.slice(); U.refreshSoon(app, scr); }, e => { m.status = 'error'; m.error = e; U.refreshSoon(app, scr); }));
+        app.track(s.started.then(r => { m.providers = r.providers.slice(); U.refreshSoon(app, scr); }, e => { m.status = 'error'; m.error = e; m.errorAt = Date.now(); U.refreshSoon(app, scr); }));
         app.track(s.done.catch(() => {}));
         U.refreshSoon(app, scr);
     }
@@ -203,7 +204,7 @@ function sourcesScreen(app, args) {
         const stale = () => cancel.token.aborted || m.prep !== prep || !alive;
         const a = { sourceId: src.sourceId, item: args.item, title: (args.title + itemLabel(args.item)).slice(0, 512), consentKeyedLink: consent === true };
         if (fileIndex) a.fileIndex = fileIndex;
-        if (args.posterPath) a.posterPath = args.posterPath;      // the car's media display (player.carInfo)
+        if (args.posterPath) a.posterPath = args.posterPath;      // the car's media display (always since 0.1.7)
         if (m.startMs !== undefined) a.startMs = m.startMs; else if (!args.resume) a.startMs = 0;
         prep.title = a.title;
         U.refreshSoon(app, scr);
@@ -237,7 +238,9 @@ function sourcesScreen(app, args) {
             if (e && e.code !== 'canceled') {
                 // kept above the list too: the 4 s toast alone was easy to miss on the car
                 m.note = app.t('sources.playFailed', { err: kit.errorText(app, e) });
-                m.failure = { code: 'sources.playFailed:' + e.code, cause: e.cause, op: 'playback.prepare', screen: 'sources', at: Date.now(), title: a.title, message: m.note, detail: e.detail };
+                // the error rule: a KNOWN error is the note alone; an UNKNOWN one also gets «Сообщить разработчику»
+                const info = kit.errorInfo(app, e);
+                m.failure = { code: 'sources.playFailed:' + info.code, cause: e.cause, op: 'playback.prepare', screen: 'sources', at: Date.now(), title: a.title, message: m.note, detail: e.detail, known: info.known };
                 app.toast(kit.errorText(app, e), 4000);
             }
             dialogDone(src.sourceId);
@@ -325,6 +328,26 @@ function sourcesScreen(app, args) {
         return b.add(last);
     }
 
+    /** The failure to offer «Сообщить разработчику» for: an UNKNOWN one only (the error rule); null otherwise. */
+    function reportFailure() {
+        if (m.failure) return m.failure.known === false ? strip(m.failure) : null;
+        if (m.status !== 'error' || !m.error) return providerFailure();
+        const info = kit.errorInfo(app, m.error);
+        if (info.known) return null;
+        return { code: 'sources.findFailed:' + info.code, cause: m.error.cause, op: 'sources.find', screen: 'sources', at: m.errorAt || Date.now(), title: (args.title + itemLabel(args.item)).slice(0, 512), message: info.text, detail: m.error.detail };
+    }
+    /** A provider chip that shows an UNKNOWN error («Парсер: Неизвестная ошибка: too_large»): the report button
+     *  goes beside the head row for the first such provider (chips are persistent UI, the error rule). */
+    function providerFailure() {
+        const p = (m.providers || []).filter(x => x.status === 'error' && x.error && !kit.errorInfo(app, { code: x.error, detail: 'parser:' + x.providerId }).known)[0];
+        if (!p) return null;
+        const info = kit.errorInfo(app, { code: p.error, detail: 'parser:' + p.providerId });
+        return { code: 'sources.providerFailed:' + info.code, op: 'sources.find', screen: 'sources', at: m.errorAt || Date.now(), title: (args.title + itemLabel(args.item)).slice(0, 512),
+            message: (p.name || p.type || '') + ': ' + info.text, detail: ('parser:' + p.providerId + (p.type ? ' ' + p.type : '')).slice(0, 200) };
+    }
+    const strip = f => { const x = Object.assign({}, f); delete x.known; return x; };
+    scr.reportFailure = reportFailure;
+
     scr.build = function (ctx) {
         const t = ctx.theme;
         const pg = kit.page(ctx, 'src:page', { gap: t.space(2) });
@@ -346,13 +369,17 @@ function sourcesScreen(app, args) {
         if (autoPending()) head.add(ui.Button({ key: 'src:manual', label: app.t('sources.manual'), variant: 'secondary', onPress: manual }, t));
         if (m.status === 'searching') head.add(ui.Button({ key: 'src:stop', label: app.t('sources.stop'), variant: 'secondary', onPress: stopSearch }, t));
         else if (m.status !== 'idle') head.add(ui.Button({ key: 'src:again', label: app.t('common.retry'), variant: 'secondary', onPress: find }, t));
-        // the failure note stays above the list; the report button beside it (not on the short toast)
-        if (m.failure && !m.prep) head.add(kit.reportButton(ctx, 'src:report', () => ({ kind: 'error', origin: 'sources', error: m.failure })));
+        // the failure note stays above the list; for an UNKNOWN error the report button beside it (not on the
+        // short toast), or the dim reason it is not offered; a search that could not start likewise
+        const failure = reportFailure();
+        if (failure && !m.prep) head.add(kit.reportControl(ctx, 'src:report', () => ({ kind: 'error', origin: 'sources', error: failure })));
         pg.add(head);
         // provider chips on their own line(s) below the buttons: wrapped to the column, long names truncated
         const chips = m.providers.map((p, i) => ({
             key: 'src:prov' + i,
-            text: (p.name || p.type) + ': ' + (p.status === 'ok' ? app.t('sources.provider.ok', { n: p.count }) : app.t('sources.provider.' + p.status)),
+            // an error says which (auth, DNS, ... or «Неизвестная ошибка: code»), not a bare «ошибка»
+            text: (p.name || p.type) + ': ' + (p.status === 'ok' ? app.t('sources.provider.ok', { n: p.count })
+                : p.status === 'error' && p.error ? kit.errorText(app, { code: p.error, detail: 'parser:' + p.providerId }) : app.t('sources.provider.' + p.status)),
             tone: p.status === 'ok' ? 'ok' : p.status === 'pending' || p.status === 'empty' ? 'neutral' : 'bad'
         }));
         if (chips.length) pg.add(kit.chipRows(ctx, 'src:provs', chips, kit.mainWidth(ctx) - 2 * t.space(4)));

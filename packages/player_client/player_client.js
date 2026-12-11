@@ -12,6 +12,9 @@
 //   await p.pause(); await p.seek({ deltaMs: 10000 }); await p.stop();
 //   p.snapshot() -> {state, posMs, durationMs, videoOn, flags, video, lastError}
 //   p.on('close', info => ...)         // player died or restarted: reconnect, re-open a NEW session
+//   0.1.7 film sound (cap pcm_out, docs/PLAYER_CLIENT.md §2.0): open({..., audioRoute: 'pcm'}),
+//   await p.audioOut(true, 'media_sink') -> {state}; the outcome comes as p.on('audioOut', ev => ...);
+//   await p.carCard(fromMs) -> {path, lenMs, bytes, tagBytes?, capped?} (cap car_card)
 // Rejections carry err.code: the player's code (player_schemas.ERRORS), or bad_args (refused
 // locally), player_too_old (the player answered not_implemented to open {session}), ECLOSED, ETIMEDOUT.
 // 'error' is emitted only when a listener exists, so a bad player can never throw into the UI loop.
@@ -34,7 +37,7 @@ class PlayerClient extends EventEmitter {
         this.hello = ipc.hello;
         this.timeoutMs = (opts && opts.timeoutMs) || 5000;
         this.closed = false;
-        this.s = { state: 'Idle', posMs: 0, durationMs: null, videoOn: false, flags: { videoGated: true, reconnecting: false, degraded: false }, video: null, info: null, lastError: null };
+        this.s = { state: 'Idle', posMs: 0, durationMs: null, videoOn: false, flags: { videoGated: true, reconnecting: false, degraded: false }, video: null, info: null, lastError: null, audioOut: null };
         ipc.on('event', (name, msg) => this._onEvent(name, msg));
         ipc.on('close', info => { this.closed = true; this.s.state = 'Idle'; this.emit('close', info); });
     }
@@ -61,6 +64,7 @@ class PlayerClient extends EventEmitter {
         else if (name === 'info') { s.info = b; if (b.durationMs !== undefined) s.durationMs = b.durationMs; }
         else if (name === 'video') s.video = b;
         else if (name === 'error') s.lastError = b;
+        else if (name === 'audioOut') s.audioOut = b;
         // the player's own 'error' event is re-emitted as 'playerError' (never as EventEmitter 'error')
         this.emit(name === 'error' ? 'playerError' : name, b);
         this.emit('event', name, b);
@@ -102,7 +106,9 @@ class PlayerClient extends EventEmitter {
     }
     /**
      * A finished ADTS file that starts where the film will be in aheadMs (0.1.4 players; unknown_cmd before).
-     * @param {{aheadMs?: number, minMs?: number}} [a]
+     * With quietFromMs, quietToMs, holeMs (cap audio_quiet): the cut starts holeMs after the quietest place in that
+     * range, the reply adds switchMs, switchDueMonoMs, quietDb (or quietWhy: the plain cut at aheadMs).
+     * @param {{aheadMs?: number, minMs?: number, quietFromMs?: number, quietToMs?: number, holeMs?: number}} [a]
      * @returns {Promise<{fileId, path, startMs, untilMs, dueMonoMs, posMs, bytes, final}>} errors: bad_state
      *   short_audio no_audio (detail none | ahead | end) internal (detail audio_write | audio_file), bad_reply
      */
@@ -110,12 +116,37 @@ class PlayerClient extends EventEmitter {
         return this._cmd('audioCut', a).then(r => {
             const v = P.validateReply('audioCut', r);
             if (!v.ok || v.value.untilMs <= v.value.startMs) throw err('bad_reply', 'player audioCut reply failed the contract', v.ok ? 'untilMs' : v.field + ': ' + v.reason);
+            const q = v.value;
+            // a quiet switch comes before the file's start, all its numbers or none
+            if ((q.switchMs === undefined) !== (q.switchDueMonoMs === undefined) || (q.switchMs !== undefined && (q.switchMs > q.startMs || q.switchDueMonoMs > q.dueMonoMs))) {
+                throw err('bad_reply', 'player audioCut reply failed the contract', 'switchMs');
+            }
             return v.value;
         });
     }
     /** The sound is about to run out: buffer if the picture is short too. -> {applied} */
     rebuffer() { return this._cmd('rebuffer'); }
     offset(ms) { return this._cmd('offset', { ms: ms }); }
+    /**
+     * The PCM gate (0.1.7, cap pcm_out): on with a route of player_schemas.PCM_ROUTES, or off. The reply comes at once
+     * ({state}); the outcome comes as 'audioOut' events. Errors: bad_request route, bad_state route (not a pcm session).
+     */
+    audioOut(on, route) {
+        const a = on === true ? { on: true, route: route } : { on: false };
+        return this._cmd('audioOut', a).then(r => {
+            const v = P.validateReply('audioOut', r);
+            if (!v.ok) throw err('bad_reply', 'player audioOut reply failed the contract', v.field + ': ' + v.reason);
+            return v.value;
+        });
+    }
+    /** The silent card file for the cluster (0.1.7, cap car_card), made from film time fromMs. */
+    carCard(fromMs) {
+        return this._cmd('carCard', { fromMs: Math.max(0, Math.round(fromMs || 0)) }).then(r => {
+            const v = P.validateReply('carCard', r);
+            if (!v.ok) throw err('bad_reply', 'player carCard reply failed the contract', v.field + ': ' + v.reason);
+            return v.value;
+        });
+    }
     snapshot() { return JSON.parse(JSON.stringify(this.s)); }
     close() { this.ipc.close(); }
 }

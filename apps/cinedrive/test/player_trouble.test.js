@@ -42,20 +42,24 @@ describe('player playing, error and stall: every control inside the 1790 px laye
                     assertInsideSafe(ops, safe);
                     if (process.env.CINEDRIVE_OPS_DUMP === [lang, type, mode, what].join(':')) console.log(compact(ops).join('\n'));
                     keys.forEach(k => assert.ok(h.find(k), what + ': no ' + k));
-                    h.find('pl:ctl').children.concat(h.find('pl:vimOff') || []).forEach(n => {
+                    assert.ok(!h.find('pl:vimOff'), what + ': no off button (ADR-0020 rev 6)');
+                    h.find('pl:ctl').children.forEach(n => {
                         const f = n.frame;
                         assert.ok(f.x >= safe.x && f.x + f.w <= safe.x + safe.w, what + ': ' + n.key + ' ' + f.x + '..' + (f.x + f.w));
                     });
                 };
-                const off = mode === 'pause' ? [] : ['pl:vimOff'];
                 [null, TRACKS].forEach(info => {
                     t.p.model.info = info;
                     t.p.model.error = null; t.c.emit('state', { state: 'Playing' });
-                    check('playing', ['pl:back', 'pl:rew2', 'pl:rew', 'pl:toggle', 'pl:fwd', 'pl:fwd2'].concat(off, info ? ['pl:audio'] : [], type === 'tv' ? ['pl:next'] : []));
+                    check('playing', ['pl:back', 'pl:rew2', 'pl:rew', 'pl:toggle', 'pl:fwd', 'pl:fwd2'].concat(info ? ['pl:audio'] : [], type === 'tv' ? ['pl:next'] : []));
                     t.p.model.gotMedia = false; t.c.emit('state', { state: 'Connecting' }); h.clk.advance(STALL_MS + 2000); h.host.refresh(t.p);
-                    check('stall', ['pl:back', 'pl:retry', 'pl:toggle'].concat(off));
+                    check('stall', ['pl:back', 'pl:retry', 'pl:toggle']);
+                    // an UNKNOWN error (the error rule): «Сообщить разработчику» beside «Повторить»
+                    t.p.model.error = { code: 'decoder_init' }; h.host.refresh(t.p);
+                    check('error', ['pl:back', 'pl:retry', 'pl:report']);
+                    // a KNOWN one (network): the status line names it, no report button
                     t.p.model.error = { code: 'network' }; h.host.refresh(t.p);
-                    check('error', ['pl:back', 'pl:retry', 'pl:report'].concat(off));
+                    assert.ok(!h.find('pl:report'), 'known error: no pl:report');
                 });
             } finally { await h.stop(); }
         });
@@ -137,7 +141,8 @@ describe('report screen and host error frame', () => {
         try {
             h.app.setLanguage('en');
             h.host.push({ id: 'bad', build() { throw new Error('FIXTURE boom'); } }); await h.settle();
-            assert.strictEqual(h.find('ui:err:bad:text').props.text, 'Screen error: FIXTURE boom');
+            // no raw exception text on screen (the error rule): it is in the log and in the report's detail
+            assert.strictEqual(h.find('ui:err:bad:text').props.text, 'Unknown error: the screen did not open (ui_build)');
             assert.strictEqual(h.find('ui:err:bad:back').props.label, 'Back');
         } finally { await h.stop(); }
     });

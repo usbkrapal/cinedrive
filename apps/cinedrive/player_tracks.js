@@ -2,14 +2,13 @@
 'use strict';
 // The list of audio tracks over the film (docs/UI.md §2 «Audio list»), opened by the audio button. A panel at the right;
 // the film plays on. Its layer is a focus trap, so the player's panels do not hide and the knob stays in the list. A
-// tap outside the panel closes it. ADR-0020: mode 3's off switch stands inside the trap (o.off), above the panel: it
-// stays on screen and acts on the first touch while the list is open.
+// tap outside the panel closes it.
 const ui = require('../../packages/ui');
 const kit = require('./screen_kit');
 const T = require('./audio_tracks');
 const { Icon } = require('./player_icons');
 
-const WIDTH = 640, EDGE = 16, OFF_H = 104;
+const WIDTH = 640, EDGE = 16;
 
 /** One track: the mark, the language with the track's title, below it number, codec, channels. */
 function row(ctx, tr, i, on, width, press) {
@@ -26,11 +25,11 @@ function row(ctx, tr, i, on, width, press) {
 }
 
 /**
- * @param {object} ctx @param {{tracks: Object[], current: Object|null, message: string, off: object|null, pick:
- *   function(Object), find: function()|null, findLocked: boolean, close: function()}} o off: the off switch's layer
+ * @param {object} ctx @param {{tracks: Object[], current: Object|null, message: string, pick: function(Object),
+ *   find: function()|null, findLocked: boolean, close: function()}} o
  */
 function trackList(ctx, o) {
-    const t = ctx.theme, c = t.colors, app = ctx.app, H = ctx.view.safe.h, top = o.off ? OFF_H : EDGE, inner = WIDTH - 2 * t.space(2);
+    const t = ctx.theme, c = t.colors, app = ctx.app, H = ctx.view.safe.h, top = EDGE, inner = WIDTH - 2 * t.space(2);
     const head = ui.Row({ key: 'pl:list:head', align: 'center', justify: 'spaceBetween', padding: [0, 0, 0, t.space(2)] }).add(
         ui.Text({ key: 'pl:list:title', text: app.t('audio.title'), style: t.type.section, color: c.text }),
         ui.Button({ key: 'pl:list:close', variant: 'ghost', minWidth: t.touch.minTarget, minHeight: t.touch.minTarget, padding: 0, radius: t.radius.pill, onPress: o.close }, t).add(Icon({ key: 'pl:list:close:icon', name: 'close', width: 40, height: 40, color: c.text })));
@@ -54,7 +53,7 @@ function trackList(ctx, o) {
     // the panel's own onPress keeps a tap between the rows from reaching the layer (which closes the list)
     const panel = ui.Column({ key: 'pl:list:panel', alignX: 'end', alignY: 'start', width: WIDTH, height: height, focusScope: 'pl:list:panel', align: 'stretch', gap: t.space(1), padding: [t.space(1), t.space(2), t.space(2), t.space(2)], background: c.surface, radius: t.radius.lg, border: { width: 2, color: c.outline }, onPress: () => {} }).add(head, list, find);
     return ui.Stack({ key: 'pl:list', fill: true, focusTrap: true, onPress: o.close }).add(
-        ui.Stack({ key: 'pl:list:place', fill: true, padding: [top, EDGE, EDGE, 0] }).add(panel), o.off);
+        ui.Stack({ key: 'pl:list:place', fill: true, padding: [top, EDGE, EDGE, 0] }).add(panel));
 }
 /** The row focus starts on. */
 function firstFocus(tracks, cur) { const i = cur && T.playable(cur) ? tracks.indexOf(cur) : -1; return i >= 0 ? 'pl:track' + i : 'pl:list:find'; }

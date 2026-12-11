@@ -103,11 +103,11 @@ function settingsScreen(app, args) {
         const t = ctx.theme, k = kind + ':' + (entryId || ''), r = m.tests[k];
         if (!r) return null;
         const line = ui.Text({ key: 'set:testres:' + k, text: r.text, style: t.type.secondary, color: r.ok === true ? t.colors.success : r.ok === false ? t.colors.warning : t.colors.textDim, maxLines: 2, width: width });
-        if (r.ok !== false) return line;
-        // a failed «Проверить»: «Сообщить разработчику» under its result (ADR-0028); not while moving
-        const rb = kit.reportButton(ctx, 'set:report:' + k, () => ({ kind: 'error', origin: 'settings', error: {
-            code: 'settings.test:' + (r.status || 'failed'), cause: r.cause || undefined, op: 'settings.test:' + kind, screen: 'settings', at: r.at, message: r.text } }));
-        if (!rb) return line;
+        // a KNOWN failure (DNS, auth, TLS, ...) is the result line alone; an UNKNOWN one (the error rule) gets
+        // «Сообщить разработчику» under it (ADR-0028), or the dim reason it is not offered (moving, Core down)
+        if (r.ok !== false || r.known !== false) return line;
+        const rb = kit.reportControl(ctx, 'set:report:' + k, () => ({ kind: 'error', origin: 'settings', error: {
+            code: 'settings.test:' + (r.status || 'failed'), cause: r.cause || undefined, op: 'settings.test:' + kind, screen: 'settings', at: r.at, message: r.text } }), null, { width: width });
         rb.props.alignSelf = 'start';
         return ui.Column({ key: 'set:testbox:' + k, gap: t.space(1), align: 'stretch' }).add(line, rb);
     }
@@ -180,9 +180,7 @@ function settingsScreen(app, args) {
         p.add(kit.choiceRow(ctx, 'set:pl:hevc', app.t('settings.player.allowHevc'), onOff(v('player.allowHevc')), guard(() => set({ 'player.allowHevc': !v('player.allowHevc') }))));
         const full = !!app.settings && app.settings['player.fullScreen'] === true;       // an older Core without the key: off
         p.add(kit.choiceRow(ctx, 'set:pl:full', app.t('settings.player.fullScreen'), onOff(full), guard(() => set({ 'player.fullScreen': !full }))));
-        // experimental, off: title and poster on the car's media display (docs/PLAYER.md §4.3); an older Core without the key: off
-        const carInfo = !!app.settings && app.settings['player.carInfo'] === true;
-        p.add(kit.choiceRow(ctx, 'set:pl:carInfo', app.t('settings.player.carInfo'), onOff(carInfo), guard(() => set({ 'player.carInfo': !carInfo }))));
+        // no item for the car's media display: title and poster are always sent since 0.1.7 (player.carInfo is legacy)
         // «Воспроизведение в движении» (ADR-0020)
         p.add(ui.Text({ key: 'set:drive:title', text: app.t('settings.drive.title'), style: t.type.secondaryStrong, color: t.colors.text }));
         const mode = v('playback.drivingMode');
@@ -222,7 +220,7 @@ function settingsScreen(app, args) {
     function cache(ctx, p) {
         p.add(kit.choiceRow(ctx, 'set:cache:max', app.t('settings.cache.max', { n: v('cache.maxMB') }), '', guard(() => set({ 'cache.maxMB': SM.cycle('cache.maxMB', v('cache.maxMB')) }))));
         [['tmdb', 'settings.cache.clearTmdb'], ['images', 'settings.cache.clearImages'], ['all', 'settings.cache.clearAll']].forEach(x => {
-            p.add(kit.choiceRow(ctx, 'set:cache:' + x[0], app.t(x[1]), '', guard(() => app.call('cache.clear', { what: x[0] }).then(r => app.toast(app.t('settings.cache.cleared', { v: app.fmt.size(r.freedBytes) })), e => app.toast(kit.errorText(app, e))))));
+            p.add(kit.choiceRow(ctx, 'set:cache:' + x[0], app.t(x[1]), '', guard(() => app.call('cache.clear', { what: x[0] }).then(r => app.toast(app.t('settings.cache.cleared', { v: app.fmt.size(r.freedBytes) })), e => kit.toastError(app, e, 'cache.clear')))));
         });
     }
     function diag(ctx, p) { p.add(kit.choiceRow(ctx, 'set:diag:open', app.t('settings.diag.open'), '', guard(() => app.open('diag')))); }

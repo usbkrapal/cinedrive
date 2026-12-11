@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # CINEDRIVE: установка / Installation
 
-> **Экспериментальная версия 0.1.x (сейчас 0.1.6). Не проверена на автомобиле.** Всё ниже собрано и проверено
+> **Экспериментальная версия 0.1.x (сейчас 0.1.7). Не проверена на автомобиле.** Всё ниже собрано и проверено
 > только на ноутбуке (эмулятор) и в Docker. Поведение на головном устройстве (BMW iDrive 7, MGU)
 > никто ещё не измерял. Ставьте на свой риск и только на стоянке.
 >
@@ -73,6 +73,14 @@ your own parser and your own TorrServer.
 обновление эту папку не трогает; на автомобиле это **не проверено**. После обновления перезагрузка
 обычно не нужна (сервис уже разрешён); если Store попросит — согласитесь.
 
+**С 0.1.6 на 0.1.7:** обновите CINEDRIVE и `cinedrive-d` вместе (версии должны совпадать): звук фильма в 0.1.7
+идёт только напрямую из сервиса в звуковую систему машины (поток PCM в SmartX), а не через медиаплеер BMW, и
+старое приложение с новым сервисом (или наоборот) останется без звука. Настройки для звука нет и выбирать ничего не
+нужно. Если звука нет, на экране плеера написана причина («Нет звука: …»); фильм при этом продолжает идти.
+Пришлите отчёт («Диагностика» → «Отправить отчёт», на стоянке): в нём строки `pcm:`, по которым видно, что
+произошло. Название и постер на приборах показываются всегда (настройка убрана). На автомобиле 0.1.7 **не
+проверена**: слышен ли звук вообще, через какой выход, задержка относительно картинки — всё неизвестно.
+
 **С 0.1.5 на 0.1.6:** обновите CINEDRIVE и `cinedrive-d` вместе (версии должны совпадать). Данные и настройки сохраняются. Новое в 0.1.6: https без остановок (отдельный процесс, настройка «TLS 1.2 для TorrServer», по умолчанию выключена), звук AC3, E-AC3, DTS и другие, постеры в progressive JPEG, а также выключенный по умолчанию эксперимент «Название и постер на приборах (экспериментально)». Плееру 0.1.6 нужна glibc 2.27 ровно (0.1.5 хватало 2.17). На автомобиле 0.1.6 не проверена. Подробности: CHANGELOG.md.
 
 **С 0.1.3 на 0.1.5** (0.1.4 не выпускалась): обновите CINEDRIVE и `cinedrive-d` вместе. Раздел «Аниме» теперь в «Фильтре»
@@ -97,9 +105,9 @@ your own parser and your own TorrServer.
   права на файлы и сокеты, монтирование tmpfs, перезапуски сервиса, порядок шагов установки в Store
   (проверка установки написана так, чтобы от него не зависеть).
 - Плеер в тестах на ноутбуке воспроизводит: каталог, поиск, источники и просмотр проходят от
-  мастера до возобновления после перезапуска сервиса (21 шаг, с настоящим плеером в Docker). На
-  автомобиле **не проверено**: картинка на дисплее (op 19, файл кадров), звук в динамиках через
-  MediaPlayer и синхронизация с картинкой (звук ни одним автоматическим тестом не проверяется),
+  мастера до возобновления после перезапуска сервиса (25 шагов, с настоящим плеером в Docker). На
+  автомобиле **не проверено**: картинка на дисплее (op 19, файл кадров), звук в динамиках (с 0.1.7 —
+  поток PCM в SmartX; в тестах он пишется в поддельное устройство, его никто не слышит) и синхронизация с картинкой,
   аппаратное декодирование (MSDK проверено только против заглушки; программное декодирование H.264
   может не справляться с нагрузкой процессора), датчик стоянки.
 - https TorrServer (ретранслятор в Core): на 0.1.3 в машине фильм открылся, но картинка стояла и звука не
@@ -172,7 +180,15 @@ bookmarks, history and positions are in `/var/opt/cinedrive-d/state`, not in the
 update does not touch that folder; this is **not verified on a car**. An update normally needs no
 restart; accept one if the Store asks.
 
-**From 0.1.5 to 0.1.6:** update CINEDRIVE and `cinedrive-d` together (the versions must match). Your data and settings are kept. New in 0.1.6: https films without stops (a separate process, setting «TLS 1.2 для TorrServer», off by default), AC3, E-AC3, DTS and other sound, progressive JPEG posters, and the experiment «Название и постер на приборах (экспериментально)», off by default. The 0.1.6 player needs exactly glibc 2.27 (0.1.5 needed 2.17). 0.1.6 has not been run on a car. Details: CHANGELOG.md.
+**From 0.1.6 to 0.1.7:** update CINEDRIVE and `cinedrive-d` together (the versions must match): in 0.1.7 the film's
+sound goes only directly from the service into the car's sound system (one PCM stream into SmartX), not through BMW's
+media player, and an old app with a new service (or the other way round) stays silent. There is no sound setting and
+nothing to choose. If there is no sound, the player screen names the reason («Нет звука: …»); the film goes on. Send
+a report (Diagnostics → «Отправить отчёт», parked): its `pcm:` lines show what happened. Title and poster on the
+instrument cluster are always on (the setting is gone). 0.1.7 is **not verified on a car**: whether the sound is
+audible at all, through which output, its delay against the picture are all unknown.
+
+**From 0.1.5 to 0.1.6:** update CINEDRIVE and `cinedrive-d` together (the versions must match). Your data and settings are kept. New in 0.1.6: https films without stops (a separate process, setting «TLS 1.2 для TorrServer», off by default), AC3, E-AC3, DTS and other sound, progressive JPEG posters, and the experiment «Название и постер на приборах (экспериментально)», off by default. The 0.1.6 player needs exactly glibc 2.27 (0.1.5 needed 2.17). 0.1.6 was later run on a car by the owner (human report, CHANGELOG.md "0.1.7"); 0.1.7 has not been. Details: CHANGELOG.md.
 
 **From 0.1.3 to 0.1.5** (0.1.4 was never published): update CINEDRIVE and `cinedrive-d` together. «Аниме» is now a preset in
 «Фильтр»; «Смотреть» opens the list of sources and starts nothing by itself.
@@ -195,9 +211,9 @@ Remove **CINEDRIVE** in the Store, then **cinedrive-d** if nothing else needs it
   permissions, the tmpfs mount, service restarts, the order of the Store's install steps (the
   install check is written not to depend on it).
 - The player does play in desk tests: catalogue, search, sources and playback run from the wizard to
-  resume after a service restart (21 steps, also with the real player in Docker). **Not verified on a
-  car**: the picture on the display (op 19, frame file), speaker audio through MediaPlayer and A/V
-  sync (no automatic run checks audio at all), hardware decode (MSDK was only tested against a fake;
+  resume after a service restart (25 steps, also with the real player in Docker). **Not verified on a
+  car**: the picture on the display (op 19, frame file), speaker audio (since 0.1.7 one PCM stream into SmartX;
+  the desk tests write it into a FAKE device nobody hears) and A/V sync, hardware decode (MSDK was only tested against a fake;
   software H.264 may exceed the CPU budget), the park-gate signals.
 - https TorrServer relay: with 0.1.3 a film opened on the car, but the picture stood still without sound
   (owner report). The fix in 0.1.5 has not been tried on a car.

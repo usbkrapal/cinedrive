@@ -54,6 +54,17 @@ function sectionOf(ctx, screen) {
     return screen && (screen.section || screen.fromSection) || 'home';
 }
 
+/**
+ * The toast label's width: undefined (its own) when it fits, else the room the pill has inside the safe area
+ * (the main column, or the whole safe width without a rail, less the pill's padding and a margin), so a long
+ * unknown-error toast («… · сообщить: Настройки → Диагностика») wraps to two lines instead of running past it.
+ */
+function toastTextWidth(ctx, text, railed) {
+    const t = ctx.theme;
+    if (!ctx.text || !ctx.view || !text) return undefined;
+    const room = (railed ? mainWidth(ctx) : ctx.view.safe.w) - 4 * t.space(4);
+    return Math.ceil(ctx.text.measure(text, t.type.secondary)) > room ? room : undefined;
+}
 /** Shows a short message at the bottom of the current screen for ms (default 2.5 s). */
 function toast(host, text, ms) {
     // The message lives on the host, not only on the scene node: a rebuild that comes right after (the
@@ -64,7 +75,7 @@ function toast(host, text, ms) {
     const token = host._toastToken;
     host._toast = { text: String(text), token: token };
     const n = host.scene.find('toast'), label = host.scene.find('toast:label');
-    if (n && label) { label.set({ text: String(text) }); n.set({ visible: true }); }
+    if (n && label) { label.set({ text: String(text), width: host.view ? toastTextWidth(host.screenCtx(), String(text), !!host.scene.find('rail')) : undefined }); n.set({ visible: true }); }
     host.later(ms || 2500, () => {
         if (host._toastToken !== token) return;
         host._toast = null;
@@ -116,7 +127,7 @@ function frame(ctx, railId, main, layers) {
     root.add(body);
     const ts = app && app.host && app.host._toast;
     const pill = ui.Row({ key: 'toast', visible: !!ts, alignX: 'center', alignY: 'end', padding: [t.space(2), t.space(4)], background: t.colors.surfaceHigh, radius: t.radius.pill, border: { width: 2, color: t.colors.outline } });
-    pill.add(ui.Text({ key: 'toast:label', text: ts ? ts.text : ' ', style: t.type.secondary, color: t.colors.text }));
+    pill.add(ui.Text({ key: 'toast:label', text: ts ? ts.text : ' ', style: t.type.secondary, color: t.colors.text, maxLines: 2, width: toastTextWidth(ctx, ts ? ts.text : '', railId !== null) }));
     root.add(ui.Stack({ key: 'toast-layer', fill: true, padding: [0, 0, t.space(4), railId !== null ? railWidth(ctx) : 0] }).add(pill));
     (layers || []).forEach(l => { if (l) root.add(l); });
     return root;
@@ -174,11 +185,9 @@ function cardHeight(ctx, size, lines) {
     return size.h + (lines != null ? lines : 2) * (t.space(1) + lh);
 }
 
-/** «Не удалось загрузить ряд», with the reason when it is a network one (DNS, TLS, ...: contract 1.1). */
+/** «Не удалось загрузить ряд: <reason>» (a known error's text, or «Неизвестная ошибка: <code>»). */
 function rowErrorText(app, e) {
-    const code = e && e.code;
-    if (['dns', 'tls', 'unreachable', 'timeout', 'rate_limited', 'auth'].indexOf(code) >= 0) return app.t('home.rowErrorWhy', { msg: errorText(app, { code: code }) });
-    return app.t('home.rowError');
+    return app.t('home.rowErrorWhy', { msg: errorText(app, e || {}) });
 }
 
 /**
@@ -196,9 +205,14 @@ function cardRow(ctx, key, title, state, renderItem, opts) {
     if (state.status === 'loading') {
         for (let i = 0; i < (o.skeletons || 7); i++) sv.add(ui.Column({ key: key + ':sk' + i, gap: t.space(1) }).add(ui.Skeleton(key + ':skp' + i, size.w, size.h, t), ui.Skeleton(key + ':skt' + i, Math.round(size.w * 0.7), 20, t, t.radius.sm)));
     } else if (state.status === 'error') {
+        // the error rule: an UNKNOWN error also offers «Сообщить разработчику» beside «Повторить»
+        const info = errorInfo(app, state.error || {});
+        const acts = ui.Row({ key: key + ':errActs', gap: t.space(2), align: 'center' });
+        if (o.onRetry) acts.add(ui.Button({ key: key + ':retry', label: app.t('common.retry'), variant: 'secondary', onPress: o.onRetry }, t));
+        if (!state.errorText && state.error && !info.known) acts.add(reportControl(ctx, key + ':report', o.report || (() => errorReport(app, topScreenId(ctx), o.op || 'row', state.error, { prefix: 'row.error', title: title })), null, { width: Math.min(700, mainWidth(ctx) - t.space(12)) }));
         sv.add(ui.Column({ key: key + ':err', gap: t.space(2), padding: [t.space(2), 0] }).add(
             ui.Text({ key: key + ':errText', text: state.errorText || rowErrorText(app, state.error), style: t.type.body, color: t.colors.danger }),
-            o.onRetry ? ui.Button({ key: key + ':retry', label: app.t('common.retry'), variant: 'secondary', onPress: o.onRetry }, t) : null));
+            acts.children.length ? acts : null));
     } else if (!state.items || !state.items.length) {
         sv.add(ui.Text({ key: key + ':empty', text: o.emptyText || app.t('home.rowEmpty'), style: t.type.body, color: t.colors.textDim }));
     } else {
@@ -272,19 +286,54 @@ function header(ctx, key, title, extras, opts) {
 }
 
 /**
- * «Сообщить разработчику» (ADR-0028) is offered only when Core has the report command (caps 'report',
- * API 1.2), Core is up and the car is parked (the UI's park gate; Core does not read vehicle signals).
+ * Why «Сообщить разработчику» (ADR-0028) cannot be offered now: '' = it can; 'moving' (the UI's park gate
+ * does not read parked; Core does not read vehicle signals; unknown counts as moving), 'core' (Core is not
+ * up), 'unsupported' (a Core without the report command: no caps 'report', API < 1.2).
  */
-function canReport(app) {
-    if (!app || !app.core || !app.core.up || (app.drive && app.drive.moving())) return false;
+function reportBlocker(app) {
+    if (!app || !app.core) return 'core';
+    if (app.drive && app.drive.moving()) return 'moving';
+    if (!app.core.up) return 'core';
     const caps = app.core.hello && app.core.hello.caps;
-    return Array.isArray(caps) && caps.indexOf('report') >= 0;
+    return Array.isArray(caps) && caps.indexOf('report') >= 0 ? '' : 'unsupported';
+}
+function canReport(app) { return reportBlocker(app) === ''; }
+/** The short dim line that says why the report button is not there (never a silent gap, owner's 0.1.6 car report). */
+function reportWhyText(app, why) {
+    if (why === 'moving') {
+        let r = '';
+        try { r = app.drive && app.drive.reason ? String(app.drive.reason() || '') : ''; } catch (e) { r = ''; }
+        // the gate's reason in words (no raw English token on screen): «нет сигнала скорости от машины»
+        const g = r ? app.t('report.why.gate.' + r) : '';
+        return g && g !== 'report.why.gate.' + r ? app.t('report.why.movingReason', { r: g }) : app.t('report.why.moving');
+    }
+    return app.t('report.why.' + (why || 'core'));
+}
+/** The report button's props for a button row (messageBox, buttonRow); null when it cannot be offered. */
+function reportSpec(ctx, key, reportArgs, label) {
+    const app = ctx.app;
+    if (!canReport(app)) return null;
+    return { key: key, label: label || app.t('report.button'), onPress: () => app.openReport(typeof reportArgs === 'function' ? reportArgs() : reportArgs) };
 }
 /** The report button for a failure shown on persistent UI (never a toast); null when not offered. */
 function reportButton(ctx, key, reportArgs, label) {
-    const app = ctx.app;
-    if (!canReport(app)) return null;
-    return button(ctx, { key: key, label: label || app.t('report.button'), onPress: () => app.openReport(typeof reportArgs === 'function' ? reportArgs() : reportArgs) });
+    const p = reportSpec(ctx, key, reportArgs, label);
+    return p ? button(ctx, p) : null;
+}
+/**
+ * The report button, or (when it cannot be offered) a short dim note with the reason, key + ':why'. The
+ * reason is logged once per change (ui_log), so a report sent later shows why the button was missing.
+ */
+function reportControl(ctx, key, reportArgs, label, opts) {
+    const app = ctx.app, o = opts || {}, t = ctx.theme;
+    const b = reportButton(ctx, key, reportArgs, label);
+    if (b) return b;
+    const why = reportBlocker(app), text = reportWhyText(app, why);
+    if (app && app.log) {
+        const seen = app._reportWhy || (app._reportWhy = Object.create(null));
+        if (seen[key] !== why) { seen[key] = why; try { app.log.info('report button ' + key + ' not offered: ' + why); } catch (e) { /* log gone */ } }
+    }
+    return ui.Text({ key: key + ':why', text: text, style: t.type.secondary, color: t.colors.textDim, maxLines: 2, width: o.width, shrink: o.width ? undefined : 1 });
 }
 
 /** A row of buttons. */
@@ -346,20 +395,118 @@ function dialog(ctx, key, title, text, buttons, opts) {
     return ui.Dialog(key, t, kids, { visible: o.visible, width: o.width });
 }
 
-/** Localized error text for a Core / player error. */
-function errorText(app, e) {
-    const code = e && e.code || 'internal';
-    if (code === 'not_configured' && e.detail) {
-        const k = 'err.not_configured.' + String(e.detail).split(':')[0];
-        const s = app.t(k);
-        if (s !== k) return s;
+/*
+ * The error rule (owner, 0.1.6 car report; docs/UI.md «Errors»): an error the UI shows in a window, panel or
+ * note is either KNOWN (a mapped code: the user reads what happened and, where obvious, what to do) or
+ * UNKNOWN (internal faults, unexpected codes, exceptions: «Неизвестная ошибка: <code>» plus «Сообщить
+ * разработчику», which opens the report preview; ADR-0028: parked only, sent only by «Отправить»).
+ * One table: the err.* strings of cd_strings.js (player-only codes also player.errorCode.*); the codes
+ * below are UNKNOWN even when a string exists for them.
+ */
+const UNKNOWN_CODES = ['internal', 'player_down', 'bad_args', 'bad_state', 'unknown_cmd', 'too_large', 'read_only', 'too_long', 'ECONFIG', 'ui_build', 'player_timeout',
+    'bad_url', 'decoder_init', 'out_of_memory', 'bad_json', 'bad_request', 'not_implemented', 'hello_required', 'short_audio', 'no_audio'];
+const CODE_RE = /^[A-Za-z0-9_.-]{1,40}$/;
+/**
+ * upstream is a remote server's error only when Core names its HTTP status ('parser:p1 HTTP 502'). Without one
+ * it is Core's catch-all (core_errors.toIpcError default): an exception in CINEDRIVE's own client code, an
+ * answer it could not read, 'relay', 'player <code>', so UNKNOWN even with a service name ('tmdb', 'torrserver:<id>').
+ */
+function upstreamKnown(detail) {
+    return /HTTP \d{3}/.test(String(detail || ''));
+}
+/**
+ * Error -> {code, known, text}. text: the localized message (known) or «Неизвестная ошибка: <code>».
+ * @param {Object} app
+ * @param {{code?: string, detail?: string}} e
+ */
+function errorInfo(app, e) {
+    const raw = e && e.code, code = typeof raw === 'string' && CODE_RE.test(raw) ? raw : 'internal';
+    const t = k => { const s = app.t(k); return s !== k ? s : null; };
+    let text = null;
+    if (UNKNOWN_CODES.indexOf(code) < 0) {
+        if (code === 'not_configured') text = (e.detail && t('err.not_configured.' + String(e.detail).split(':')[0])) || t('err.not_configured');
+        else if (code === 'upstream') {
+            if (upstreamKnown(e.detail)) { const h = /HTTP (\d{3})/.exec(String(e.detail)); text = t('err.upstream') + (h ? ' (HTTP ' + h[1] + ')' : ''); }
+        } else text = t('err.' + code);
     }
-    const s = app.t('err.' + code);
-    return s !== 'err.' + code ? s : app.t('err.generic', { code: code });
+    if (text) return { code: code, known: true, text: text };
+    return { code: code, known: false, text: app.t('err.unknown', { code: code }) };
+}
+/** Localized error text for a Core / player error (known: its message; unknown: «Неизвестная ошибка: <code>»). */
+function errorText(app, e) { return errorInfo(app, e).text; }
+
+/**
+ * An error that only a toast shows (no persistent place on its screen: a failed save, a pager page, a player
+ * command): an UNKNOWN one is kept as app.lastError, so Diagnostics shows it with «Отправить отчёт» (which
+ * then carries it), and its toast says where to report it. Returns the error's info.
+ */
+function noteError(app, e, op) {
+    const info = errorInfo(app, e);
+    if (!info.known && app) {
+        const top = app.host && app.host.topScreen ? app.host.topScreen() : null;
+        app.lastError = { code: 'toast:' + info.code, op: String(op || '').slice(0, 64) || undefined, screen: top && top.id || 'unknown', at: Date.now(), message: info.text, detail: e && e.detail ? String(e.detail).slice(0, 200) : undefined };
+        if (e && typeof e.cause === 'string') app.lastError.cause = e.cause;
+        try { if (app.log) app.log.warn('unknown error ' + info.code + (op ? ' in ' + op : '') + ' (Diagnostics offers the report)'); } catch (x) { /* log gone */ }
+    }
+    return info;
+}
+/** An UNKNOWN toast-only error is kept this long for Diagnostics and its manual report (then it is stale). */
+const LAST_ERROR_MS = 30 * 60 * 1000;
+/** app.lastError while it is fresh (younger than LAST_ERROR_MS); an older one is dropped. */
+function lastError(app) {
+    const le = app && app.lastError;
+    if (!le) return null;
+    const now = Date.now();                      // noteError stamps Date.now() too
+    if (!(le.at > 0) || now - le.at > LAST_ERROR_MS || now < le.at - 60000) { app.lastError = null; return null; }
+    return le;
+}
+/** A report that carried app.lastError went out (sent or queued): it is not attached to the next one. */
+function reportDone(app, args) {
+    if (app && args && args.error && app.lastError && args.error === app.lastError) app.lastError = null;
+}
+/** The short toast for an error (noteError: an UNKNOWN one adds «сообщить: Настройки → Диагностика»). text: the toast's own text. */
+function toastError(app, e, op, text, ms) {
+    const info = noteError(app, e, op);
+    const msg = text || info.text;
+    app.toast(info.known ? msg : app.t('err.toastUnknown', { msg: msg }), ms || (info.known ? undefined : 4000));
+    return info;
+}
+
+/**
+ * report.preview arguments for an error shown on a screen (screen_report.previewArgs sanitizes them).
+ * origin: where the button is; the contract has sources / player / settings / diagnostics (CORE_API §9.2):
+ * any other screen goes as 'diagnostics', its id in error.screen and app.screen.
+ */
+function errorReport(app, screen, op, e, extra) {
+    const info = errorInfo(app, e), x = extra || {}, base = String(screen || 'unknown').split(':')[0];
+    const origin = ['sources', 'player', 'settings'].indexOf(base) >= 0 ? base : 'diagnostics';
+    const err = { code: (x.prefix || base + '.error') + ':' + info.code, op: op || undefined, screen: base, at: Date.now(), message: x.message || info.text };
+    if (e && typeof e.cause === 'string') err.cause = e.cause;
+    if (e && e.detail) err.detail = String(e.detail).slice(0, 200);
+    if (x.title) err.title = x.title;
+    return { kind: 'error', origin: origin, error: err };
+}
+
+/** The id of the screen on top (for report arguments). */
+function topScreenId(ctx) { const h = ctx.host || (ctx.app && ctx.app.host), s = h && h.topScreen ? h.topScreen() : null; return s && s.id || 'unknown'; }
+
+/**
+ * messageBox for an error (load failures of whole screens): title, the error's text, buttons; an UNKNOWN
+ * error adds «Сообщить разработчику» to the buttons (or a dim line why it is not offered).
+ */
+function errorBox(ctx, key, title, err, buttons, reportArgs, opts) {
+    const app = ctx.app, t = ctx.theme, o = opts || {}, info = errorInfo(app, err);
+    const list = (buttons || []).slice();
+    const rep = info.known ? null : reportSpec(ctx, key + ':report', reportArgs || (() => errorReport(app, topScreenId(ctx), o.op || '', err)));
+    if (rep) list.push(rep);
+    const box = messageBox(ctx, key, title, info.text, list);
+    if (!info.known && !rep) box.add(reportControl(ctx, key + ':report', null, null, { width: Math.min(1100, mainWidth(ctx) - t.space(12)) }));
+    return box;
 }
 
 module.exports = {
     RAIL: RAIL, RAIL_LOCKED_MOVING: RAIL_LOCKED_MOVING, MAX_GRID_PAGES: MAX_GRID_PAGES, railWidth: railWidth, mainWidth: mainWidth, railMetrics: railMetrics, railLabelRoom: railLabelRoom, sectionOf: sectionOf, toast: toast, frame: frame, page: page,
     heading: heading, para: para, posterSize: posterSize, posterCard: posterCard, cardHeight: cardHeight, cardMeta: cardMeta, cardRow: cardRow,
-    choiceRow: choiceRow, buttonRow: buttonRow, button: button, backButton: backButton, header: header, canReport: canReport, reportButton: reportButton, radio: radio, netBannerText: netBannerText, SELECTED: SELECTED, chipRows: chipRows, messageBox: messageBox, dialog: dialog, errorText: errorText
+    choiceRow: choiceRow, buttonRow: buttonRow, button: button, backButton: backButton, header: header, canReport: canReport, reportBlocker: reportBlocker, reportWhyText: reportWhyText, reportSpec: reportSpec, reportButton: reportButton, reportControl: reportControl, radio: radio, netBannerText: netBannerText, SELECTED: SELECTED, chipRows: chipRows, messageBox: messageBox, dialog: dialog, errorText: errorText,
+    errorInfo: errorInfo, errorReport: errorReport, lastError: lastError, reportDone: reportDone, LAST_ERROR_MS: LAST_ERROR_MS, noteError: noteError, toastError: toastError, errorBox: errorBox, UNKNOWN_CODES: UNKNOWN_CODES
 };

@@ -30,7 +30,8 @@ driving» armed the player is the same as parked. Its controls do not give the s
    the 3 s rule. Coming back from any of them, and on a new renderer connection, the controls are shown first. A hide
    done by the renderer itself (camera, its own popup rule) is known from `X_STATE`: the next frame covers nothing, and
    nothing is covered until the renderer reports us on screen again. After our own SHOW 0 the current frame is sent before SHOW 1.
-7. **In motion** the small «Выключить видео» control stays on screen at all times.
+7. **In motion** the small «Выключить видео» control stays on screen at all times. *Superseded in 0.1.7 by ADR-0020
+   revision 6: the player has no off button; with the controls hidden the film is bare in motion too.*
 8. **Setting** `player.fullScreen` («Видео на весь экран»), default on. A Core without the key counts as off.
 9. **Fallbacks** to the app area:
    - always, when the renderer is not native, lacks touch, video or the front gate, reports no app area, or the

@@ -158,6 +158,13 @@ the fetched URL; version **UNKNOWN** until we pin one.
 - **Decision:** MIT files (`apps/media/*` except the two third-party files) may be copied with the
   MIT notice. `cluster_render_client.js` may be used verbatim only as a separate MPL-2.0 file with
   its header (MPL is file-level copyleft). `tools/airplay`: study only.
+- 0.1.7 PCM (ADR-0004 revision 5): a later media-client checkout read for facts only (`receiver.c`,
+  `SPDX-License-Identifier: GPL-3.0-or-later`; `ownsound.js`): the MediaSink device name, its 8 channels and that it
+  waits for sound before showing a card. **Nothing copied**: no code, no bytes, no constants beyond the public device
+  name. The silent car card is made from our own frame: in the player by `cd_at_silent_adts()` (FFmpeg's native AAC
+  encoder on zeros, `native/player/src/atrans.c`, printed by `native/player/test/test_card --emit-frame FILE`), and
+  for the FAKE player by `dev/lib/silent_adts.js` (a 14-byte AAC-LC frame written bit by bit from the AAC syntax, MIT,
+  ours). No media-client card file or bytes are in the repository or the release.
 
 ### 2.5 YouROK/TorrServer
 
@@ -236,6 +243,8 @@ the fetched URL; version **UNKNOWN** until we pin one.
 - **Decision:** reuse is allowed, but CINEDRIVE inherits the notices: Leon Pllana (MGU Browser) and
   cauliflowermossgrape (kit) copyright lines must travel with any copied file. `native/jpeg_frame.c`
   and `native/audio_bridge.c` must keep their SPDX headers.
+- 0.1.7: `native/player/src/pcm.c` `cd_pcm_lock_check` is derived from `native/audio_bridge.c` `check_lock` (MIT,
+  "Copyright (c) 2026 Leon Pllana"), with the notice in `THIRD_PARTY_NOTICES.md`.
 
 ---
 

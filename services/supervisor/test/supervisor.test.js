@@ -14,7 +14,7 @@ function tick() { return new Promise(r => setImmediate(r)); }
 
 function make(opts) {
     opts = opts || {};
-    const r = fakeRoot({ app: opts.app === undefined ? APP : opts.app });
+    const r = fakeRoot({ app: opts.app === undefined ? APP : opts.app, group: opts.group });
     roots.push(r);
     const timers = fakeTimers(), spawn = fakeSpawner(), statuses = [];
     const sup = createSupervisor(Object.assign({
@@ -192,11 +192,31 @@ describe('supervisor: lifecycle', () => {
         const t = make();
         t.sup.start();
         const s = t.last();
-        assert.deepStrictEqual(Object.keys(s).sort(), ['appUid', 'at', 'children', 'mediaTmpfs', 'pid', 'schema', 'state', 'tool', 'version']);
+        assert.deepStrictEqual(Object.keys(s).sort(), ['appUid', 'at', 'audio', 'children', 'mediaTmpfs', 'pid', 'schema', 'state', 'tool', 'version']);
         assert.strictEqual(s.tool, 'cinedrive-d');
         assert.ok(!/https?:|password|apikey|token|secret/i.test(JSON.stringify(s)));
         assert.strictEqual(s.children.core.state, 'running');
         assert.ok(Number.isInteger(s.children.core.pid));
+    });
+
+    it('status.audio: the player audio group; a missing group is a warning only', () => {
+        const warns = [], infos = [];
+        let t = make({ group: 'video:x:44:\nmgu_alsa:x:2023:\nent_alsa:x:2024:\n', sup: { log: { info: m => infos.push(m), warn: m => { if (/audio/.test(m)) warns.push(m); }, error() {} } } });
+        t.sup.start();
+        assert.strictEqual(t.last().state, 'running');
+        assert.deepStrictEqual(t.last().audio, { group: 'mgu_alsa', gid: 2023, smartxPlugin: false });
+        assert.deepStrictEqual(t.spawn.live('player')[0].args, ['player', '--app-uid', '12345'], 'the launcher reads the group itself');
+        assert.deepStrictEqual(warns, ['audio group mgu_alsa gid 2023; SmartX ALSA plugin not found']);
+        warns.length = 0;
+        t = make({ sup: { log: { info() {}, warn: m => { if (/audio/.test(m)) warns.push(m); }, error() {} } } });
+        t.sup.start();
+        assert.strictEqual(t.last().state, 'running', 'no group: still running');
+        assert.strictEqual(t.spawn.live('player').length, 1, 'and the player is started');
+        assert.deepStrictEqual(t.last().audio, { group: 'mgu_alsa', gid: null, smartxPlugin: false, reason: 'missing' });
+        assert.deepStrictEqual(warns, ['warning: no usable audio group mgu_alsa (missing); film sound will be silent; SmartX ALSA plugin not found']);
+        t.spawn.live('player')[0].exit(1);
+        t.timers.advance(1000);
+        assert.strictEqual(warns.length, 1, 'the same warning is not repeated on every player restart');
     });
 
     it('a bad version string is not passed to the launcher', () => {

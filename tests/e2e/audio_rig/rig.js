@@ -102,7 +102,7 @@ async function main() {
     let ctlId = 1;
     ctl.on('data', () => {}); ctl.on('error', () => {});
     ctl.write(JSON.stringify({ id: ctlId++, cmd: 'hello', proto: 1, app: 'cinedrive-core' }) + '\n');
-    // --audio-tag on: Core's tag for the car's media display (player.carInfo), a FIXTURE title and a 30 KB FIXTURE "poster"
+    // --audio-tag on: Core's tag for the car's media display (always built since 0.1.7), a FIXTURE title and a 30 KB FIXTURE "poster"
     const audioTag = arg['audio-tag'] === 'on' ? code('packages/core/car_media_tag.js').buildId3({ title: 'FIXTURE Фильм',
         jpeg: Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.alloc(30000, 0x46), Buffer.from([0xff, 0xd9])]) }).toString('base64') : null;
     /** What Core's playback.prepare does, without Core. */

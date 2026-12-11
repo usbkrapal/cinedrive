@@ -67,7 +67,8 @@ const SETTINGS = {
     'player.audioLang': { group: 'player', type: 'enum', values: ['auto', 'ru', 'en', 'original', 'any'], default: 'auto' },
     'player.maxResolution': { group: 'player', type: 'enum', values: ['720p', '1080p', '2160p'], default: '1080p' },
     'player.fullScreen': { group: 'player', type: 'bool', default: true },                  // ADR-0030
-    // 0.1.6, experimental: title and poster for the car's media display (car_media_tag.js, docs/PLAYER.md §4.3)
+    // legacy since 0.1.7, ignored: the car's media display always gets the title and poster (car_media_tag.js);
+    // still accepted and stored so that stored settings and older UIs keep working (docs/CORE_API.md)
     'player.carInfo': { group: 'player', type: 'bool', default: false },
     'player.allowHevc': { group: 'player', type: 'bool', default: false },                  // ADR-0003: gated
     'playback.drivingMode': { group: 'playback', type: 'enum', values: ['pause', 'audioOnly', 'videoForPassengers'], default: 'pause' },

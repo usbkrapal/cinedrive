@@ -3,6 +3,9 @@
 # Installed by mgu-deploy from the cinedrive-d tool package; whitelisted by recmgr from the next boot.
 # The supervisor restarts its children itself and never exits on their failure; Restart=always is
 # only the last resort. Values marked "design" are not verified on a car.
+# No User=/Group=/SupplementaryGroups= here: the player's uid and groups (its own group, video and,
+# when the one group rule allows it, mgu_alsa as primary and supplementary gid plus --smartx-gid) are
+# applied by cinedrive-launch from /etc/group at each start, not by this unit (ADR-0024).
 [Unit]
 Description=CINEDRIVE service (Core + player supervisor)
 RequiresMountsFor=/var/opt

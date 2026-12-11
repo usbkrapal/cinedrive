@@ -71,7 +71,7 @@ function save(app, patch, opts) {
         if (!o.quiet) app.toast(app.t('settings.saved'));
         return true;
     }, e => {
-        app.toast(app.t('settings.saveFailed', { msg: kit.errorText(app, e) + (e && e.detail && e.code === 'bad_args' ? ' (' + String(e.detail).split(':')[0] + ')' : '') }), 4000);
+        kit.toastError(app, e, 'settings.set', app.t('settings.saveFailed', { msg: kit.errorText(app, e) + (e && e.detail && e.code === 'bad_args' ? ' (' + String(e.detail).split(':')[0] + ')' : '') }), 4000);
         return false;
     });
 }
@@ -126,7 +126,10 @@ function testResult(app, r) {
     if (r.status === 'ok') return { ok: true, text: app.t('settings.test.ok', { ms: r.latencyMs != null ? r.latencyMs : '?' }) + (r.version ? ' · ' + r.version : '') + (via ? ' · ' + via : '') };
     const cause = typeof r.cause === 'string' && CAUSE_RE.test(r.cause) ? r.cause : '';
     const byCause = cause && (r.status === 'unreachable' || r.status === 'tls' || r.status === 'timeout' || r.status === 'dns') ? known(app, 'settings.test.cause.' + cause) : null;
-    let msg = byCause || known(app, 'settings.test.' + r.status) || kit.errorText(app, { code: r.status });
+    const named = byCause || known(app, 'settings.test.' + r.status);
+    // the error rule: a status without its own text is an UNKNOWN error (Settings adds «Сообщить разработчику»)
+    const info = named ? null : kit.errorInfo(app, { code: r.status });
+    let msg = named || info.text;
     const extra = [];
     const det = detailText(app, r);
     if (det) extra.push(det);
@@ -134,7 +137,7 @@ function testResult(app, r) {
     if (r.clockSuspect === true) extra.push(app.t('settings.test.clock'));
     if (via) extra.push(via);
     if (extra.length) msg += ' · ' + extra.join(' · ');
-    return { ok: false, text: app.t('settings.test.fail', { msg: msg }), cause: cause || null, status: r.status };
+    return { ok: false, text: app.t('settings.test.fail', { msg: msg }), cause: cause || null, status: r.status, known: info ? info.known : true };
 }
 /** settings.test of a saved entry -> a short localized result line. */
 function testText(app, r) { return testResult(app, r).text; }
@@ -142,7 +145,7 @@ function testText(app, r) { return testResult(app, r).text; }
 function runTestResult(app, kind, entryId) {
     const a = { kind: kind };
     if (entryId) a.entryId = entryId;
-    return app.call('settings.test', a).then(r => testResult(app, r), e => ({ ok: false, text: app.t('settings.test.fail', { msg: kit.errorText(app, e) }), status: (e && e.code) || 'internal' }));
+    return app.call('settings.test', a).then(r => testResult(app, r), e => { const info = kit.errorInfo(app, e); return { ok: false, text: app.t('settings.test.fail', { msg: info.text }), status: info.code, known: info.known }; });
 }
 function runTest(app, kind, entryId) { return runTestResult(app, kind, entryId).then(r => r.text); }
 

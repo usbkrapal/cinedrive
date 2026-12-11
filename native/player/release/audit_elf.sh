@@ -14,6 +14,8 @@
 #      filter. No protocol, no muxer, no device, no filter, no hwaccel, one encoder (aac).
 #      (test_audit.sh, run by in_container.sh, proves that extra components of each kind fail.)
 #   6. with FFMPEG_CONFIG_H: CONFIG_GPL 0, CONFIG_NONFREE 0, CONFIG_VERSION3 0
+#   7. 0.1.7 PCM (docs/PLAYER.md §4.3b): libasound is loaded with dlopen, never linked (not in NEEDED, no snd_*
+#      import), and both compiled-in SmartX device strings are in the binary
 set -eu
 BIN=${1:?usage: audit_elf.sh BINARY [config.h]}
 CONF=${2:-}
@@ -44,6 +46,11 @@ for n in $NEEDED; do
     esac
 done
 ok "NEEDED: $NEEDED"
+echo " $NEEDED" | grep -q ' libasound' && bad "libasound is linked (it must be loaded with dlopen)" || ok "libasound not in NEEDED"
+readelf --dyn-syms -W "$BIN" | awk '$7 == "UND" { print $8 }' | grep -q '^snd_' && bad "snd_* symbols imported" || ok "no snd_* imports"
+for dev in 'smartx:MediaSink_AudioOut_Front_CF_48_COMBINED_STEREO_MULTICHANNEL' 'plug:smartx:CarLifeMedia_CF_48_STEREO' 'libasound.so.2'; do
+    LC_ALL=C grep -a -q -F "$dev" "$BIN" && ok "string $dev" || bad "string $dev missing"
+done
 
 DYN=$(readelf -d -W "$BIN")
 echo "$DYN" | grep -q '(RPATH)\|(RUNPATH)' && bad "RPATH/RUNPATH set" || ok "no RPATH/RUNPATH"

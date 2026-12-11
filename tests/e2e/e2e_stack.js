@@ -25,8 +25,12 @@ function waitSocket(p, ms) {
 }
 
 /**
- * @param {{dir: string, certFile: string, tmdbOrigin: string, playerBin?: string, nodeBin?: string, hw?: string, shmDir?: string, tmdbKey?: string}} o
+ * @param {{dir: string, certFile: string, tmdbOrigin: string, playerBin?: string, nodeBin?: string, hw?: string, shmDir?: string, tmdbKey?: string, fakeAsound?: string}} o
  *   tmdbKey: the FIXTURE TMDB key handed to Core as CINEDRIVE_TMDB_KEY (stands in for the built-in key, ADR-0026)
+ *   fakeAsound: the test-only FAKE libasound.so.2 (native/player/test/fake_asound.c, built by release/build.sh): the REAL
+ *     player starts with --pcm-test --pcm-lib FILE --smartx-gid <our egid>; the fake records what its device consumed in
+ *     <dir>/asound.raw (S16LE stereo), its events in <dir>/asound.jsonl, makes the SmartX locks in <dir>/smartx and reads
+ *     new open faults from <dir>/asound_knobs.txt at every open (paths.asound*)
  *   shmDir: where the FAKE player writes its MGVF file (the emulator reads <repo>/.dev/shm); default <dir>/shm
  * @returns {Promise<{paths: object, env: object, startCore: Function, stopCore: Function, stop: Function, kind: string}>}
  */
@@ -35,7 +39,9 @@ async function startStack(o) {
     const p = {
         state: path.join(dir, 'state'), core: path.join(dir, 'core.sock'), player: path.join(dir, 'player.sock'),
         ctl: path.join(dir, 'player-ctl.sock'), shm: o.shmDir || path.join(dir, 'shm'), media: path.join(dir, 'media'),
-        coreLog: path.join(dir, 'core.log'), playerLog: path.join(dir, 'player.log')
+        coreLog: path.join(dir, 'core.log'), playerLog: path.join(dir, 'player.log'),
+        asoundOut: path.join(dir, 'asound.raw'), asoundLog: path.join(dir, 'asound.jsonl'),
+        asoundKnobs: path.join(dir, 'asound_knobs.txt'), smartxDir: path.join(dir, 'smartx')
     };
     [p.state, p.media].forEach(mkdir);
     if (!o.shmDir) mkdir(p.shm);
@@ -51,8 +57,17 @@ async function startStack(o) {
     let player;
     if (o.playerBin) {
         const mgvf = path.join(p.shm, 'mgu-video-cinedrive');
-        player = spawnLogged(o.playerBin, ['--socket', p.player, '--ctl-socket', p.ctl, '--mgvf', mgvf, '--media-dir', p.media,
-            '--hw', o.hw || 'off'], process.env, p.playerLog);
+        const args = ['--socket', p.player, '--ctl-socket', p.ctl, '--mgvf', mgvf, '--media-dir', p.media, '--hw', o.hw || 'off'];
+        let env = process.env;
+        if (o.fakeAsound) {
+            // test seam only (docs/PLAYER.md §4.3b): the FAKE device; our egid stands in for mgu_alsa (the ADOPT/STRICT lock rule)
+            mkdir(p.smartxDir);
+            fs.writeFileSync(p.asoundKnobs, '');
+            args.push('--pcm-test', '--pcm-lib', o.fakeAsound, '--smartx-gid', String(process.getegid()));
+            env = Object.assign({}, process.env, { FAKE_ASOUND_OUT: p.asoundOut, FAKE_ASOUND_LOG: p.asoundLog,
+                FAKE_ASOUND_LOCKDIR: p.smartxDir, FAKE_ASOUND_KNOBS: p.asoundKnobs });
+        }
+        player = spawnLogged(o.playerBin, args, env, p.playerLog);
     } else {
         player = spawnLogged(node, [path.join(ROOT, 'dev', 'fake_player.js'), '--sock', p.player, '--ctl', p.ctl, '--shm-dir', p.shm, '--quiet'], process.env, p.playerLog);
     }
@@ -77,6 +92,7 @@ async function startStack(o) {
     await startCore();
     return {
         kind: o.playerBin ? 'real' : 'fake',
+        fakeAsound: !!(o.playerBin && o.fakeAsound),
         paths: p,
         env: { CINEDRIVE_CORE_SOCK: p.core, CINEDRIVE_PLAYER_SOCK: p.player },
         kids: kids,

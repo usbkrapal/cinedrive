@@ -48,11 +48,10 @@ jobs:
         run: |
           node test/run.js
           sh test/node8.sh
-      - name: Native files (Ubuntu 18.04, glibc 2.27) and root container test
+      - name: Native files (Ubuntu 18.04, glibc 2.27)
         run: |
           node tools/gen_paths.js --check
           sh release/docker_build.sh build/native
-          sh native/launcher/test/run_docker.sh
       # the player's built-in version string and BUILDINFO follow the tag (checked above)
       - name: Player release binary (player area)
         env:
@@ -63,6 +62,13 @@ jobs:
             exit 1
           fi
           sh native/player/release/build_docker.sh build/player
+      # Plan 0.1.7 §4.1 case 7 (R3.3) as a release gate: the launcher's exact argv (incl.
+      # --smartx-gid) must start this release player; no skip without a player.
+      - name: Launcher argv starts the release player (root container test)
+        env:
+          CINEDRIVE_PLAYER_BIN: build/player/cinedrive-playerd
+          CINEDRIVE_REQUIRE_REAL_PLAYER: '1'
+        run: sh native/launcher/test/run_docker.sh
       # ADR-0026: the built-in TMDB key. The secret is passed to this one step only, as an environment
       # variable (never on a command line, never echoed). GitHub masks secret values in logs; build.py
       # fails when it is empty (no keyless release) and never prints it or the package contents.

@@ -6,7 +6,8 @@
 // gives handlers their request id (ctx.id), which the contract's `cancel {target}` needs.
 //
 //   const srv = createFakeServer({ path, proto: 1, version, caps, helloMode: 'close'|'reply',
-//                                  maxClients, handle(cmd, args, ctx) -> value | Promise });
+//                                  maxClients, helloExtra, handle(cmd, args, ctx) -> value | Promise });
+//   helloExtra: more members of the hello event (the player's 0.1.7 `pcm`)
 //   ctx = {conn, id, signal, event(name, body)}; throw fakeError('not_found', 'detail') for an err reply.
 //   await srv.listen(); srv.broadcast(name, body); await srv.close();
 // helloMode 'close' (core.sock): anything before hello -> {"ev":"error","code":"proto"} + close.
@@ -70,7 +71,7 @@ function createFakeServer(opts) {
                 if (msg.proto !== opts.proto) { protocolError('proto'); return; }
                 conn.ready = true;
                 conn.clientApp = typeof msg.app === 'string' ? msg.app.slice(0, 64) : null;
-                conn.send({ ev: 'hello', proto: opts.proto, version: opts.version || '0', caps: (opts.caps || []).slice(), seq: ++conn.seq });
+                conn.send(Object.assign({}, opts.helloExtra || {}, { ev: 'hello', proto: opts.proto, version: opts.version || '0', caps: (opts.caps || []).slice(), seq: ++conn.seq }));
                 if (opts.onReady) { try { opts.onReady(conn); } catch (e) { /* ignore */ } }
                 return;
             }

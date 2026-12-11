@@ -38,6 +38,12 @@ and [PLAYER_CLIENT.md](PLAYER_CLIENT.md) (sockets), [ARCHITECTURE.md](ARCHITECTU
   for finished ADTS files with `audioCut` (§4.3, 0.1.4). AC-3, E-AC-3, DTS, TrueHD, MP3, MP2, Opus, Vorbis,
   FLAC and PCM tracks (0.1.6) are decoded, mixed to stereo and encoded as AAC-LC by an audio thread into the
   same RAM store (§4.3a); any other audio codec is refused with `unsupported_audio_codec`.
+- Film sound in 0.1.7 (`open {audioRoute:"pcm"}`, §4.3b): every playable track (AAC included) is decoded to
+  S16 / 48 kHz stereo into a RAM ring and written by a writer thread as **one continuous PCM stream** into the
+  car's SmartX sound system (libasound loaded with `dlopen`; route `media_sink` or `carlife`, chosen by the UI
+  with `audioOut`). While the device plays, the clock follows the heard position (§5). The 0.1.7 UI uses only
+  this route; the `audioCut` route above stays in the player and its tests (default without `audioRoute`).
+  No fallback: when PCM cannot work the film plays silent on the free clock and the `audioOut` event names why.
 - Driving modes (ADR-0020) are decided by the UI; the player offers what they need: `video {on}`
   (park gate / armed drive lock), `pause`, `suspend` / `resume`, and closes the decoder after 60 s
   of video off (§4).
@@ -50,8 +56,8 @@ and [PLAYER_CLIENT.md](PLAYER_CLIENT.md) (sockets), [ARCHITECTURE.md](ARCHITECTU
 - Caps for the Source Selection Engine: `hello` and `status` report `codecs {h264, hevc}` as
   `hw` / `sw` / `none` (§7).
 
-Not done (§10): the RAM ring cache, `selectAudio`, `stats`, the PCM route, TLS, MKV `seek_slow`
-capping, any car measurement.
+Not done (§10): the RAM ring cache, `selectAudio`, `stats`, TLS, MKV `seek_slow` capping, any car
+measurement (the PCM route of 0.1.7 ran only against a FAKE libasound and alsa-lib's file plugin).
 
 ## 2. Files
 
@@ -67,10 +73,14 @@ capping, any car measurement.
 | `native/player/src/adts.[ch]` | AudioSpecificConfig parser, ADTS header builder |
 | `native/player/src/atrans.[ch]` | non-AAC sound → AAC-LC stereo 48 kHz ADTS packets with film times: decoder, libswresample, FFmpeg's AAC encoder, gaps and jumps (§4.3a) |
 | `native/player/src/tracks.[ch]` | audio tracks: title cleaning, language codes, `audioLangs` choice (pure) |
+| `native/player/src/quiet.[ch]` | quiet switch: the quietest window of energy blocks, dB against the average (pure, §4.3) |
 | `native/player/src/vdec.[ch]` | decoder front: probe → caps, MSDK first, libavcodec fallback, one send/receive API |
 | `native/player/src/msdk.[ch]` | own MSDK 1.x decode loop over dlopened `libmfxhw64.so` / `libva.so.1` / `libva-drm.so.1` (unverified on car) |
 | `native/player/third_party/mfx/` | Intel Media SDK API headers (MIT, class A, verbatim; provenance in its README) |
-| `native/player/src/player.[ch]` | session: demux thread, vout thread, clock, queue, audio files, events |
+| `native/player/src/pcm.[ch]` | 0.1.7: libasound by `dlopen`, the two fixed routes, the SmartX lock rule (derived from mgu-lampa `check_lock`, MIT), 2→8 channel expansion, the process switch (§4.3b) |
+| `native/player/src/aring.[ch]` | 0.1.7: the decoded-sound ring (S16 stereo blocks with film times; holes, late, align, floor, release; pure) |
+| `native/player/src/card.[ch]` | 0.1.7: the silent car card file (ID3 tag + silent AAC-LC frames; truncate then unlink) |
+| `native/player/src/player.[ch]` | session: demux thread, vout thread, audio thread, PCM writer thread (`cd-pcm`), clock, queue, audio files, events |
 | `native/player/src/main.c` | options, the two control sockets, session table, command validation, event ring, fail-safes |
 | `native/player/docker/Dockerfile` | dev build/test image (Debian 12, shared FFmpeg 5.1; ffmpeg CLI only for test clips) |
 | `native/player/test/test_*.c`, `check.h` | C unit tests (ctest; also run by the release build with gcc 7.5) |
@@ -78,6 +88,7 @@ capping, any car measurement.
 | `native/player/test/gen_media.sh` | synthetic fixture clips (testsrc2 + sine) generated in Docker |
 | `native/player/test/run_docker.sh`, `in_container.sh` | one command: dev build + unit + integration in Docker |
 | `native/player/test/fake_slow_dns.c` | TEST ONLY LD_PRELOAD shim: `getaddrinfo` hangs for `*.fixture-slow-dns.invalid`; `pread` hangs while `FAKE_PREAD_HANG_ARM` exists |
+| `native/player/test/fake_asound.c` | TEST ONLY FAKE `libasound.so.2` (real-time device on CLOCK_MONOTONIC; open/params/write/close faults and hangs, stalls, xruns, PPM, lock files; `FAKE_ASOUND_KNOBS`: open faults from a file read at every open, for a long-running player; records the consumed sound) for `--pcm-test --pcm-lib` |
 | `native/player/test/fake_msdk.c` | TEST ONLY FAKE libmfxhw64 + libva + HEVC plugin (decodes with libavcodec, hands out NV12 surfaces; can hang an open, a close or a decode call: `FAKE_MSDK_HANG`) |
 | `native/player/release/ffmpeg.lock` | pinned FFmpeg version, URL, SHA-256, release-key fingerprint, base image digest |
 | `native/player/release/ffmpeg_configure.sh` | the one FFmpeg configure line of the release |
@@ -118,12 +129,19 @@ cinedrive-playerd --socket /tmp/p.sock --ctl-socket /tmp/pc.sock --mgvf /dev/shm
 #          --mfx-lib P --va-lib P --va-drm-lib P --dri-node P --msdk-plugins-cfg P
 #          --vq-max-ms N --vq-max-bytes N --buffer-ms N --audio-max-bytes N
 #          --buffer-soft-wait-ms N (8000) --buffer-soft-ms N (5000) --low-mem-mb N (600, 0 = off)
+#          --mid-mem-mb N (1500, 0 = no middle step) --cut-max-bytes N (24 MiB)
 #          --meminfo PATH (tests only)
 #          --net-retry-ms N --suspend-timeout-ms N --orphan-ms N --threads N --idle-close-ms N
 #          --dns-lease PATH (default /run/mgu-uplink/lease.json; "" = system resolver only)
 #          --open-timeout-ms N (120000) --http-connect-ms N (5000) --http-header-ms N (60000)
 #          --http-idle-ms N (15000) --hw-open-timeout-ms N (10000) --stop-timeout-ms N (3000)
 #          --progress-ms N (500)   (§4.1, §4.4, §4.5; the tests shorten them)
+#          0.1.7 PCM (§4.3b): --smartx-gid N (none) --pcm-ring-ms N (3000, 500..10000)
+#          --pcm-latency-ms N (160, 40..500) --pcm-start-hold-ms N (1500, 0..5000)
+#          --pcm-open-timeout-ms N (5000) --pcm-stall-ms N (2000) --pcm-rawq-max-bytes N (32 MiB)
+#          tests only, each refused with exit 2 without --pcm-test: --pcm-lib PATH (a FAKE libasound)
+#          --pcm-test-device NAME (mgu-lampa's device name rule); --pcm-test also takes the lock directory
+#          from FAKE_ASOUND_LOCKDIR and keeps the ALSA_* environment
 # numbers are parsed strictly (whole value, range-checked: e.g. --peer-uid 0..2^31-2, --threads 1..8,
 # --orphan-ms / --suspend-timeout-ms 0..86400000); a bad value exits 2 (no atol: "abc" is not uid 0)
 ```
@@ -134,8 +152,10 @@ cinedrive-playerd --socket /tmp/p.sock --ctl-socket /tmp/pc.sock --mgvf /dev/shm
             control thread (main.c)                 demux thread                       vout thread
  player-ctl.sock ─► session table (url, auth) ─┐
  player.sock ─► JSON line ─► validate ─► cd_player_* ─► source (file | HTTP Range) ─► AVIO ─► libavformat
-            ◄── event ring (256, time coalesced) ◄─┤   video pkts ─► queue (≤90 s, ≤64 MiB) ─► vdec: MSDK | SW
+            ◄── event ring (256, time coalesced) ◄─┤   video pkts ─► queue (≤300 s, ≤192 MiB)─► vdec: MSDK | SW
                                                    │   audio pkts (AAC) ─► RAM store ─► audioCut: a-<n>.aac │
+                                                   │   pcm: audio pkts ─► audio thread ─► ring ─► cd-pcm ─► libasound (SmartX)
+                                                   │                                    heard position ─► clock (§5)│
                                                    └─ state machine (mutex) ◄──────── pacing vs clock ◄┘
                                                                                           ▼
                                                                          MGVF /dev/shm/mgu-video-<name>
@@ -179,7 +199,10 @@ cinedrive-playerd --socket /tmp/p.sock --ctl-socket /tmp/pc.sock --mgvf /dev/shm
   process (both clients reconnect, open session tokens are lost). A thread in uninterruptible kernel
   sleep can delay that exit. Quit with a thread still stuck uses `_exit(0)`: exit handlers could wait
   for it.
-- **Fail-safes**: UI disconnect → video off + pause; no UI client for `--orphan-ms` (30 s) → stop.
+- A wedged stop whose PCM writer is inside a libasound call (an open or a close that never returns; the
+  tick's watchdog cannot fire while the stop waits) switches PCM off for the process as well
+  (`open_timeout` / `alsa_stuck`, §4.3b): the next session does not open that device again.
+- **Fail-safes**: UI disconnect → video off + pause (+ `audioOut off` in a pcm session); no UI client for `--orphan-ms` (30 s) → stop.
   `PR_SET_DUMPABLE 0`, `RLIMIT_CORE 0`, `SIGPIPE` ignored. Logs carry the host only (never path,
   query, userinfo or headers); tests check this.
 
@@ -305,7 +328,7 @@ ARCHITECTURE §3).
   with implicit SBR). Packets that already carry ADTS sync are copied as they are.
 - **Store (0.1.4)**: every AAC packet goes, with its ADTS header, into a list in RAM. Packets that ended
   more than 5 s behind the position are dropped. A user seek empties the store; a video resync does not.
-  Cap `--audio-max-bytes` (16 MiB): the demuxer waits, but only while enough picture is queued (the start
+  Cap `--audio-max-bytes` (32 MiB since the quiet switch, 16 MiB before): the demuxer waits, but only while enough picture is queued (the start
   threshold). With less picture it reads on and drops sound, so a file whose sound lies far ahead of its
   picture never stops the film.
 - **Frame length and times come from us.** The release FFmpeg has no AAC decoder: packets have no duration, and
@@ -318,6 +341,37 @@ ARCHITECTURE §3).
   after that point − 10 ms) to the newest packet into a new file `<media-dir>/s<pid>-<n>/a-<id>.aac`, closes
   it and replies. The file never changes. Directory 0711, file 0644 (readable by the MediaPlayer,
   PLAYER_RESEARCH §5.5), ids only go up. The write runs without the lock.
+- **Size cap of one cut** (`--cut-max-bytes`, 24 MiB): the sound of one file ends early at this size (reply
+  `capped: true`, never `final`; not an error), so the two files on disk and their ID3 tags always fit the 64 MiB media
+  tmpfs (`services/supervisor/identity.json` `mediaTmpfsMB`). With the 32 MiB store this matters only for rich
+  multichannel AAC (24 MiB is 300 s at 640 kbit/s).
+- **Quiet switch** (`audioCut {…, quietFromMs, quietToMs, holeMs}`, cap `audio_quiet`; not verified on a car).
+  Why: the car's MediaPlayer stops the old file at once on `playFile` and starts the new one only after its own switch
+  time, about 0.5 s (the UI measures it as `gap` and learns it as `ahead.rot`, §2.4 of PLAYER_CLIENT.md). That
+  silence cannot be removed (one MediaPlayer, local files only, no gapless or queue API; ADR-0004 revision 4), so it is
+  placed where the film is quiet. With the three arguments (all or none, else `bad_request`; `holeMs` clamped to
+  50..3000) the player copies the stored AAC packets from `quietFromMs` − 100 ms to `quietToMs` + `holeMs` + 100 ms
+  under the lock (at most 20 s of sound), and without the lock decodes them with FFmpeg's `aac` decoder (in the release
+  build: `ffmpeg_configure.sh` enables it; one energy block per packet: the mean square over all channels). It takes
+  the quietest window of `holeMs` + 100 ms that starts in [max(`quietFromMs`, position + 400 ms), `quietToMs`], leaves
+  `minMs` after it and crosses no hole or refused packet (`src/quiet.c`; windows within 1 dB of the quietest, or
+  all below −100 dBFS, are a tie and the latest wins: the next file is cut at the ask and ends at the same film time
+  whenever the switch comes, so a later switch costs nothing, and a seek or pause before it makes it unneeded; with
+  the earliest, the audio rig's `seek/slow-calls` case lost about 2.5 % more sound than 0.1.6). The switch begins 50 ms
+  into the window and the cut starts `holeMs` after the switch: `startMs = switchMs + holeMs`, so a switch time off
+  by up to 50 ms either way still falls in the window, and the new file starts in sync exactly as a plain cut with
+  `aheadMs = holeMs` would. The reply adds `switchMs` (film time to call `playFile` at), `switchDueMonoMs` (when the
+  film clock reaches it; `dueMonoMs − holeMs`) and `quietDb` (the window's level against the average of the decoded
+  range, dB, −120..60). Copied AAC and AAC made from other sound (§4.3a) alike: both are ADTS in the same store.
+  If even the earliest switch would leave less than `minMs` of the sound read so far (and that is not the end of the
+  film's sound), the answer is `short_audio`, as for a plain cut: the UI then rotates later, when the file it gets is
+  longer (a quiet cut is made at the ask, so on a short lead it would mean more switches, not fewer).
+  **Fallback, never an error**: no such window (`quietWhy: "range"`), the decoder refuses more than a quarter of the
+  packets or cannot be opened (`"decode"`), a seek in the meantime (`"stale"`), or the decode took so long that the
+  switch has passed (`"late"`): the plain cut at position + `aheadMs`, no `switch*` fields. Without the arguments
+  the reply is exactly as before. Measured in Docker (laptop, not the car): the reply for a 13 s range comes after
+  12 ms (copied AAC) and 18 ms (AC-3 turned into AAC); the synthetic clips with 1.5 s of digital silence at 8.0-9.5 s
+  put the switch time of 0.5 s at 8.950-9.450 s (−120 dB) and 8.972-9.472 s (−95 dB).
 - **Holes**: a cut ends where the packet times leave the sound by more than 200 ms in total (differences up to
   5 ms per packet are rounding). MediaPlayer would play straight across a hole, and everything after it
   would be heard too early. If the next sound starts more than 500 ms after the asked point, the answer is
@@ -338,12 +392,13 @@ ARCHITECTURE §3).
 - `startMs` is the film time of the first sample; `dueMonoMs` the CLOCK_MONOTONIC ms at which the film clock
   reaches it; `final` = the file holds the last sound of the film.
 
-### Car media display (0.1.6, experimental, off by default)
+### Car media display (0.1.6; always on since 0.1.7)
 
 What the car's instrument cluster and «Сейчас играет» show comes from BMW's MediaPlayer, which is given only a file
 (`playFile` has no title argument; RideTube `native/jap-ridetube-d/README.md` "Track info"). Its time and length are
-those of the file it plays: for us one cut of a few seconds to 90 s, not the film. With the setting `player.carInfo`
-(«Название и постер на приборах», Settings → player) on:
+those of the file it plays: for us one cut of a few seconds to 300 s, not the film. (0.1.7: Core always builds
+the tag for a player with the cap `audio_tag`; the film's sound is PCM (§4.3b) and the tag goes in front of the silent
+car card instead of the cuts.)
 
 - Core makes one ID3v2.3 tag per session (`packages/core/car_media_tag.js`): `TIT2` the title («Фильм», «S1E2 Сериал»,
   UTF-16 with BOM), `APIC` the TMDB poster as it is (w154 JPEG, w92 when that is over 32 KiB; none on any failure; at most
@@ -365,7 +420,7 @@ those of the file it plays: for us one cut of a few seconds to 90 s, not the fil
   longer than its samples, an ID3 `TLEN`) would make it wait for, or seek into, sound that is not there, the 0.1.3
   freeze again. The `TPE1` text is the film's place when the cut starts (up to about 85 s old at the next rotation).
 - Cost: one memcpy of ≤ 40 KiB per cut and that much more on the tmpfs per file (two files: ≤ 80 KiB of 64 MiB);
-  one poster download per film start. Off: nothing changes (no tag, no `audioTag`, the same bytes).
+  one poster download per film start. A player without `audio_tag`: nothing changes (no tag, no `audioTag`, the same bytes).
 
 ### 4.3a Non-AAC sound turned into AAC (0.1.6, ADR-0004 revision 3)
 
@@ -468,6 +523,69 @@ those of the file it plays: for us one cut of a few seconds to 90 s, not the fil
   with bursts, the costliest content for the encoder (above). On the car the encoder is slower: **unverified**
   (CAR_TEST_PLAN Z1/Z2 time it).
 
+### 4.3b PCM output into SmartX (0.1.7, ADR-0004 revision 5)
+
+Owner's decision for 0.1.7: the film's sound goes **only** through one continuous S16 / 48 kHz PCM stream from
+the player into SmartX. No MediaPlayer route for film sound, no automatic fallback, no setting. The protocol is the
+frozen contract in [PLAYER_CLIENT.md](PLAYER_CLIENT.md) §2.0. **Unverified on car**: whether either device is
+audible, the media_sink lock name (INFERRED) and its owner, and every number below on the Apollo Lake.
+
+- **libasound** (`src/pcm.c`): loaded once at start with `dlopen("libasound.so.2", RTLD_NOW|RTLD_LOCAL)` (never
+  linked: the release binary's NEEDED list is unchanged, `audit_elf.sh` checks it) and `dlsym` of open,
+  set_params, writei, delay, avail_update, recover, drop, prepare, close (get_params and snd_strerror optional).
+  Nothing is opened at start. Failure → `hello.pcm {ok:false, reason:"alsa_load"|"alsa_symbols"}`, no `pcm_out`
+  cap. Without `--pcm-test`, `ALSA_CONFIG_PATH`, `ALSA_PLUGIN_DIR` and `ALSA_CONFIG_DIR` are removed before any
+  thread starts, and a set `LD_PRELOAD` or `LD_LIBRARY_PATH` switches PCM off (reason `env`).
+- **Routes** (fixed table; the UI names a route, never a device string):
+
+  | route | device | channels | lock file under `/run/smartx/` | rule |
+  |---|---|---|---|---|
+  | `media_sink` | `smartx:MediaSink_AudioOut_Front_CF_48_COMBINED_STEREO_MULTICHANNEL` | 8 (L/R copied into every pair) | `smartx_MediaSink_AudioOut_Front_CF_48_COMBINED_STEREO_MULTICHANNEL_p.lock` (INFERRED) | ADOPT |
+  | `carlife` | `plug:smartx:CarLifeMedia_CF_48_STEREO` (soft resample) | 2 | `smartx_CarLifeMedia_CF_48_STEREO_p.lock` | STRICT |
+
+- **Lock rule** (`cd_pcm_lock_check`, derived from mgu-lampa `check_lock`, MIT): opened `O_RDONLY|O_NOFOLLOW`,
+  must be a regular file with one link; a lock of another owner is never changed; only our own new lock (mode
+  0640) gets 0660. STRICT: `--smartx-gid` must be our effective gid and an existing lock must have that gid and
+  mode 0660. ADOPT: an existing lock is used as it is (recorded); a missing one only with `--smartx-gid` = our
+  effective gid, else `smartx_lock` / `missing_gid`. Checked before and after every open (also a failed one).
+- **Decode**: in a pcm session every playable track goes through `cd_at_open2(PCM)` (§4.3a's chain without the
+  encoder: 1024-frame S16 stereo blocks, no priming) into the **ring** (`src/aring.c`, `--pcm-ring-ms` 3000 +
+  300 ms kept behind, about 630 KB). The audio thread trims everything older than the clock − 300 ms before each
+  block (so a seek's pre-roll never fills it) and waits when it is full. Compressed sound waits in its own queue
+  (`--pcm-rawq-max-bytes` 32 MiB or the video queue's time cap). No ADTS files, no AAC store.
+- **Writer thread `cd-pcm`**: opens when the gate is on (`audioOut {on:true, route}`) in any state where a device
+  may be open (not Ended, Error, Suspended or Idle; there `audioOut on` is `bad_state` / `state`), emits
+  `opening`, then `ready` (`pcm: open route=.. device=.. ch=.. buffer_ms=.. period_ms=.. lock=.. gid=..`) or
+  `failed`. An open whose gate went off or to the other route while it ran reports nothing (off: event `off`).
+  While Playing it prefills one buffer from the clock (holes are silence), then writes what the device can take
+  (`--pcm-latency-ms` 160: buffer 160 ms, period 40 ms on the fake), reads the delay and so the heard position,
+  and emits `playing` when that position first moves. Pause, Buffering and Seeking drop the device (it stays open
+  and prepared, event `paused`); a seek also drops what a prefill already wrote. An xrun is recovered and filled
+  again from where the sound was heard (the clock follows: the picture holds briefly, the sound does not skip); a
+  failed recover is `failed alsa_write` and a new open after 5 s. A heard position that stands still for
+  `--pcm-stall-ms` (2 s) while Playing is `lost stalled` (closed; re-armed by `audioOut on`). At the end of the
+  sound: `ended`, the device stays open. `audioOut off`, stop and a closing state close it (event `off`). There is
+  no idle close. Stats every 10 s: `pcm: stats written= silence= late= xruns= starves= stalls= snaps= delay_ms= drift_ms=`.
+- **Buffering**: the ring's 300 ms ahead count only while a device is open (nothing consuming never holds the
+  film). **Start hold**: while an open is in progress, Buffering waits up to `--pcm-start-hold-ms` (1.5 s) after
+  the rest was ready, so the first frame and the first sample start together.
+- **Hangs**: every libasound call is timed. The tick's watchdog (250 ms) fires after `--pcm-open-timeout-ms`
+  (5 s) for an open and 2 s for any other call: `failed open_timeout` / `alsa_stuck`, PCM off for the process
+  (`hello` without `pcm_out`), the picture goes on the free clock, a late return never moves the clock. A stop
+  while the writer is still in such a call is a wedged stop (§4): the session is abandoned to the reaper and PCM
+  is switched off for the process there too. Quit with a call in progress leaves with `_exit(0)`.
+- **Car card** (`carCard {fromMs}`, cap `car_card`): `card-<n>.aac` in the session dir, ID3 tag (the session's
+  `audioTag`) and then `ceil(lenMs·48/1024)` copies of one silent AAC-LC frame made by our own encoder call;
+  length `clamp(duration − fromMs, 60 s, 60 min)`. Stop, orphan stop, teardown and SIGTERM truncate it to 0 bytes
+  and then remove it. The UI plays it on MediaPlayer only for the cluster's title and poster.
+- **Tested** against `test/fake_asound.c` (real-time FAKE device: PPM, granule, faults, hangs, xruns, stalls; it
+  records what it consumed) and once against the real alsa-lib with its `file` plugin (ABI only). The desk e2e
+  (`sh tests/e2e/run_docker.sh`: the REAL release player with the release-toolchain FAKE libasound, the REAL UI, PCM
+  bridge and route on the EMULATED AudioManager, Node 8.16.2, ubuntu:18.04) checks the whole chain: written frames at
+  48000/s ±5 %, no xrun in steady play, `status.pcm.clock` = `pcm`, the 440 Hz tone's level in what the device
+  consumed, +10 s without a gap, `media_sink` refused → `carlife`, both refused → the notice. **Nothing ran on
+  a car.**
+
 ### 4.4 Video decoders and caps (ADR-0003, ADR-0023)
 
 - **Probe once at start** (`cd_vdec_probe`, before any client): `dlopen` `libmfxhw64.so`,
@@ -556,6 +674,15 @@ order; the first that fails is the reply's `why`:
 - That Node 8 `process.hrtime()` reads the same clock on Linux is INFERRED. The gap when MediaPlayer opens
   the next file is **unverified on car**.
 
+**pcm session (0.1.7, §4.3b): audio-master clock.** While the writer plays a device (`status.pcm.clock:"pcm"`),
+every delay reading gives the heard film position `heard = w_end − delay` at the CLOCK_MONOTONIC time read right
+after the call. The clock follows it: a difference above `max(80 ms, 2 periods)` on **two readings in a row**
+moves the clock there at once (a snap, `snaps`), a smaller one moves it 1/8 per reading (`driftMs` is the last
+difference). Otherwise (no device, paused, failed, stuck, stalled, after the sound's end, or a device that takes
+sound faster than real time) the free monotonic clock of 0.1.6 runs (`clock:"mono"`), so the picture never
+waits for the sound. In a pcm session `clock` replies `{applied:false, why:"route"}` and `rebuffer` is
+`bad_state` / `route`. `offset {ms}` is unchanged.
+
 ### 5.1 Driving modes (ADR-0020)
 
 The player has no notion of speed or gear; the UI's park gate decides and the player follows:
@@ -620,8 +747,10 @@ first; on `player.sock` anything else replies `hello_required`, on `player-ctl.s
 `{"ev":"error","code":"proto"}` and the connection is closed; a different `proto` gets the `proto`
 error and a close on both. Session events (`state`, `time`, …) go to the UI socket only.
 
-`hello` event (both sockets): `{proto:1, version, caps:["sw","mp_audio","sessions","audio_cut","audio_langs","audio_tag"(,"msdk")(,"hevc")],
-codecs:{h264:"hw"|"sw", hevc:"hw"|"sw"|"none"}, hw:{ok, reason, api:"<major>.<minor>", openTimeouts}}`
+`hello` event (both sockets): `{proto:1, version, caps:["sw","mp_audio","sessions","audio_cut","audio_langs","audio_tag"(,"audio_transcode")(,"audio_quiet")(,"pcm_out")(,"car_card")(,"msdk")(,"hevc")],
+codecs:{h264:"hw"|"sw", hevc:"hw"|"sw"|"none"}, hw:{ok, reason, api:"<major>.<minor>", openTimeouts},
+pcm:{ok, reason, routes:["media_sink","carlife"], smartxGid}}` (0.1.7: `pcm_out` while libasound is loaded and PCM
+not switched off, `reason` `alsa_load` | `alsa_symbols` | `env` | `open_timeout` | `alsa_stuck`)
 (§4.4; the current caps, not the start-up ones; `openTimeouts` since 0.1.3: hardware probes/opens that
 hit the watchdog, > 0 = software only).
 Core passes `codecs` to the Source Selection Engine.
@@ -642,16 +771,18 @@ the field), `unknown_cmd`, `not_implemented`, `bad_state`, `hello_required`.
 
 | Command | Fields (validation) | Notes |
 |---|---|---|
-| `open` | `session` 32 hex (required); **`url` refused** (`bad_request` / `url`); `startMs` int 0..864e6; `autoplay` bool (true); `audioTrack` int 0..63 (the n-th audio stream = 0-based position in `info.audio`, **not** `info.audio[].index`) or `"auto"`; `audioLangs` array of ≤ 8 codes of 2..16 `[A-Za-z0-9_-]` (0.1.5, cap `audio_langs`, §4.3; used only without a track number; older players ignore it); `title` ≤ 512 (ignored); `audioRoute` `"mediaplayer"` (`"pcm"` → `not_implemented`) | unknown, expired, revoked or used token → `bad_session`; the token is used up by this call whatever happens next |
+| `open` | `session` 32 hex (required); **`url` refused** (`bad_request` / `url`); `startMs` int 0..864e6; `autoplay` bool (true); `audioTrack` int 0..63 (the n-th audio stream = 0-based position in `info.audio`, **not** `info.audio[].index`) or `"auto"`; `audioLangs` array of ≤ 8 codes of 2..16 `[A-Za-z0-9_-]` (0.1.5, cap `audio_langs`, §4.3; used only without a track number; older players ignore it); `title` ≤ 512 (ignored); `audioRoute` `"mediaplayer"` (default) or `"pcm"` (0.1.7, §4.3b; accepted even without libasound) | unknown, expired, revoked or used token → `bad_session`; the token is used up by this call whatever happens next |
 | `play`, `pause`, `stop`, `suspend`, `resume` | – | `bad_state` per §6 |
 | `seek` | exactly one of `ms` int 0..864e6 or `deltaMs` int ±864e6 | clamped to [0, duration]; `deltaMs` during a seek counts from its target |
 | `video` | `on` bool (required) | park gate / drive lock (the UI decides; fails closed: default off) |
 | `clock` | `elapsedMs` int ≥ 0, `monoMs` int ≥ 0 (required), `fileId` int ≥ 0 | §5; `data {applied, why?, driftMs?}` |
-| `audioCut` (0.1.4) | `aheadMs` int 0..5000 (200), `minMs` int 0..60000 (3000) | §4.3; `data {fileId, path, startMs, untilMs, dueMonoMs, posMs, bytes, final, tagBytes?}`; `tagBytes` (0.1.6) only with `session.open audioTag`, the ID3 tag in front of the frames, not counted in `bytes` (§4.3 "Car media display"); `minMs` does not apply at the end of the film |
-| `rebuffer` (0.1.4) | – | §5; `data {applied}`; `bad_state` when not Playing |
+| `audioCut` (0.1.4) | `aheadMs` int 0..5000 (200), `minMs` int 0..60000 (3000); quiet switch (cap `audio_quiet`): `quietFromMs`, `quietToMs` int 0..864e6 (`quietToMs` ≥ `quietFromMs`), `holeMs` int 0..60000 (clamped to 50..3000), all three or none | §4.3; `data {fileId, path, startMs, untilMs, dueMonoMs, posMs, bytes, final, tagBytes?, capped?, switchMs?, switchDueMonoMs?, quietDb?, quietWhy?}`; `tagBytes` (0.1.6) only with `session.open audioTag`, the ID3 tag in front of the frames, not counted in `bytes` (§4.3 "Car media display"); `capped` when the cut ended at `--cut-max-bytes`; `switch*`/`quietDb` when a quiet switch was found, else `quietWhy` if it was asked; `minMs` does not apply at the end of the film |
+| `rebuffer` (0.1.4) | – | §5; `data {applied}`; `bad_state` when not Playing; `bad_state` / `route` in a pcm session (also `audioCut`) |
+| `audioOut` (0.1.7, cap `pcm_out`) | `on` bool (required); `route` `media_sink` \| `carlife` (required with `on:true`, else `bad_request` / `route`) | §4.3b, PLAYER_CLIENT §2.0; `data {state}` at once, the outcome as `audioOut` events; `off`: `{state:"off", writtenMs, xruns}`; `bad_state` / `route` outside a pcm session, `bad_state` / `state` for `on:true` in Ended, Error or Suspended |
+| `carCard` (0.1.7, cap `car_card`) | `fromMs` int 0..864e6 | §4.3b; `data {path, lenMs, bytes, tagBytes, capped}`; `bad_state`, `internal` / `audio_file` \| `audio_write` |
 | `audioPlayer` | `state` `playing` / `paused` / `stopped` / `error` | §5 |
 | `offset` | `ms` int −500..500 | §5 |
-| `status` | – | `data`: state, posMs, durationMs, bufferedMs, videoOn, flags, queue {pkts, bytes, ms, eof, capBytes}, audio {files, bytes, storeMs, storeBytes, leadMs}, frames {decoded, shown, dropped, decodeErrors, lastShownMs}, mgvfSeq, offsetMs, decoder, decoderOpen, degradedReason (string or null, 0.1.3), audioPlayer, clock (§5), version (0.1.3), caps, codecs, hw |
+| `status` | – | `data`: state, posMs, durationMs, bufferedMs, videoOn, flags, queue {pkts, bytes, ms, eof, capBytes}, audio {files, bytes, storeMs, storeBytes, leadMs}, frames {decoded, shown, dropped, decodeErrors, lastShownMs}, mgvfSeq, offsetMs, decoder, decoderOpen, degradedReason (string or null, 0.1.3), audioPlayer, clock (§5), version (0.1.3), caps, codecs, hw; 0.1.7: `route` `"pcm"` \| `"mediaplayer"`, `pcm` (PLAYER_CLIENT §2.0; `null` outside a pcm session) |
 | `quit` | – | stops the session and exits 0 |
 | `selectAudio`, `stats` | – | `not_implemented` |
 
@@ -662,7 +793,8 @@ default, selected, lang, title?}], subs []}` (`title` since 0.1.5; `subs` is alw
 matrix:"bt709"|"bt601", range, fill:false}` (at the first frame and on any geometry/colour change);
 `time {posMs, durationMs, bufferedMs}` (≤ 4/s while playing,
 coalescable); `error {code, retriable, detail?}`; `progress` (0.1.3, below).
-`audioFile` and `audioAppend` are no longer sent (0.1.4). `bufferedMs` is the video lead.
+`audioOut {state, route, device, reason?, err?, bufferMs?, periodMs?, lock?}` (0.1.7, pcm sessions; states and
+reasons in PLAYER_CLIENT §2.0). `audioFile` and `audioAppend` are no longer sent (0.1.4). `bufferedMs` is the video lead.
 
 **`progress` event (0.1.3, additive)**: `{ev:"progress", stage, attempt, waitedMs, bytes, percent?}`
 while the session waits, at most one per `--progress-ms` (500 ms, i.e. ≤ 2/s), coalescable (a newer
@@ -692,10 +824,12 @@ exists), `out_of_memory`, `internal`, `bad_media` (detail `container`, `probe`, 
 
 | Buffer | Default cap | Option |
 |---|---|---|
-| Video packet queue | 90 s, 64 MiB, 8192 packets (checked before each read, so it can exceed by one packet) | `--vq-max-ms`, `--vq-max-bytes` |
-| … when memory is short | 16 MiB while `MemAvailable` < 600 MB or unreadable (checked at open and every 5 s) | `--low-mem-mb` |
-| AAC store (RAM) | 16 MiB, kept 5 s behind the position | `--audio-max-bytes` |
-| Audio files (tmpfs on the car) | newest two, each no larger than the store | – |
+| Video packet queue | 300 s, 192 MiB, 24000 packets (300 s at 60 fps fits; checked before each read, so it can exceed by one packet). Before the quiet switch: 90 s, 64 MiB, 8192 | `--vq-max-ms`, `--vq-max-bytes` |
+| … when memory is shorter | 64 MiB while `MemAvailable` < 1500 MB; 16 MiB while < 600 MB or unreadable (checked at open and every 5 s; a smaller cap at once, a larger one only 100 MB above its threshold; one log line per change). Packets already queued stay until played | `--mid-mem-mb`, `--low-mem-mb` (0: no checks, always `--vq-max-bytes`) |
+| AAC store (RAM) | 32 MiB (300 s of 5.1 AAC at 640 kbit/s fits), kept 5 s behind the position | `--audio-max-bytes` |
+| Audio files (tmpfs on the car, 64 MiB) | newest two, each ≤ 24 MiB of sound + the ID3 tag (≤ 40 KiB) | `--cut-max-bytes` |
+| PCM ring (0.1.7, pcm session) | `--pcm-ring-ms` 3000 + 300 ms kept behind, 1024-frame S16 stereo slots: about 630 KB | `--pcm-ring-ms` |
+| Compressed sound before the decoder (pcm session) | 32 MiB or the video queue's time cap (its own field: the AAC store's cap never changes it) | `--pcm-rawq-max-bytes` |
 | AVIO buffer | 64 KiB | – |
 | HTTP buffer | 64 KiB (+16 KiB header cap) | – |
 | Probe | 5 MiB / 3 s | – |
@@ -710,6 +844,16 @@ exists), `out_of_memory`, `internal`, `bad_media` (detail `container`, `probe`, 
 Measured in Docker on the laptop (not the car), 107 MiB 30 Mbit/s 720p clip, 0.1.4: peak RSS
 120.6 MiB + 0.56 MiB of audio files with the default 64 MiB queue (limit in the test: 320 MiB together),
 72.7 MiB with a 16 MiB cap, 60.6 MiB with 4 MiB. The test does not fill the 16 MiB AAC store.
+With the 192 MiB default (2026-12-11, same clip, Docker): the whole 30 s clip is queued (92.6 MiB), peak RSS
+163.3 MiB + 0.91 MiB of audio files; 64 MiB cap 120.6 MiB, 16 MiB 72.1 MiB, 4 MiB 60.2 MiB. A full 192 MiB queue
+was not measured (the clip is smaller); expect about 70 MiB + the queue + the AAC store.
+
+Why the larger queue (after 0.1.6, owner's car report: a dropout of about half a second at the end of every audio
+file): a cut holds the sound from the position to the newest packet read, so its length is how far the demuxer is
+ahead, which the queue caps set. With 64 MiB and a 10-25 Mbit/s film that was 20-50 s, so the MediaPlayer's switch
+time came every 20-90 s. 192 MiB is 60-150 s at those rates and 300 s for lighter files: fewer switches, each one put
+in a quiet place (§4.3). The platform has about 5.6 GB RAM and about 2 GB available (MGU_COMPATIBILITY, reported
+by RideTube); the 192 MiB step applies only with 1.5 GB available. Not measured on a car.
 
 ## 9. Test results (real output, laptop, Docker linux/amd64)
 
@@ -863,6 +1007,11 @@ access for the player uid, real `DecodeFrameAsync` behaviour: the loop was only 
 end-to-end A/V offset; memory on the unit; network behaviour through mgu-uplink, including the
 lease DNS path (§4.1: lease file readable by uid 3942, UDP to the lease's servers allowed).
 
+0.1.7 PCM (§4.3b), **unverified on car**: whether `media_sink` or `carlife` is audible and with what latency; the
+media_sink lock name (INFERRED) and owner; whether filling all 8 channels of media_sink is right (bass or centre);
+the real libasound's timing (delay granularity, xruns) and CPU on the Apollo Lake; that SmartX accepts a second
+writer next to the car card's MediaPlayer. Tested only with `fake_asound.c` and alsa-lib's `file` plugin.
+
 Gaps:
 
 1. No RAM ring cache; no redirects; no chunked bodies; no keep-alive; no TLS (`https://` refused:
@@ -874,7 +1023,7 @@ Gaps:
    libavformat `interrupt_callback`); a libavcodec or MSDK call in progress (one frame) is not
    interruptible. Not proven for every FFmpeg code path.
 4. Video resync after `video {on:true}` mid-play (and after a hardware fallback) re-reads up to one
-   GOP + the queue window (up to 90 s or 64 MiB since 0.1.4) from the source; a user seek also drops
+   GOP + the queue window (up to 300 s or 192 MiB since the quiet switch; 90 s or 64 MiB in 0.1.4-0.1.6) from the source; a user seek also drops
    the whole queue. The resync decodes up to one GOP without showing. Video on in
    `Ended` shows nothing.
 5. Audio: `Playing` does not wait for `audioPlayer: playing`;

@@ -83,6 +83,7 @@ function validId(v) { return typeof v === 'number' && v % 1 === 0 && v > 0 && v 
 /** A path the MediaPlayer may open: absolute, inside mediaDir, no '..', an .aac/.m4a file. */
 function safeMediaPath(p, dir) {
     dir = dir || MEDIA_DIR;
+    if (dir.charAt(dir.length - 1) !== '/') dir += '/';   // a sibling folder with the same prefix is outside
     if (typeof p !== 'string' || p.length === 0 || p.length > 1024 || p.indexOf('\0') >= 0) return false;
     if (p.indexOf(dir) !== 0 || p.split('/').indexOf('..') >= 0) return false;
     return /\.(aac|m4a)$/i.test(p);

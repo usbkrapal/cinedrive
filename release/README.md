@@ -26,7 +26,8 @@ The Store can also build the app from source through `mgu-repo.json` (schema 1) 
 export DOCKER_HOST=… DOCKER_CONFIG=…            # as in CLAUDE.md
 node tools/gen_paths.js --check                 # native/launcher/paths.h matches identity.json
 sh release/docker_build.sh build/native         # Ubuntu 18.04 builder: static launcher + peer_uid.node (N-API 3, Node 8.16.2 headers)
-sh native/launcher/test/run_docker.sh           # root-in-a-container test: launcher, supervisor, real Core, peer checks
+sh native/launcher/test/run_docker.sh           # root-in-a-container test: launcher, supervisor, real Core, peer checks, player group rule
+CINEDRIVE_PLAYER_BIN=build/player/cinedrive-playerd CINEDRIVE_REQUIRE_REAL_PLAYER=1 sh native/launcher/test/run_docker.sh   # + the real player accepts the launcher's argv (ubuntu:18.04); required in release.yml and ci.yml
 sh release/dry_run.sh                           # -> build/release: both .tgz, catalog.json (dryRun), SHA256SUMS
 CD_PLAYER_BIN=/path/cinedrive-playerd sh release/dry_run.sh build/release-p   # with a release player
 ```

@@ -175,9 +175,8 @@ Any new character must be in `CHARSET` of `tools/bake_fonts.js` (re-bake, then t
   documented deviation from the 88 px brief; it is needed to show «Настройки» without scrolling. On a car it
   is **unverified** whether 77 px is comfortable with a gloved hand or on bumpy roads (a CAR_TEST_PLAN check
   is still to be added).
-- Player: back and next 88 px, seek buttons 128x88, play/pause 104 px; mode 3's off switch is drawn 56 px tall inside
-  an 88 px target. What the eye sees (icons, texts, the off switch, the podcast poster) lines up 40 px from the layer's
-  sides (`EDGE`); the hit boxes reach out to 16 px.
+- Player: back and next 88 px, seek buttons 128x88, play/pause 104 px. What the eye sees (icons, texts, the podcast
+  poster) lines up 40 px from the layer's sides (`EDGE`); the hit boxes reach out to 16 px.
 - Keyboard keys: 88 px tall, ≥ 140 px wide.
 
 ## 6. Elevation and depth
@@ -244,12 +243,11 @@ Component notes:
   colour. While the player is used by touch the focus is not drawn (it stays where it is; `quietTouch`), the next knob
   input shows it. A long title or track name is cut, the episode and the track's number are not. ±30 stay as buttons:
   the knob's long press is Back, and one press is one seek. The played part ends in a white 18 px dot, because played and
-  buffered differ little in brightness. Mode 3's off switch is a quiet icon and text while parked and an outlined pill
-  while moving. In an error or a stall the line stands beside back, clear of the card. Panels cut in
+  buffered differ little in brightness. There is no off switch in the player (ADR-0020 revision 6). In an error or a stall the line stands beside back, clear of the card. Panels cut in
   and out (§8). Waiting messages sit in a pill in the middle, errors and stalls in a dialog-like card;
   a toast goes above the controls, or under that card.
 - **Player audio list**: 640 px panel (surface, 2 px outline, radius lg) 16 px from the right, as high as its content, cut inside
-  a row when it scrolls, «Найти другую озвучку» fixed below the list; under the off switch in mode 3. Rows 88 px: radio mark, language (body), details (secondary). Unplayable: no fill, no mark, textDim.
+  a row when it scrolls, «Найти другую озвучку» fixed below the list. Rows 88 px: radio mark, language (body), details (secondary). Unplayable: no fill, no mark, textDim.
 - **Sources dubbing badge**: first in the row; accent when it is the wanted language, else `text` (textDim when not stated)
   on a `bg` plate, because a neutral badge vanishes on the row. Its text is at most 520 px. Seeders are text in the last line.
 - **Player progress line**: 6 px thin inside an 88 px touch band that ends 4 px above play/pause. Focus: the ring and its

@@ -42,7 +42,8 @@ function fakeOwnerFs() {
 }
 
 /**
- * A fake "/" with /var/opt, /run, /dev/shm, /etc/passwd and (optionally) a FIXTURE uids.txt.
+ * A fake "/" with /var/opt, /run, /dev/shm, /etc/passwd and (optionally) a FIXTURE uids.txt and
+ * a FIXTURE /etc/group (opts.group).
  * Returns {dir, ctx, fs, id, map, owner(p), writeUids(text, meta), cleanup()}.
  */
 function fakeRoot(opts) {
@@ -55,6 +56,8 @@ function fakeRoot(opts) {
     ['/var/opt', '/run', '/dev/shm', '/etc', path.dirname(id.uidsTxt), id.uplinkUidsDir].forEach(p => mkdirp(map(p)));
     fs.chmodSync(map('/var'), 0o755); fs.chmodSync(map('/var/opt'), 0o755); fs.chmodSync(map('/run'), 0o755);
     fs.writeFileSync(map('/etc/passwd'), opts.passwd || 'root:x:0:0:root:/root:/bin/sh\nfixture_user:x:1000:1000::/home/fixture:/bin/sh\n', { mode: 0o644 });
+    // FIXTURE /etc/group only when asked: without it the audio group is reported 'missing'.
+    if (opts.group !== undefined) fs.writeFileSync(map('/etc/group'), opts.group, { mode: 0o644 });
     const mounts = [];
     const ctx = {
         id: id, fs: io, map: map, rootUid: me,

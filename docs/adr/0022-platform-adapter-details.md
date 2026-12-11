@@ -48,3 +48,14 @@ emulator gets a parked car without weakening the gate.
 - A selector provider restart while in P keeps the gate closed until the selector notifies again.
 - The emulator shows video by default (`CINEDRIVE_EMU_VEHICLE=parked`); `driving`/`none` test the gate.
 - ARCHITECTURE §9.5 should say 2 s and point to this ADR (lead's file).
+
+## Revision (0.1.7): `createPcmRoute`; `createMediaAudio` kept, not called
+
+- The adapter gains `createPcmRoute(opts)`: `pcm_route_mgu.js` (car) / `pcm_route_emu.js` (emulator). It connects the
+  AudioManager route of one of the two PCM devices the player writes into (`media_sink`, `carlife`) and plays the
+  player's silent card on MediaPlayer for the cluster (docs/PLATFORM.md §5.0, ADR-0004 revision 5).
+- `createMediaAudio` stays (cheap, keeps `platform_adapter.test.js` and the cut route's tests green); the 0.1.7 UI
+  never calls it. A later release can switch back in `screen_player.js` alone.
+- `app.json` adds the optional `org.genivi.am.routinginterface.RoutingControlObserver` method
+  `hookSourceAvailablityStatusChange` (only the `carlife` device needs it). **Unverified on car.**
+

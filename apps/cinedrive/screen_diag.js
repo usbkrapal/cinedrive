@@ -154,6 +154,16 @@ function diagScreen(app) {
         }).then(() => { load(); app.host.refresh(scr); });
     }
     scr.netTest = netTest;
+    /** «Отправить отчёт»: the preview when it can be sent now, else the reason in a toast (the button stays). */
+    function sendReport() {
+        const why = kit.reportBlocker(app);
+        if (why) { app.toast(kit.reportWhyText(app, why), 4000); return; }
+        const le = kit.lastError(app);
+        app.openReport(le ? { kind: 'manual', origin: 'diagnostics', error: le } : { kind: 'manual', origin: 'diagnostics' });
+    }
+    scr.sendReport = sendReport;
+    // Core back up (same net state, so no other rebuild): the dim «служба не отвечает» line and the caps change
+    U.listen(app, scr, 'core', st => { if (st === 'up') { load(); app.host.refresh(scr); } });
 
     /** [label key, text, column] rows; column 0 = this app (UI, park gate), 1 = Core and network. */
     function lines() {
@@ -165,6 +175,10 @@ function diagScreen(app) {
         out.push(['diag.ui', app.t('diag.images', { n: img.count, mb: (img.used / 1048576).toFixed(1), max: Math.round(img.budgetBytes / 1048576) }) + ' · refused ' + img.stats.refused + ' · failed ' + img.stats.failures, 0]);
         const d = app.drive.decision();
         out.push(['diag.ui', app.t('diag.park') + ': ' + (app.drive.parked() ? 'parked' : 'moving/unknown') + ' (' + app.drive.reason() + ') · video ' + d.video + ' · audio ' + d.audio + ' · ' + d.reason, 0]);
+        // an UNKNOWN error that only a toast showed (kit.noteError): what, where, when; «Отправить отчёт» carries it
+        // (kept 30 min: kit.lastError; its age says how old it is)
+        const le = kit.lastError(app);
+        if (le) out.push(['diag.lastError', [le.message, le.op || le.screen, clockOnly(le.at, Date.now()) + ' (' + app.t('diag.ago', { n: Math.max(0, Math.floor((Date.now() - le.at) / 60000)) }) + ')'].filter(Boolean).join(' · '), 0]);
         const s = m.s.data;
         if (s) {
             out.push(['diag.ui', app.t('diag.player') + ': player-ctl ' + s.player.ctl + ' · full screen ' + app.full.state(), 0]);
@@ -186,15 +200,22 @@ function diagScreen(app) {
     scr.lines = lines;
     scr.build = function (ctx) {
         const t = ctx.theme, pg = kit.page(ctx, 'diag:page', { gap: t.space(1.5), padding: [t.space(2), t.space(4)] });
-        // nested under Settings: «← Назад» first; «Отправить отчёт» (ADR-0028) only when Core has reports and parked
+        // nested under Settings: «← Назад» first; «Отправить отчёт» (ADR-0028) is ALWAYS in the header row (owner's
+        // 0.1.6 car report: it was missing whenever the park gate did not read parked). The preview opens only when
+        // it can (parked, Core up with reports); otherwise the press says why in a toast and a dim line below the
+        // header says it too. Never a preview while moving: app.openReport refuses as well.
         // (narrower button padding and gaps: five controls in one row inside the 1510 px main column)
-        const rb = kit.reportButton(ctx, 'diag:report', { kind: 'manual', origin: 'diagnostics' }, app.t('report.diagButton'));
-        if (rb) rb.props.padding = [0, t.space(2.5)];
+        // the last UNKNOWN error that only a toast showed (kit.noteError) goes along with the report
+        const can = kit.canReport(app);
+        const rb = kit.button(ctx, { key: 'diag:report', label: app.t('report.diagButton'), padding: [0, t.space(2.5)], onPress: sendReport });
         pg.add(kit.header(ctx, 'diag:head', null, [kit.heading(ctx, 'diag:title', app.t('diag.title')),
             ui.Button({ key: 'diag:refresh', label: app.t('diag.refresh'), variant: 'secondary', padding: [0, t.space(2.5)], onPress: () => { if (blocked()) return; load(); app.host.refresh(scr); } }, t),
             ui.Button({ key: 'diag:nettest', label: app.t('diag.netTest'), variant: 'secondary', padding: [0, t.space(2.5)], onPress: netTest }, t),
             rb], { gap: t.space(2) }));
         const W = kit.mainWidth(ctx) - t.space(8);
+        // never a silent gap (owner's 0.1.6 car report: the button was not there and nothing said why): while
+        // it cannot be offered (moving or the gate unknown, Core down, a Core without reports) a dim line says why
+        if (!can) pg.add(kit.reportControl(ctx, 'diag:report', null, null, { width: W }));
         if (m.net) pg.add(ui.Text({ key: 'diag:netres', text: m.net.text, style: t.type.secondary, color: m.net.ok === true ? t.colors.success : m.net.ok === false ? t.colors.warning : t.colors.textDim, maxLines: 2, width: W }));
         // two columns (this app | Core and network): readable at 1790x638 without scrolling
         const gap = t.space(4), colW = Math.floor((W - gap) / 2);

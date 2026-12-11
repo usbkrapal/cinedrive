@@ -33,7 +33,7 @@ const { createFullScreen } = require('./full_screen');
 
 // Fallback only: the running version is the manifest's (ctx.spec.version, app.json). Kept equal to app.json
 // by apps/cinedrive/test/app.test.js, so a release bump changes package.json, app.json and this together.
-const APP_VERSION = '0.1.6';
+const APP_VERSION = '0.1.7';
 const MAIN = 'MAIN';
 const FRONT_CCU = 'de.bmw.infotainment.controlelements.FrontCCU';
 const SETTINGS = 'SETTINGS';            // the kit's settings screen (tracked by the kit when the app has settings)
@@ -122,7 +122,7 @@ function start(ctx, kitObjs, opts) {
     const link = opts.link || new (ui.createRenderLinkClass(kitObjs.RenderClient))((ctx.spec && ctx.spec.id) || 'cinedrive', log, {});
     const text = new ui.TextEngine(ui.defaultFaces());
     let host = null;
-    app.pics = createPictureSource({ core: app.core, log: log, now: now, readFile: opts.readFile, onReady: () => { if (host) { host.scene.dirty = true; host.invalidate(); } } });
+    app.pics = createPictureSource({ core: app.core, log: log, now: now, timers: timers, readFile: opts.readFile, onReady: () => { if (host) { host.scene.dirty = true; host.invalidate(); } } });
     const images = new ui.ImageCache({ loader: app.pics.loader, log: log });
     host = new ui.UiHost({
         link: link, theme: ui.theme, text: text, images: images, log: log, timers: opts.timers, now: opts.now, extra: { app: app },
@@ -275,7 +275,11 @@ function start(ctx, kitObjs, opts) {
         return app.open('report', Object.assign({ screen: top ? top.id : '' }, a || {}));
     };
     app.refreshTop = () => { const s = host.topScreen(); if (s) host.refresh(s); };
+    // a screen whose build threw: no raw exception text on screen (it is in the log and in the report's
+    // detail, which Core redacts); an UNKNOWN error, so «Сообщить разработчику» beside «Назад» (the error rule)
     const hostStrings = () => { host.errorStrings = { title: app.t('ui.screenError'), back: app.t('common.back') }; };
+    host.errorExtra = (screen, e, key) => kit.reportControl(host.screenCtx(), key + ':report', () => ({ kind: 'error', origin: 'diagnostics',
+        error: { code: 'ui.screenError:ui_build', op: 'build', screen: String(screen && screen.id || 'unknown'), at: Date.now(), message: app.t('ui.screenError'), detail: String(e && (e.message || e.code) || e || '').replace(/\s+/g, ' ').slice(0, 200) } }));
     hostStrings();
     app.setLanguage = lang => {
         lang = lang === 'en' ? 'en' : 'ru';
@@ -317,7 +321,9 @@ function start(ctx, kitObjs, opts) {
             setNet(ev);
         }, e => log.warn('diag.status: ' + (e && (e.code || e.message))));
     };
-    app.core.on('up', () => { app.pics.resetBackoff(); flushOff(); loadSettings(); loadNet(); app.emit('core', 'up'); });
+    // Core back: listeners first, then the screen on top is rebuilt, so a «служба не отвечает» report line
+    // (kit.reportControl) and the report caps of the new hello take effect without a key press
+    app.core.on('up', () => { app.pics.resetBackoff(); flushOff(); loadSettings(); loadNet(); app.emit('core', 'up'); app.refreshTop(); });
     app.core.on('down', () => { app.emit('core', 'down'); app.refreshTop(); });
     app.core.on('settings.changed', ev => {
         if (!app.settings) return;
@@ -345,13 +351,17 @@ function start(ctx, kitObjs, opts) {
         app.refreshTop();
     });
 
-    // MainApp ends the app: the kit exits 200 ms after 'shutdown'. The MediaPlayer holds up to 90 s of film sound
-    // and does not need us to play it, so PAUSE and disconnect leave now.
-    const soundOff = () => { try { if (app.mediaAudio && app.mediaAudio.shutdown) app.mediaAudio.shutdown(); } catch (e) { log.warn('sound off: ' + (e && e.message || e)); } };
+    // MainApp ends the app: the kit exits 200 ms after 'shutdown'. The car's route of the film sound (and the card on
+    // BMW's MediaPlayer, the CarLife availability) must not outlive us: PAUSE, disconnect and the restore leave now
+    // (pcm_route_mgu shutdown). The player stops writing by itself when our socket closes.
+    const soundOff = () => {
+        try { if (app.pcmRoute && app.pcmRoute.shutdown) app.pcmRoute.shutdown(); } catch (e) { log.warn('sound off: ' + (e && e.message || e)); }
+        try { if (app.mediaAudio && app.mediaAudio.shutdown) app.mediaAudio.shutdown(); } catch (e) { log.warn('sound off: ' + (e && e.message || e)); }      // kept, unused in 0.1.7
+    };
     if (ctx.app && ctx.app.on) ctx.app.on('shutdown', soundOff);
     // SIGTERM without 'shutdown': the same, then the signal does what it always did. Nothing helps against SIGKILL.
     const proc = kitObjs && kitObjs.process;
-    if (proc) proc.once('SIGTERM', () => { soundOff(); timers.setTimeout(() => proc.kill(proc.pid, 'SIGTERM'), app.mediaAudio ? 150 : 0); });
+    if (proc) proc.once('SIGTERM', () => { soundOff(); timers.setTimeout(() => proc.kill(proc.pid, 'SIGTERM'), app.pcmRoute || app.mediaAudio ? 150 : 0); });
 
     host.attach();
     host.push(screens.home());

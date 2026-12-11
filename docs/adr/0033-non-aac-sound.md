@@ -78,5 +78,9 @@ cabin. Legal: the patent status of E-AC-3, TrueHD and the AAC encoder (owner's d
 
 - **AC-3 passthrough to MediaPlayer**: unknown whether the car accepts it (U-A3); no way to check without the car.
 - **Direct PCM to the car's sound** (0.1.6 prototype): a different route with its own open questions; kept apart.
+  **0.1.7 (ADR-0004 revision 5):** PCM is now the only route for the film's sound. The decoders, the downmix and the
+  resampler of this ADR feed the PCM ring (S16 / 48 kHz stereo, docs/PLAYER.md §4.3b); the AAC encoder is not used in a
+  pcm session except for the one silent frame of the cluster card. The AAC making for cuts stays in the code, unused by
+  the 0.1.7 UI.
 - **libfdk-aac**: better quality per bit, but nonfree: incompatible with an LGPL-only release.
 - **Keep refusing**: rejected by the owner.

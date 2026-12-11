@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 'use strict';
 // ADR-0020 while moving, through the real UI buttons, on the FAKE Core, the FAKE player and a FAKE park
-// gate the test flips: the off switch of mode 3 (Settings and the player OSD), «Пауза» holding through
+// gate the test flips: switching mode 3 off in Settings (the player has no off button, ADR-0020 rev 6), «Пауза» holding through
 // transient player states, no sound at the start of playback in motion, no keyboard / editors / wizard
 // changes / audio-only confirmation in motion; plus covered screens not reloading during playback, the
 // grid page cap, stale Home answers and a broken platform failing closed. Desk only, nothing about the car.
@@ -65,21 +65,59 @@ describe('mode 3 switched off while moving (ADR-0020: off works at once)', () =>
             assert.ok(!h.find('set:dlg'), 'no audio-only dialog in motion');
         } finally { await h.stop(); }
     });
-    it('player OSD: «Выключить видео в движении» while moving removes op 19 and pauses the sound', async function () {
+    // ADR-0020 revision 6 (0.1.7, the owner): no «Выключить видео» / «Не показывать в пути» in the player, as in RideTube
+    it('player: no off button in mode 3, parked or moving, panels shown or hidden', async function () {
         this.timeout && this.timeout(30000);
         const h = await startHarness({ player: true });
         try {
             await armMode3(h);
             h.app.openSection('home'); await h.settle();
             await playMovie(h, 900002);
-            assert.ok(h.find('pl:vimOff'), 'OSD shows the off switch in mode 3');
+            const none = what => {
+                assert.ok(!h.find('pl:vimOff') && !h.find('pl:offLayer'), what);
+                assert.ok(h.host.focus.focusables().every(n => !/vimOff/.test(n.key)), what + ': focus');
+                assert.ok(!h.lines().some(l => /Выключить видео|Не показывать в пути/.test(l)), what + ': text');
+            };
+            none('parked, shown');
+            const osd = h.top().osd;
+            h.clk.advance(5000); await h.settle();
+            assert.ok(osd.hidden(), 'panels hidden'); none('parked, hidden');
+            h.gate.set(false); await wait(30); await h.settle();
+            assert.strictEqual(h.app.drive.decision().reason, 'passenger_video');
+            assert.strictEqual(videoOps(h).length, 1, 'passengers keep the picture');
+            h.clk.advance(5000); await h.settle();
+            assert.ok(osd.hidden(), 'moving, panels hidden'); none('moving, hidden');
+            osd.show(); await h.settle();
+            assert.ok(!osd.hidden()); none('moving, shown');
+        } finally { await h.stop(); }
+    });
+    it('Settings «Пауза» pressed while moving over the playing film: the picture goes at once, the film pauses', async function () {
+        this.timeout && this.timeout(30000);
+        const h = await startHarness({ player: true });
+        try {
+            await armMode3(h);
+            h.app.openSection('home'); await h.settle();
+            await playMovie(h, 900002);
+            const film = h.top();
             h.gate.set(false); await wait(30); await h.settle();
             assert.strictEqual(videoOps(h).length, 1, 'passengers keep the picture');
-            h.press('pl:vimOff'); await h.settle(); await wait(30); await h.settle();
+            // passengers may open Settings in motion (rev 4): the switch off is there, never refused
+            h.app.open('settings', { cat: 'player' }); await h.settle();
+            assert.strictEqual(h.top().id, 'settings');
+            h.press('set:drive:pause');
+            assert.strictEqual(h.app.drive.decision().video, false, 'off in the same press, before Core answers');
+            assert.strictEqual(h.app.drive.decision().reason, 'moving_pause');
+            await h.settle();
             assert.strictEqual(h.fake.settings['playback.drivingMode'], 'pause');
-            assert.strictEqual(videoOps(h).length, 0, 'picture gone');
-            assert.strictEqual(h.top().model.state, 'Paused', '«Пауза» now holds');
-            assert.ok(!h.find('pl:vimOff'), 'no off switch outside mode 3');
+            h.host.back('test'); await h.settle(); await wait(30); await h.settle();
+            assert.strictEqual(h.top(), film);
+            assert.strictEqual(videoOps(h).length, 0, 'no picture back on the film');
+            assert.strictEqual(film.model.state, 'Paused', '«Пауза» now holds');
+            // the agreement can be revoked in motion as well
+            h.app.open('settings', { cat: 'player' }); await h.settle();
+            h.press('set:drive:revoke'); await h.settle();
+            const c = h.fake.settings['playback.vimConsent'];
+            assert.ok(!(c && c.version), 'agreement revoked');
         } finally { await h.stop(); }
     });
 });

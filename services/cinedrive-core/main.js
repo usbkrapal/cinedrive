@@ -8,7 +8,7 @@
 //   CINEDRIVE_PLATFORM    mgu (default) | emu
 //   CINEDRIVE_APP_UID     the app's uid, the only accepted peer            required on mgu
 //   CINEDRIVE_LOG_LEVEL   TRACE..FATAL (default INFO)
-//   CINEDRIVE_VERSION     reported in hello/diag.status (default 0.1.6)
+//   CINEDRIVE_VERSION     reported in hello/diag.status (default 0.1.7)
 //   CINEDRIVE_IMG_DIR     decoded pictures for the UI (default <state>/img; on mgu /run/cinedrive/img,
 //                         group A, prepared by the supervisor)
 //   CINEDRIVE_CACHE_DIR   TMDB JSON cache (default <state>/cache)
@@ -126,7 +126,7 @@ function main() {
         checkPeer: checkPeer,
         allowAnyPeer: false,            // never from main: every connection goes through checkPeer
         log: log,
-        version: env.CINEDRIVE_VERSION || '0.1.6',
+        version: env.CINEDRIVE_VERSION || '0.1.7',
         platform: platform,
         imgDir: env.CINEDRIVE_IMG_DIR || undefined,
         cacheDir: env.CINEDRIVE_CACHE_DIR || undefined,

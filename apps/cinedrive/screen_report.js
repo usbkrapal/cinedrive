@@ -133,6 +133,8 @@ function reportScreen(app, args) {
         app.call('report.send', { reportId: p.reportId }).then(r => {
             if (!alive) return;
             m.phase = r.status; m.result = r; m.expired = false;
+            // the toast-only error this report carried went out: the next manual report does not repeat it
+            if (r.status === 'sent' || r.status === 'queued') kit.reportDone(app, args);
             if (app.reports) app.reports.pending = r.pending;
             app.host.refresh(scr);
             const done = app.host.scene.find('rep:done');

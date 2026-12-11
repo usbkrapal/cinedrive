@@ -28,5 +28,6 @@
   "node": "/usr/bin/node",
   "launcher": "bin/cinedrive-launch",
   "coreMain": "services/cinedrive-core/main.js",
-  "playerBin": "bin/cinedrive-playerd"
+  "playerBin": "bin/cinedrive-playerd",
+  "audio": { "group": "mgu_alsa", "forbiddenGroups": ["ent_alsa"] }
 }

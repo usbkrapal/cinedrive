@@ -8,7 +8,7 @@
 // has given the app a uid (uids.txt), then starts two children through the C launcher
 // bin/cinedrive-launch, which drops to the fixed service uids and execs:
 //   core    /usr/bin/node services/cinedrive-core/main.js   (uid C, internet)
-//   player  bin/cinedrive-playerd                            (uid P, internet, + group video)
+//   player  bin/cinedrive-playerd                            (uid P, internet, + groups video, mgu_alsa)
 // A child that exits is started again with exponential backoff (1 s .. 60 s, reset after 60 s of
 // uptime). The supervisor itself never exits because of a child, a missing app or a setup error:
 // on this firmware "the lifecycle manager reboots the head unit when a service stops" (VERIFIED
@@ -64,7 +64,7 @@ function createSupervisor(opts) {
     const version = /^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(opts.version || '') ? opts.version : '0.0.0';
     const writeStatus = opts.writeStatus || (obj => setup.writeRootFile(ctx, id.statusFile, JSON.stringify(obj) + '\n', 0o644));
 
-    const st = { state: 'init', appUid: null, mediaTmpfs: null, error: null, stopping: false, generation: 0, timer: null, watch: null,
+    const st = { state: 'init', appUid: null, mediaTmpfs: null, audio: null, audioLogged: '', error: null, stopping: false, generation: 0, timer: null, watch: null,
         heartbeat: null, pendingUid: undefined };
     const children = {};
     ROLES.forEach(r => { children[r] = { role: r, proc: null, state: 'stopped', pid: null, restarts: 0, failures: 0, startedAt: 0, lastExit: null, timer: null, nextAt: 0 }; });
@@ -73,6 +73,7 @@ function createSupervisor(opts) {
         const out = { schema: 1, tool: id.toolId, version: version, state: st.state, at: new Date(now()).toISOString(), pid: process.pid,
             appUid: st.appUid, mediaTmpfs: st.mediaTmpfs, children: {} };
         if (st.error) out.error = st.error;
+        if (st.audio) out.audio = st.audio;
         ROLES.forEach(r => {
             const c = children[r];
             out.children[r] = { state: c.state, pid: c.pid, restarts: c.restarts, lastExit: c.lastExit };
@@ -105,6 +106,18 @@ function createSupervisor(opts) {
         st.heartbeat = later(heartbeat, cfg.heartbeatMs);
     }
 
+    // The player's audio group (setup.audioIdentity; the launcher applies the same rule itself).
+    // Missing or refused: a warning only, films then play silent and the screen names the reason.
+    function setAudio(audio) {
+        st.audio = audio || null;
+        if (!st.audio) return;
+        const line = st.audio.gid ? 'audio group ' + st.audio.group + ' gid ' + st.audio.gid
+            : 'warning: no usable audio group ' + st.audio.group + ' (' + st.audio.reason + '); film sound will be silent';
+        const full = line + (st.audio.smartxPlugin ? '' : '; SmartX ALSA plugin not found');
+        if (full !== st.audioLogged) (st.audio.gid && st.audio.smartxPlugin ? log.info : log.warn)(full);
+        st.audioLogged = full;
+    }
+
     function argv(role) {
         const a = [role, '--app-uid', String(st.appUid)];
         if (role === 'core') a.push('--version', version);
@@ -118,6 +131,7 @@ function createSupervisor(opts) {
             setup.ensureMgvf(ctx, st.appUid);
             const media = setup.ensureMedia(ctx);
             st.mediaTmpfs = media.tmpfs;
+            setAudio(setup.audioIdentity(ctx, st.appUid));
         }
     }
 
@@ -206,6 +220,7 @@ function createSupervisor(opts) {
         }
         st.appUid = r.appUid;
         st.mediaTmpfs = r.mediaTmpfs;
+        setAudio(r.audio);
         if (!r.mediaTmpfs) log.warn('media dir is not a tmpfs (mount failed); the player bounds its own files');
         setState('running');
         ROLES.forEach(startChild);

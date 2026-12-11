@@ -41,7 +41,6 @@ const ICONS = {
     close: [BIG, p => p.line(11, 11, 37, 37).line(37, 11, 11, 37)],
     subs: [BIG, p => p.rstroke(4, 7.5, 40, 33, 9, 4.5).line(14, 30, 24, 30, 4.5).line(33, 30, 34, 30, 4.5)],
     // a screen with a stroke through it
-    screenOff: [BIG, p => p.rstroke(4, 9, 40, 30, 8, 4.5).line(9, 42, 39, 6, 4.5)],
     alert: [BIG, p => p.ring(24, 24, 19, 4.5).line(24, 14, 24, 26).line(24, 33.5, 24, 34)]
 };
 

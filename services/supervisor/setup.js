@@ -3,7 +3,8 @@
 // Root-side preparation for cinedrive-d (ARCHITECTURE §3, ADR-0024): app uid discovery from MainApp's
 // uids.txt, collision checks of the fixed service uids, state/cache dirs, the run dir with one
 // setgid directory per socket server, compatibility symlinks, the media tmpfs and the MGVF frame
-// file owned by the app uid (renderer owner rule, U-V4).
+// file owned by the app uid (renderer owner rule, U-V4), and the player's audio group as status
+// (the launcher applies the same one group rule itself; ADR-0024).
 //
 // Every function takes a context `ctx` so the same code runs as root on the car and in tests with a
 // fake owner table and a path prefix (services/supervisor/test/):
@@ -69,12 +70,76 @@ function uplinkConflict(files, uid, ownName) {
     return null;
 }
 
-/** /etc/group gid of `name`, or null. */
+/** /etc/group lines for `name`: like cinedrive_launch.c group_gid(), only lines that start with `name:`. */
+function groupRows(text, name) { return String(text).split('\n').filter(l => l.slice(0, name.length + 1) === name + ':').map(l => l.replace(/\r$/, '').split(':')); }
+
+/** /etc/group gid of `name`, or null. Same reading as cinedrive_launch.c group_gid(): exactly one
+ *  line, four fields, decimal 1..65535 without leading zeros. */
 function groupGid(text, name) {
-    const rows = String(text).split('\n').map(l => l.split(':')).filter(g => g[0] === name && g.length >= 3);
-    if (rows.length !== 1 || !/^[0-9]+$/.test(rows[0][2])) return null;
+    const rows = groupRows(text, name);
+    if (rows.length !== 1 || rows[0].length < 4 || !/^[1-9][0-9]{0,4}$/.test(rows[0][2])) return null;
     const gid = Number(rows[0][2]);
-    return gid > 0 && gid <= 65535 ? gid : null;
+    return gid <= 65535 ? gid : null;
+}
+
+/**
+ * The one group rule (ADR-0024), the same as cinedrive_launch.c audio_gid(): the gid of
+ * id.audio.group for the player, or null with a reason code: 'duplicate' (two lines), 'missing'
+ * (no usable line), 'forbidden_duplicate', 'forbidden_gid' (same gid as id.audio.forbiddenGroups),
+ * 'uid_clash' (equals a service uid or the app uid). `app` null: not compared.
+ */
+function audioGroupRule(text, id, app) {
+    const name = id.audio.group, forbidden = id.audio.forbiddenGroups[0];
+    if (groupRows(text, name).length > 1) return { gid: null, reason: 'duplicate' };
+    const gid = groupGid(text, name);
+    if (gid === null) return { gid: null, reason: 'missing' };
+    if (groupRows(text, forbidden).length > 1) return { gid: null, reason: 'forbidden_duplicate' };
+    if (groupGid(text, forbidden) === gid) return { gid: null, reason: 'forbidden_gid' };
+    if (gid === id.coreUid || gid === id.playerUid || (app !== null && app !== undefined && gid === app)) return { gid: null, reason: 'uid_clash' };
+    return { gid: gid, reason: null };
+}
+
+// Where the stock SmartX ALSA plugin is looked for (list from mgu-lampa runtime/setup.js
+// audioIdentity, MIT, ours). Reported only: there is no plugin gate, because withholding the group
+// would not stop the plugin from being loaded (plan 0.1.7 §4.1).
+const SMARTX_PLUGINS = ['/usr/lib/alsa-lib/libasound_module_pcm_smartx.so', '/usr/lib64/alsa-lib/libasound_module_pcm_smartx.so',
+    '/usr/lib/x86_64-linux-gnu/alsa-lib/libasound_module_pcm_smartx.so'];
+
+function smartxPlugin(ctx) {
+    return SMARTX_PLUGINS.some(file => {
+        try {
+            const st = ctx.fs.lstatSync(ctx.map(file));
+            return st.isFile() && !st.isSymbolicLink() && st.uid === ctx.rootUid && !(st.mode & 0o022);
+        } catch (e) { return false; }
+    });
+}
+
+/**
+ * status.json `audio`: {group, gid, smartxPlugin[, reason]}. Never throws: a missing or refused
+ * group means silent films (the screen names the reason), not a failed service.
+ */
+function audioIdentity(ctxIn, app) {
+    const ctx = context(ctxIn);
+    let rule;
+    try { rule = audioGroupRule(readRootSafe(ctx, '/etc/group'), ctx.id, app); } catch (e) {
+        rule = { gid: null, reason: e && e.code === 'ENOENT' ? 'missing' : 'unreadable' };
+    }
+    const out = { group: ctx.id.audio.group, gid: rule.gid, smartxPlugin: smartxPlugin(ctx) };
+    if (rule.reason) out.reason = rule.reason;
+    return out;
+}
+
+/** /etc/group with exactly the launcher's trust check (cinedrive_launch.c group_gid() + root_safe()):
+ *  no symlink, a regular file owned by root, not group/other writable. No link-count or size test,
+ *  so status.json refuses exactly the files the launcher refuses. */
+function readRootSafe(ctx, name) {
+    const io = ctx.fs;
+    const fd = io.openSync(ctx.map(name), C.O_RDONLY | C.O_NOFOLLOW);
+    try {
+        const s = io.fstatSync(fd);
+        if (!s.isFile() || s.uid !== ctx.rootUid || (s.mode & 0o022)) throw new Error('Unsafe input file ' + name);
+        return io.readFileSync(fd, 'utf8');
+    } finally { io.closeSync(fd); }
 }
 
 /** Reads a small regular file owned by one of `owners`, not group/other writable (group write allowed
@@ -270,7 +335,7 @@ function prepare(ctxIn) {
     if (app === null) return { ready: false, appUid: null };
     const media = ensureMedia(ctx);
     const mgvf = ensureMgvf(ctx, app);
-    return { ready: true, appUid: app, coreUid: id.coreUid, playerUid: id.playerUid, mediaTmpfs: media.tmpfs, mgvf: mgvf };
+    return { ready: true, appUid: app, coreUid: id.coreUid, playerUid: id.playerUid, mediaTmpfs: media.tmpfs, mgvf: mgvf, audio: audioIdentity(ctx, app) };
 }
 
 /** Writes a small root-owned file atomically (tmp + rename) with the given mode. */
@@ -283,7 +348,7 @@ function writeRootFile(ctxIn, name, text, mode) {
 }
 
 module.exports = {
-    context, appUid, passwdConflict, uplinkUids, uplinkConflict, groupGid, readOwned, readUplinkDropIns, checkUids,
+    context, appUid, passwdConflict, uplinkUids, uplinkConflict, groupGid, audioGroupRule, audioIdentity, smartxPlugin, SMARTX_PLUGINS, readOwned, readUplinkDropIns, checkUids,
     readAppUid, requireRootDir, ensureDir, ensureSymlink, clearSocket, ensureMgvf, ensureMedia, prepareRun, prepare,
     writeRootFile, APP_UID_MIN, APP_UID_MAX
 };

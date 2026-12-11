@@ -326,26 +326,36 @@ def switch_catalog(output, version):
         raise
 
 
+# The release notes below describe this version only. Bump it together with package.json and rewrite the
+# version-specific paragraph; release_body() refuses any other version (test/packaging.test.js).
+NOTES_VERSION = '0.1.7'
+
+
 def release_body(version):
     """Release notes: what the build is, what is new, and its codec, patent and LGPL position (ROADMAP Phase 9,
-    ADR-0004 revision 3, ADR-0033, docs/LICENSE_AUDIT.md section 3.1). Not legal advice; nothing here was
+    ADR-0004 revision 5, ADR-0033, docs/LICENSE_AUDIT.md section 3.1). Not legal advice; nothing here was
     verified on a car."""
+    if version != NOTES_VERSION:
+        raise RuntimeError('Release notes are written for ' + NOTES_VERSION + ', not ' + version
+                           + '; update release_body() in release/publish.py')
     return (
         'CINEDRIVE ' + version + ' for BMW iDrive 7 (MGU Store). Experimental, not verified on a car. '
         'No content, sources, servers or keys are included. See docs/INSTALL.md.\n\n'
-        'Codecs: the player cinedrive-playerd decodes H.264 and HEVC (HEVC gated) with FFmpeg 5.1 '
+        'Update CINEDRIVE and cinedrive-d ' + version + ' together: an old app with a new service (or the '
+        'reverse) has no film sound.\n\n'
+        'New in ' + version + ': the film\'s sound goes as one continuous PCM stream from the player '
+        'cinedrive-playerd into the car\'s sound system (SmartX); libasound is loaded at run time, not linked. '
+        'There is no fallback to the car\'s media player and no sound setting: if the sound cannot start, the '
+        'film plays silent and the player screen says why (ADR-0004 revision 5). The film title and TMDB poster '
+        'on the instrument cluster are always on; their setting is gone. The \u00ab\u0412\u044b\u043a\u043b\u044e\u0447\u0438\u0442\u044c \u0432\u0438\u0434\u0435\u043e\u00bb button was removed from the '
+        'player (ADR-0020 revision 6). Pictures in the catalogue load reliably, without a touch. Diagnostics '
+        'always shows \u00ab\u041e\u0442\u043f\u0440\u0430\u0432\u0438\u0442\u044c \u043e\u0442\u0447\u0451\u0442\u00bb. Nothing in ' + version + ' has been verified on a car. Details: CHANGELOG.md.\n\n'
+        'Codecs: the player decodes H.264 and HEVC (HEVC gated) with FFmpeg 5.1 '
         '(libavcodec, LGPL-2.1-or-later, statically linked, no GPL, nonfree or version3 parts, no network '
-        'protocols) or the head unit\'s own hardware decoder. AAC sound that ADTS can carry is copied to the '
-        'car\'s own media player as before. Other sound (AC-3, E-AC-3, DTS core, TrueHD, MP3, MP2, Opus, '
-        'Vorbis, FLAC, PCM, and AAC that ADTS cannot carry) is decoded, mixed to stereo with libswresample and '
-        'encoded again as AAC-LC with FFmpeg\'s native AAC encoder, the only encoder in the build '
-        '(ADR-0033).\n\n'
-        'Also new in 0.1.6: https films are relayed by a separate Core process (ADR-0034, setting '
-        '\u00abTLS 1.2 \u0434\u043b\u044f TorrServer\u00bb, off by default); progressive JPEG posters; experimental and off '
-        'by default: the film title and TMDB poster on the car\'s media display (setting '
-        '\u00ab\u041d\u0430\u0437\u0432\u0430\u043d\u0438\u0435 \u0438 \u043f\u043e\u0441\u0442\u0435\u0440 '
-        '\u043d\u0430 \u043f\u0440\u0438\u0431\u043e\u0440\u0430\u0445 (\u044d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u043e)\u00bb). '
-        'None of it was checked on a car. Details: CHANGELOG.md.\n\n'
+        'protocols) or the head unit\'s own hardware decoder. Every playable sound track (AAC, AC-3, E-AC-3, '
+        'DTS core, TrueHD, MP3, MP2, Opus, Vorbis, FLAC, PCM) is decoded and mixed to stereo 48 kHz with '
+        'libswresample. FFmpeg\'s native AAC encoder, the only encoder in the build, makes the silent file '
+        'that carries the title and poster to the cluster (ADR-0033).\n\n'
         'Patents: H.264, HEVC and AAC (decoding and encoding) are covered by patent pools. The owner\'s '
         'position is that the AC-3 and DTS core patents have expired; MP3 patents expired in 2017; Opus, '
         'Vorbis and FLAC are royalty-free by their makers\' terms. Whether every patent on E-AC-3, TrueHD and '
@@ -356,7 +366,6 @@ def release_body(version):
         'ffmpeg-<version>-CONFIGURE_LINE.txt, LICENSE.FFmpeg-LGPL-2.1.txt, cinedrive-playerd-objects.tar, '
         'cinedrive-playerd-BUILDINFO.txt and cinedrive-playerd-SHA256SUMS. To relink the player with your '
         'own FFmpeg follow docs/PLAYER.md section 11. Third-party notices: THIRD_PARTY_NOTICES.md.')
-
 
 def publish(output, tag):
     record, assets = verify(output)

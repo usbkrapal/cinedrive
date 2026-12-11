@@ -545,7 +545,11 @@ def control_protocol_validation():
         check(hello['proto'] == 1 and 'sw' in hello['caps'] and 'audio_cut' in hello['caps'], 'hello event %r' % hello)
         check(p.cmd('audioCut')['err'] == 'bad_state', 'audioCut in Idle')
         check(p.cmd('rebuffer')['err'] == 'bad_state', 'rebuffer in Idle')
-        for bad in ({'aheadMs': -1}, {'aheadMs': 5001}, {'minMs': -1}, {'minMs': 60001}, {'minMs': '3'}):
+        check('audio_quiet' in hello['caps'], 'quiet switch capability: %r' % hello)
+        for bad in ({'aheadMs': -1}, {'aheadMs': 5001}, {'minMs': -1}, {'minMs': 60001}, {'minMs': '3'},
+                    {'quietFromMs': 1000}, {'quietFromMs': 1000, 'quietToMs': 2000}, {'holeMs': 500},
+                    {'quietFromMs': 2000, 'quietToMs': 1000, 'holeMs': 500}, {'quietFromMs': -1, 'quietToMs': 1, 'holeMs': 1},
+                    {'quietFromMs': 0, 'quietToMs': 1, 'holeMs': 60001}, {'quietFromMs': 0, 'quietToMs': 1, 'holeMs': '5'}):
             check(p.cmd('audioCut', **bad)['err'] == 'bad_request', 'audioCut %r' % bad)
         check(p.cmd('frobnicate')['err'] == 'unknown_cmd', 'unknown_cmd')
         check(p.cmd('play')['err'] == 'bad_state', 'play in Idle is bad_state')
@@ -559,7 +563,9 @@ def control_protocol_validation():
         check(p.cmd('open', session=new_token())['err'] == 'bad_session', 'unknown token')
         tok = p.session('/x')
         check(p.cmd('open', session=tok, startMs='0')['err'] == 'bad_request', 'startMs type')
-        check(p.cmd('open', session=tok, audioRoute='pcm')['err'] == 'not_implemented', 'pcm route')
+        check(p.cmd('open', session=tok, audioRoute='sink')['err'] == 'bad_request', 'audioRoute enum')
+        check(p.cmd('audioOut', on=True, route='media_sink')['err'] == 'bad_state', 'audioOut needs a pcm session')
+        check(p.cmd('carCard', fromMs=0)['err'] == 'bad_state', 'carCard needs a session')
         check(p.cmd('offset', ms=900)['err'] == 'bad_request', 'offset range')
         check(p.cmd('video')['err'] == 'bad_request', 'video needs on')
         check(p.cmd('selectAudio', track=1)['err'] == 'not_implemented', 'selectAudio')
@@ -579,6 +585,9 @@ def control_protocol_validation():
         check(p.proc.poll() is None, 'player survives a bad client')
         p.connect()
         check(p.status()['state'] == 'Idle', 'reconnect works')
+        # 0.1.7: audioRoute pcm is accepted (PLAYER_CLIENT.md §2.0)
+        r = p.cmd('open', session=p.session('/nonexistent/fixture.mkv'), audioRoute='pcm')
+        check(r['ok'], 'pcm route accepted: %r' % r)
     finally:
         check(p.close() == 0, 'clean exit')
 
@@ -1227,7 +1236,8 @@ def progress_buffering_percent():
 def memory_stays_bounded():
     big = media('fixture_big_30s.mkv')
     size_mb = os.path.getsize(big) / 1048576.0
-    for extra, cap, limit in (([], 64 * 1048576, 320),
+    for extra, cap, limit in (([], 192 * 1048576, 320),
+                              (['--vq-max-bytes', str(64 * 1048576)], 64 * 1048576, 320),
                               (['--vq-max-bytes', str(16 * 1048576)], 16 * 1048576, 160),
                               (['--vq-max-bytes', str(4 * 1048576)], 4 * 1048576, 160)):
         p = Player(extra=extra).connect()
@@ -1240,7 +1250,7 @@ def memory_stays_bounded():
             st = p.status()
             q = st['queue']
             check(q['bytes'] <= cap + 2 * 1048576, 'queue bytes %d over cap %d' % (q['bytes'], cap))
-            check(q['capBytes'] == cap and q['ms'] <= 90000 + 200, 'queue %r' % q)
+            check(q['capBytes'] == cap and q['ms'] <= 300000 + 200, 'queue %r' % q)
             m = p.mark()
             p.cmd('play')
             p.wait_state('Playing', 5, m)
@@ -1984,6 +1994,123 @@ def cut_errors():
         check(p.close() == 0, 'clean exit')
 
 
+# Quiet switch (docs/PLAYER.md §4.3): the synthetic clips have noise with 1.5 s of digital silence at 8.0-9.5 s.
+QUIET_FROM, QUIET_TO = 8000, 9500
+
+
+def quiet_cut(p, hole, **fields):
+    t0 = time.time()
+    c = audio_cut(p, holeMs=hole, **fields)
+    c['_askMs'] = int((time.time() - t0) * 1000)
+    return c
+
+
+def check_quiet_cut(p, c, hole, what):
+    """The car's silent switch time [switchMs, switchMs + hole] lies in the silent stretch; the numbers agree."""
+    check('switchMs' in c and 'quietWhy' not in c, '%s: a quiet switch: %r' % (what, c))
+    check(c['startMs'] - c['switchMs'] == hole, '%s: the cut starts holeMs after the switch: %r' % (what, c))
+    check(c['dueMonoMs'] - c['switchDueMonoMs'] == hole, '%s: switchDueMonoMs: %r' % (what, c))
+    # one AAC frame (21 ms) of tolerance at each edge: the encoder smears a hard edge over a frame or two
+    check(QUIET_FROM - 50 <= c['switchMs'] and c['switchMs'] + hole <= QUIET_TO + 50,
+          '%s: switch time %d..%d outside the silence %d..%d: %r' % (what, c['switchMs'], c['switchMs'] + hole, QUIET_FROM, QUIET_TO, c))
+    # the latest quiet window (ties go to the later switch): an edge of AC-3 turned into AAC is smeared further (two
+    # codecs, a few frames)
+    check(c['switchMs'] + hole >= QUIET_TO - 250, '%s: the latest quiet window: %r' % (what, c))
+    check(c['quietDb'] <= -40, '%s: silence is far below the average: %r' % (what, c))
+    check(c['untilMs'] > 20000 and os.path.getsize(c['path']) == c['bytes'], '%s: the rest of the sound: %r' % (what, c))
+    print('    %s: switch at %d ms (silence %d..%d), %d dB, reply after %d ms' % (what, c['switchMs'], QUIET_FROM, QUIET_TO, c['quietDb'], c['_askMs']))
+
+
+@test
+def quiet_switch_falls_in_silence():
+    """audioCut with quietFromMs/quietToMs/holeMs: copied AAC and AC-3 turned into AAC (§4.3a) alike."""
+    for name, transcoded in (('fixture_quiet_8s.mkv', False), ('fixture_quiet_8s_ac3.mkv', True)):
+        p = Player().connect()
+        try:
+            m = p.mark()
+            p.open(media(name))
+            p.wait_state('Playing', 15, m)
+            if transcoded:
+                wait_transcoded(p)
+            else:
+                wait_eof(p)
+            pos = p.status()['posMs']
+            check(pos < 5000, 'the clip plays from its start: %d' % pos)
+            c = quiet_cut(p, 500, aheadMs=300, minMs=7500, quietFromMs=pos + 1500, quietToMs=pos + 15000)
+            check_quiet_cut(p, c, 500, name)
+            mono = mono_ms()
+            check(abs(c['switchDueMonoMs'] - mono - (c['switchMs'] - p.status()['posMs'])) < 80,
+                  'switchDueMonoMs is when the clock reaches switchMs: %r at %d' % (c, mono))
+            n = adts_frames(c['path'])[0]
+            check(abs(n * 1024 / 48.0 - (c['untilMs'] - c['startMs'])) < 25, 'a whole file from startMs: %d frames, %r' % (n, c))
+            # holeMs is clamped to 50..3000; a range that ends before the silence finds a louder place
+            c = quiet_cut(p, 10, quietFromMs=QUIET_FROM - 1000, quietToMs=QUIET_FROM + 2000)
+            check(c['startMs'] - c['switchMs'] == 50 and QUIET_FROM - 50 <= c['switchMs'] and c['switchMs'] + 50 <= QUIET_TO + 50,
+                  'holeMs 10 -> 50: %r' % c)
+            c = quiet_cut(p, 9000, quietFromMs=QUIET_FROM - 2500, quietToMs=QUIET_FROM - 1500)
+            check(c['startMs'] - c['switchMs'] == 3000 and c['quietDb'] > -40, 'holeMs 9000 -> 3000, no silence there: %r' % c)
+        finally:
+            check(p.close() == 0, 'clean exit')
+
+
+@test
+def quiet_switch_falls_back_to_a_plain_cut():
+    """No quiet window to look at: the plain cut at position + aheadMs, never an error; without the args the old reply."""
+    p = Player().connect()
+    try:
+        m = p.mark()
+        p.open(media('fixture_quiet_8s.mkv'))
+        p.wait_state('Playing', 15, m)
+        wait_eof(p)
+        pos = p.status()['posMs']
+        # a range in the past, or beyond the stored sound minus minMs: plain cut
+        for args in ({'quietFromMs': 0, 'quietToMs': max(0, pos - 100)}, {'quietFromMs': 38000, 'quietToMs': 39000}):
+            c = audio_cut(p, aheadMs=1500, minMs=3000, holeMs=500, **args)
+            check(c.get('quietWhy') == 'range' and 'switchMs' not in c and 'switchDueMonoMs' not in c and 'quietDb' not in c,
+                  'fallback reply %r for %r' % (c, args))
+            check(abs(c['startMs'] - c['posMs'] - 1500) <= 32, 'the plain cut at position + aheadMs: %r' % c)
+        c = audio_cut(p, aheadMs=200)
+        check(not [k for k in ('switchMs', 'switchDueMonoMs', 'quietDb', 'quietWhy') if k in c], 'no quiet fields unasked: %r' % c)
+        # a film without sound stays no_audio/none
+        m = p.mark()
+        p.open(media('fixture_h264_sd_601.mkv'))
+        p.wait_state('Playing', 15, m)
+        cut_fails(p, 'no_audio', 'none', quietFromMs=1000, quietToMs=2000, holeMs=500)
+    finally:
+        check(p.close() == 0, 'clean exit')
+    # even the earliest switch would leave less than minMs of the sound read so far: short_audio (the UI rotates later,
+    # with a longer file), the plain ask still works
+    p = Player(extra=['--vq-max-ms', '6000']).connect()
+    try:
+        m = p.mark()
+        p.open(media('fixture_noise_60s.mkv'))
+        p.wait_state('Playing', 15, m)
+        time.sleep(1)
+        pos = p.status()['posMs']
+        cut_fails(p, 'short_audio', aheadMs=200, minMs=7500, quietFromMs=pos + 1500, quietToMs=pos + 3000, holeMs=500)
+        audio_cut(p, aheadMs=200, minMs=1000)
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+@test
+def cut_bytes_capped():
+    """--cut-max-bytes: a cut ends early (capped, never final) and the next cut goes on from there."""
+    p = Player(extra=['--cut-max-bytes', '65536']).connect()
+    try:
+        m = p.mark()
+        p.open(media('fixture_noise_60s.mkv'))
+        p.wait_state('Playing', 15, m)
+        wait_eof(p)
+        c = audio_cut(p, minMs=1000)
+        check(c['bytes'] <= 65536 and c['capped'] is True and not c['final'], 'capped cut %r' % c)
+        check(os.path.getsize(c['path']) == c['bytes'] and c['untilMs'] - c['startMs'] >= 3000, 'about 4 s of 128k AAC: %r' % c)
+        st = p.status()
+        check(st['audio']['storeMs'] > 50000, 'the store keeps the rest: %r' % st['audio'])
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
 @test
 def cut_stale_when_the_state_changes():
     if not ARGS.dns_shim:
@@ -2184,10 +2311,22 @@ def low_memory_cap():
         p.wait_state('Playing', 15, m)
         wait_cap(p, 16)
         check(p.status()['queue']['bytes'] <= 18 * 1048576, 'queue under the low cap')
-        mem(700 * 1024)
+        mem(650 * 1024)  # above 600 MB, but not by MEM_HYST_MB (100): the cap stays
+        time.sleep(6)
+        check(p.status()['queue']['capBytes'] == 16 * 1048576, 'hysteresis on the way up: %r' % p.status()['queue'])
+        mem(800 * 1024)
+        wait_cap(p, 64)
+        mem(1550 * 1024)  # above 1500 MB, but not by 100: stays at 64
+        time.sleep(6)
+        check(p.status()['queue']['capBytes'] == 64 * 1048576, 'hysteresis at the middle step: %r' % p.status()['queue'])
+        mem(2000 * 1024)
+        wait_cap(p, 192)
+        mem(1400 * 1024)  # below 1500 MB: down at once
         wait_cap(p, 64)
         mem(500 * 1024)
         wait_cap(p, 16)
+        mem(2000 * 1024)
+        wait_cap(p, 192)
     finally:
         if os.path.exists(info):
             os.unlink(info)
@@ -3343,6 +3482,999 @@ def transcode_real_time_play():
         check(p.close() == 0, 'clean exit')
 
 
+# --------------------------------------------------------------------------------------------
+# 0.1.7 PCM film sound (PLAYER_CLIENT.md §2.0, docs/PLAYER.md §4.3b) against test/fake_asound.c (a real-time FAKE
+# libasound) and, once, against the real alsa-lib with a `type file` device
+
+PCM_SYNC_MAX_MS = 40
+
+
+def pcm_player(extra=(), env=None, gid=True, lib=None, test=True, local_files=True):
+    """A player with --pcm-test --pcm-lib FAKE; the fake's lock dir, raw output and log in the player's temp dir."""
+    e = dict(env or {})
+
+    def setup(p):
+        p.lockdir = os.path.join(p.tmp, 'smartx')
+        os.mkdir(p.lockdir)
+        p.aout = os.path.join(p.tmp, 'asound.raw')
+        p.alog = os.path.join(p.tmp, 'asound.jsonl')
+        e.setdefault('FAKE_ASOUND_LOCKDIR', p.lockdir)
+        e.setdefault('FAKE_ASOUND_OUT', p.aout)
+        e.setdefault('FAKE_ASOUND_LOG', p.alog)
+    args = []
+    if test:
+        check(lib or ARGS.fake_asound, 'this test needs --fake-asound (build/fake_asound/libasound.so.2)')
+        args += ['--pcm-test', '--pcm-lib', lib or ARGS.fake_asound]
+    if gid:
+        args += ['--smartx-gid', str(os.getegid())]
+    return Player(extra=args + list(extra), env=e, before_start=setup, local_files=local_files)
+
+
+def alog(p):
+    out = []
+    if os.path.exists(p.alog):
+        with open(p.alog) as f:
+            for line in f:
+                out.append(json.loads(line))
+    return out
+
+
+def aout(p):
+    a = array('h')
+    if os.path.exists(p.aout):
+        with open(p.aout, 'rb') as f:
+            a.frombytes(f.read())
+    return a
+
+
+def ao_wait(p, state, timeout=10, start=0):
+    return p.wait(lambda e: e.get('ev') == 'audioOut' and e.get('state') == state, timeout, 'audioOut ' + state, start)
+
+
+def ao_on(p, route='media_sink'):
+    r = p.cmd('audioOut', on=True, route=route)
+    check(r['ok'], 'audioOut on: %r' % r)
+    return r['data']['state']
+
+
+def pcm_open(p, path, timeout=10, **fields):
+    r = p.open(path, audioRoute='pcm', timeout=timeout, **fields)
+    check(r['ok'], 'open pcm: %r' % r)
+    return r
+
+
+def segments(log, ppm=0.0):
+    """Stretches the fake device consumed without a break: (t0, first OUT frame, end OUT frame, rate)."""
+    rate = 48000.0 * (1 + ppm / 1e6)
+    segs, cur = [], None
+    for ev in log:
+        if ev['ev'] == 'start':
+            cur = (ev['t'], ev['consumed'])
+        elif ev['ev'] in ('drop', 'recover', 'prepare', 'xrun', 'close') and cur:
+            if ev['consumed'] > cur[1]:
+                segs.append((cur[0], cur[1], ev['consumed'], rate))
+            cur = None
+    if cur:
+        segs.append((cur[0], cur[1], 1 << 62, rate))
+    return segs
+
+
+def frame_time(segs, idx):
+    """CLOCK_MONOTONIC time the device consumed OUT frame idx, and that segment's first frame."""
+    for t0, c0, c1, rate in segs:
+        if c0 <= idx < c1:
+            return t0 + (idx - c0) / rate, c0
+    return None, None
+
+
+def out_onsets(a, quiet=4800):
+    """OUT frame indexes where a burst starts in channel 0 (>= 100 ms of quiet before it)."""
+    left = a[0::2]
+    if not len(left):
+        return []
+    peak = max(max(left), -min(left))
+    check(peak > 1000, 'the bursts are heard (peak %d)' % peak)
+    thr, last, out = peak * 0.15, -quiet, []
+    for i, v in enumerate(left):
+        if v > thr or -v > thr:
+            if i - last >= quiet:
+                out.append(i)
+            last = i
+    return out
+
+
+def pos_at(p, t):
+    """The player's posMs at CLOCK_MONOTONIC t, interpolated between two `time` events with no state change
+    between them; None when t is not inside such a pair."""
+    prev = None
+    for e in p.events:
+        if e.get('ev') == 'state':
+            prev = None
+            continue
+        if e.get('ev') != 'time':
+            continue
+        if prev is not None and prev['_m'] <= t <= e['_m'] and e['_m'] > prev['_m']:
+            return prev['posMs'] + (t - prev['_m']) * (e['posMs'] - prev['posMs']) / (e['_m'] - prev['_m'])
+        prev = e
+    return None
+
+
+def burst_sync(p, period=3000, first=2000, ppm=0.0, edge=480):
+    """For every burst the fake device played: the player's clock when it was heard minus the burst's film time."""
+    segs = segments(alog(p), ppm)
+    errs = []
+    for idx in out_onsets(aout(p)):
+        t, c0 = frame_time(segs, idx)
+        if t is None or idx - c0 < edge:
+            continue  # at the very start of a stretch: maybe a burst cut in its middle
+        pos = pos_at(p, t)
+        if pos is None:
+            continue
+        want = first + round((pos - first) / float(period)) * period
+        errs.append(pos - want)
+    return errs
+
+
+def report_pcm_sync(what, errs):
+    if errs:
+        print('    %-34s %2d bursts, clock - heard %+.1f .. %+.1f ms' % (what, len(errs), min(errs), max(errs)))
+    else:
+        print('    %-34s no burst measured' % what)
+
+
+def wait_pos(p, ms, timeout=15):
+    deadline = time.time() + timeout
+    while True:
+        st = p.status()
+        if st['state'] == 'Playing' and st['posMs'] >= ms:
+            return st
+        check(time.time() < deadline, 'position %d not reached: %s %d' % (ms, st['state'], st['posMs']))
+        time.sleep(0.05)
+
+
+def wait_written(p, frames, timeout=10):
+    deadline = time.time() + timeout
+    while True:
+        st = p.status()
+        if st['pcm'] and st['pcm']['writtenFrames'] >= frames:
+            return st
+        check(time.time() < deadline, 'not written: %r' % (st['pcm'],))
+        time.sleep(0.05)
+
+
+@test
+def pcm_open_write():
+    """hello caps and member; open pcm; audioOut on media_sink: opening -> ready -> playing, 48000 frames/s, the
+    8 channels are copies of L/R, the lock made 0660, `pcm: open` and `pcm: stats` in the log, status pcm."""
+    p = pcm_player().connect()
+    try:
+        hello = p.wait(lambda e: e.get('ev') == 'hello', 5)
+        check('pcm_out' in hello['caps'] and 'car_card' in hello['caps'], 'caps %r' % hello['caps'])
+        check(hello['pcm'] == {'ok': True, 'reason': None, 'routes': ['media_sink', 'carlife'], 'smartxGid': os.getegid()},
+              'hello pcm %r' % hello['pcm'])
+        m = p.mark()
+        pcm_open(p, media('fixture_noise_60s.mkv'))
+        p.cmd('video', on=True)
+        check(ao_on(p) == 'opening', 'reply opening')
+        o = ao_wait(p, 'opening', 10, m)
+        r = ao_wait(p, 'ready', 10, m)
+        check(o['route'] == 'media_sink' and o['device'] == 'smartx:MediaSink_AudioOut_Front_CF_48_COMBINED_STEREO_MULTICHANNEL',
+              'opening %r' % o)
+        check(r['bufferMs'] == 160 and r['periodMs'] == 40, 'ready %r' % r)
+        check(r['lock']['state'] == 'made' and r['lock']['mode'] == '0660' and r['lock']['gid'] == os.getegid(), 'lock %r' % r['lock'])
+        lock = os.path.join(p.lockdir, 'smartx_MediaSink_AudioOut_Front_CF_48_COMBINED_STEREO_MULTICHANNEL_p.lock')
+        check(oct(os.stat(lock).st_mode & 0o777) == '0o660', 'our new lock got 0660')
+        ao_wait(p, 'playing', 10, m)
+        st0 = wait_written(p, 48000)
+        t0 = time.monotonic()
+        time.sleep(3)
+        st1 = p.status()
+        rate = (st1['pcm']['writtenFrames'] - st0['pcm']['writtenFrames']) / (time.monotonic() - t0)
+        print('    written %.0f frames/s' % rate)
+        check(45600 <= rate <= 50400, 'about 48000 frames/s: %.0f' % rate)
+        pc = st1['pcm']
+        check(st1['route'] == 'pcm' and pc['on'] and pc['state'] == 'playing' and pc['clock'] == 'pcm' and pc['opens'] == 1
+              and pc['xruns'] == 0 and pc['stalls'] == 0 and pc['bufferMs'] == 160 and pc['delayMs'] <= 170
+              and pc['lock'] == {'state': 'made', 'gid': os.getegid(), 'mode': '0660'}, 'status pcm %r' % pc)
+        check(st1['transcode']['codec'] == 'aac', 'AAC decoded too: %r' % st1['transcode'])
+        a = aout(p)
+        check(len(a) > 2 * 48000 and max(a) > 1000, 'noise heard')
+        wait_log(p, 'pcm: stats written=', 12)
+        log = p.logtext()
+        check('pcm: open route=media_sink device=smartx:MediaSink_AudioOut_Front_CF_48_COMBINED_STEREO_MULTICHANNEL ch=8 '
+              'buffer_ms=160 period_ms=40 lock=made gid=%d' % os.getegid() in log, 'open log line')
+        p.cmd('stop')
+        closes = [e for e in alog(p) if e['ev'] == 'close']
+        check(closes and closes[-1]['pairMismatch'] == 0, 'every pair a copy of L/R: %r' % closes)
+        check(alog(p)[0]['dev'] == 'smartx:MediaSink_AudioOut_Front_CF_48_COMBINED_STEREO_MULTICHANNEL', 'device')
+        params = [e for e in alog(p) if e['ev'] == 'params']
+        check(params[0]['ch'] == 8 and params[0]['soft'] == 0, 'media_sink: 8 channels, no soft resample: %r' % params)
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+@test
+def pcm_clock_follows_audio():
+    """A device clock 2 % fast / slow: after 20 s the film position is 20.4 / 19.6 s; every 500 ms the clock is
+    within 30 ms of the heard film time."""
+    for ppm in (20000, -20000):
+        p = pcm_player(env={'FAKE_ASOUND_PPM': str(ppm)}).connect()
+        try:
+            m = p.mark()
+            pcm_open(p, media('fixture_noise_60s.mkv'), autoplay=False)
+            p.cmd('video', on=True)
+            p.wait_state('Ready', 10, m)
+            ao_on(p)
+            ao_wait(p, 'ready', 10, m)
+            p.cmd('play')
+            pl = ao_wait(p, 'playing', 10, m)
+            t0 = pl['_m']
+            diffs = []
+            segs = None
+            while time.monotonic() - t0 < 20:
+                time.sleep(0.5)
+                t1 = time.monotonic()
+                st = p.status()
+                t2 = time.monotonic()
+                segs = segs or segments(alog(p), ppm)
+                tm = (t1 + t2) / 2
+                t, c0 = segs[0][0], segs[0][1]
+                heard = (tm - t) * segs[0][3] / 48.0  # film ms of the frame heard now (the start was film 0)
+                diffs.append(st['posMs'] - heard)
+            st = p.status()
+            el = time.monotonic() - t0
+            want = el * 1000 * (1 + ppm / 1e6)
+            print('    ppm %+d: %.2f s of wall clock -> position %d ms (want %.0f), clock - heard %+.1f .. %+.1f ms, snaps %d'
+                  % (ppm, el, st['posMs'], want, min(diffs), max(diffs), st['pcm']['snaps']))
+            check(abs(st['posMs'] - want) <= 60, 'position follows the device: %d vs %.0f' % (st['posMs'], want))
+            med = sorted(diffs)[len(diffs) // 2]
+            check(abs(med) <= 30 and max(abs(d - med) for d in diffs) <= 30, 'within 30 ms of the heard film time: %r' % diffs)
+            check(st['frames']['shown'] > 400, 'picture on')
+        finally:
+            check(p.close() == 0, 'clean exit')
+
+
+@test
+def pcm_no_snaps():
+    """A device whose position moves in 64 ms steps: 55 s of steady play without a snap or an xrun; memory and CPU."""
+    p = pcm_player(env={'FAKE_ASOUND_GRANULE_MS': '64'}).connect()
+    try:
+        m = p.mark()
+        pcm_open(p, media('fixture_noise_60s.mkv'))
+        p.cmd('video', on=True)
+        ao_on(p)
+        ao_wait(p, 'playing', 10, m)
+        c0, a0, w0, t0, rss = proc_cpu_s(p.proc.pid, 'cd-pcm'), proc_cpu_s(p.proc.pid, 'cd-audio'), proc_cpu_s(p.proc.pid), time.monotonic(), 0
+        while time.monotonic() - t0 < 55:
+            time.sleep(1)
+            rss = max(rss, p.proc_status('VmRSS'))
+        el = time.monotonic() - t0
+        st = p.status()
+        pc = st['pcm']
+        print('    55 s, 64 ms steps: snaps %d, xruns %d, drift %d ms; CPU per hour of film: writer %.0f s, decoder %.0f s, '
+              'player %.0f s; max RSS %d MB' % (pc['snaps'], pc['xruns'], pc['driftMs'],
+                                                (proc_cpu_s(p.proc.pid, 'cd-pcm') - c0) / el * 3600,
+                                                (proc_cpu_s(p.proc.pid, 'cd-audio') - a0) / el * 3600,
+                                                (proc_cpu_s(p.proc.pid) - w0) / el * 3600, rss // 1024))
+        check(pc['snaps'] == 0 and pc['xruns'] == 0 and pc['starves'] == 0 and pc['stalls'] == 0, 'steady: %r' % pc)
+        check(st['state'] == 'Playing' and abs(pc['driftMs']) < 80, 'status %r' % pc)
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+PCM_SYNC_CLIPS = (('fixture_sync_tracks.mkv', {'audioTrack': 0}, 'aac'), ('fixture_sync_ac3.mkv', {}, 'ac3'),
+                  ('fixture_sync_dts.mkv', {}, 'dca'), ('fixture_sync_eac3.mkv', {}, 'eac3'),
+                  ('fixture_sync_truehd.mkv', {}, 'truehd'), ('fixture_sync_opus.mkv', {}, 'opus'),
+                  ('fixture_sync_flac.mkv', {}, 'flac'), ('fixture_sync_pcm16.mkv', {}, 'pcm_s16le'))
+
+
+@test
+def pcm_av_sync_codecs():
+    """Every common codec through PCM: each burst is heard when the player's clock (which the picture follows) says its
+    film time, at the start, after 5 seeks, after pause/resume and after a video resync."""
+    allerr = []
+    for name, fields, codec in PCM_SYNC_CLIPS:
+        p = pcm_player().connect()
+        try:
+            m = p.mark()
+            pcm_open(p, media(name), **fields)
+            p.cmd('video', on=True)
+            ao_on(p)
+            ao_wait(p, 'playing', 10, m)
+            check(p.status()['transcode']['codec'] == codec, '%s decoded' % codec)
+            wait_pos(p, 2400)
+            for target, until in ((4600, 5400), (7700, 8400), (1500, 2400), (10600, 11400), (4000, 5400)):
+                m = p.mark()
+                p.cmd('seek', ms=target)
+                p.wait_state('Playing', 10, m)
+                wait_pos(p, until)
+            p.cmd('pause')
+            time.sleep(1)
+            p.cmd('play')
+            wait_pos(p, 6000)
+            p.cmd('video', on=False)
+            time.sleep(0.3)
+            p.cmd('video', on=True)
+            wait_pos(p, 8400)
+            errs = burst_sync(p)
+            report_pcm_sync(codec, errs)
+            check(len(errs) >= 6, '%s: bursts measured: %r' % (codec, errs))  # 7 bursts are played
+            check(all(abs(x) <= PCM_SYNC_MAX_MS for x in errs), '%s: in sync: %r' % (codec, errs))
+            allerr += errs
+            st = p.status()['pcm']
+            check(st['stalls'] == 0 and st['opens'] == 1, '%s: one open, no stall: %r' % (codec, st))
+        except Exception:
+            print('    player log (tail):\n' + p.logtext()[-4000:])
+            raise
+        finally:
+            check(p.close() == 0, 'clean exit')
+    report_pcm_sync('all codecs', allerr)
+
+
+@test
+def pcm_seek_long_gop():
+    """A seek 9 s past a keyframe (10 s GOP): Playing in under 2 s, the first sound heard is the target (+-25 ms);
+    the keyframe-to-target pre-roll never filled the ring."""
+    p = pcm_player().connect()
+    try:
+        m = p.mark()
+        pcm_open(p, media('fixture_sync_gop10s.mkv'))
+        p.cmd('video', on=True)
+        ao_on(p)
+        ao_wait(p, 'playing', 10, m)
+        wait_pos(p, 1000)
+        n0 = len(aout(p)) // 2
+        m = p.mark()
+        t0 = time.monotonic()
+        p.cmd('seek', ms=19000)
+        e = p.wait_state('Playing', 10, m)
+        print('    Playing %.2f s after the seek to 19 s' % (e['_m'] - t0))
+        check(e['_m'] - t0 < 2.0, 'Playing in under 2 s')
+        wait_pos(p, 20600)
+        segs = segments(alog(p))
+        a = aout(p)
+        ons = [i for i in out_onsets(a) if i >= n0]
+        # the stretch after the seek: its first frame is film 19000; the burst at 20000 is 1000 ms later
+        after = [s for s in segs if s[1] >= n0]
+        check(after and ons, 'sound after the seek: %r %r' % (after, ons))
+        c0 = after[0][1]
+        first = [i for i in ons if i >= c0][0]
+        off = (first - c0) / 48.0
+        print('    burst at 20.000 s heard %.1f ms after the first sample (want 1000)' % off)
+        check(abs(off - 1000) <= 25, 'first sample at the target +-25 ms: %.1f' % off)
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+def free_clock_checks(p, m, what):
+    """Seek and a slow link's underrun: Playing again each time, no error event."""
+    p.wait_state('Playing', 20, m)
+    m2 = p.mark()
+    p.cmd('seek', ms=3000)
+    p.wait_state('Playing', 20, m2)
+    m3 = p.mark()
+    s = p.wait(lambda e: e.get('ev') == 'state' and e.get('state') in ('Buffering', 'Ended'), 30, 'underrun', m3)
+    if s['state'] == 'Buffering':
+        p.wait(lambda e: e.get('ev') == 'state' and e.get('state') in ('Playing', 'Ended'), 20, 'back', m3)
+    check(not [e for e in p.events[m:] if e.get('ev') == 'error'], '%s: no error event' % what)
+
+
+@test
+def pcm_gate_never_on_and_open_fail():
+    """Nobody takes the sound (the gate never on; every open fails): the film starts, seeks and comes back from an
+    underrun on the free clock; a failed open is tried again no sooner than 5 s."""
+    path = media('fixture_h264_aac_720p.mkv')
+    for what, env, on in (('gate never on', {}, False), ('open fails', {'FAKE_ASOUND_OPEN_MEDIASINK': 'fail:-2'}, True)):
+        srv, base = start_server({'/a.mkv': path}, rate=0.85 * os.path.getsize(path) / 10)
+        p = pcm_player(env=env).connect()
+        try:
+            m = p.mark()
+            pcm_open(p, base + '/a.mkv')
+            p.cmd('video', on=True)
+            if on:
+                ao_on(p)
+                f = ao_wait(p, 'failed', 10, m)
+                check(f['reason'] == 'device_open' and f['err'] == -2, 'failed %r' % f)
+            free_clock_checks(p, m, what)
+            st = p.status()
+            check(st['pcm']['clock'] == 'mono', 'free clock: %r' % st['pcm'])
+            if on:
+                fails = [e['t'] for e in alog(p) if e['ev'] == 'open_fail']
+                gaps = [b - a for a, b in zip(fails, fails[1:])]
+                print('    %s: %d opens tried, %s s apart' % (what, len(fails), ['%.2f' % g for g in gaps]))
+                check(len(fails) >= 2 and all(g >= 4.9 for g in gaps), 'retry no sooner than 5 s: %r' % gaps)
+            else:
+                check(not alog(p) and st['pcm']['opens'] == 0, 'nothing opened')
+        finally:
+            srv.stopping = True
+            check(p.close() == 0, 'clean exit')
+            srv.shutdown()
+
+
+@test
+def pcm_start_together():
+    """The gate on before play: the first sound heard is the start position (+-25 ms). A slow open (800 ms) at an
+    autoplay open is waited for by the start hold: Playing only after `ready`, the first sound again the start."""
+    for slow in (False, True):
+        p = pcm_player(env={'FAKE_ASOUND_OPEN_DELAY_MS': '800'} if slow else {}).connect()
+        try:
+            m = p.mark()
+            if slow:
+                pcm_open(p, media('fixture_sync_gop10s.mkv'), startMs=1500)
+                ao_on(p)
+            else:
+                pcm_open(p, media('fixture_sync_gop10s.mkv'), startMs=1500, autoplay=False)
+                p.wait_state('Ready', 10, m)
+                ao_on(p)
+                ao_wait(p, 'ready', 10, m)
+                p.cmd('play')
+            p.cmd('video', on=True)
+            pl = p.wait_state('Playing', 10, m)
+            rd = ao_wait(p, 'ready', 10, m)
+            check(rd['_m'] <= pl['_m'] + 0.05, 'Playing after the device was ready (%.3f, %.3f)' % (rd['_m'], pl['_m']))
+            wait_pos(p, 2400)
+            segs = segments(alog(p))
+            c0 = segs[0][1]
+            first = out_onsets(aout(p))[0]
+            off = (first - c0) / 48.0
+            print('    %s: burst at 2.000 s heard %.1f ms after the first sample (want 500)' % ('slow open' if slow else 'gate first', off))
+            check(abs(off - 500) <= 25, 'first sample at the start +-25 ms: %.1f' % off)
+        finally:
+            check(p.close() == 0, 'clean exit')
+
+
+@test
+def pcm_pause_seek_drop_refill():
+    """Pause: dropped within 50 ms, nothing consumed while Paused, the device stays open through 30 s; resume: the
+    first sound is the frozen position (+-25 ms)."""
+    p = pcm_player().connect()
+    try:
+        m = p.mark()
+        pcm_open(p, media('fixture_sync_gop10s.mkv'))
+        p.cmd('video', on=True)
+        ao_on(p)
+        ao_wait(p, 'playing', 10, m)
+        wait_pos(p, 4400)
+        t0 = time.monotonic()
+        p.cmd('pause')
+        frozen = p.status()['posMs']
+        ao_wait(p, 'paused', 5, m)
+        drops = [e for e in alog(p) if e['ev'] == 'drop' and e['t'] >= t0 - 0.01]
+        check(drops and drops[0]['t'] - t0 <= 0.05, 'dropped within 50 ms: %r' % (drops[:1],))
+        n0 = len(aout(p)) // 2
+        time.sleep(30)
+        st = p.status()
+        check(st['state'] == 'Paused' and st['pcm']['state'] == 'paused' and st['pcm']['opens'] == 1, 'still open %r' % st['pcm'])
+        check(not [e for e in alog(p) if e['ev'] in ('close', 'start') and e['t'] > t0], 'no close, no start while Paused')
+        check(len(aout(p)) // 2 == n0, 'nothing consumed while Paused')
+        m = p.mark()
+        p.cmd('play')
+        ao_wait(p, 'playing', 5, m)
+        wait_pos(p, 5600)
+        segs = [s for s in segments(alog(p)) if s[1] >= n0]
+        c0 = segs[0][1]
+        first = [i for i in out_onsets(aout(p)) if i >= c0][0]
+        off = (first - c0) / 48.0
+        print('    paused at %d ms for 30 s; burst at 5.000 s heard %.1f ms after the first sample (want %d)' % (frozen, off, 5000 - frozen))
+        check(abs(off - (5000 - frozen)) <= 25, 'resumed at the frozen position +-25 ms')
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+@test
+def pcm_xrun_recover():
+    """An xrun every 3 s: recovered and filled again, the device and the film go on."""
+    p = pcm_player(env={'FAKE_ASOUND_XRUN_EVERY_MS': '3000'}).connect()
+    try:
+        m = p.mark()
+        pcm_open(p, media('fixture_noise_60s.mkv'))
+        ao_on(p)
+        ao_wait(p, 'playing', 10, m)
+        st0, t0 = p.status(), time.monotonic()
+        time.sleep(10)
+        st = p.status()
+        pc = st['pcm']
+        adv = st['posMs'] - st0['posMs']
+        print('    10 s: %d xruns, position +%d ms, written %d frames' % (pc['xruns'], adv, pc['writtenFrames'] - st0['pcm']['writtenFrames']))
+        check(pc['xruns'] >= 2 and pc['recoverFails'] == 0 and pc['state'] == 'playing' and pc['opens'] == 1, 'recovered: %r' % pc)
+        check(st['state'] == 'Playing' and abs(adv - (time.monotonic() - t0) * 1000) < 400, 'the film goes on: +%d' % adv)
+        check(not [e for e in p.events[m:] if e.get('ev') == 'audioOut' and e['state'] == 'failed'], 'no failed event')
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+@test
+def pcm_open_hang():
+    """An open that never returns: failed open_timeout within 5.5 s, the picture goes on, stop returns within the stop
+    timeout, PCM is off for the process (hello without pcm_out)."""
+    p = pcm_player(env={'FAKE_ASOUND_OPEN_MEDIASINK': 'hang', 'FAKE_ASOUND_HANG_MS': '120000'}).connect()
+    try:
+        m = p.mark()
+        pcm_open(p, media('fixture_noise_60s.mkv'))
+        p.cmd('video', on=True)
+        t0 = time.monotonic()
+        ao_on(p)
+        f = ao_wait(p, 'failed', 8, m)
+        print('    failed %s after %.2f s' % (f['reason'], f['_m'] - t0))
+        check(f['reason'] == 'open_timeout' and f['_m'] - t0 <= 5.5, 'open_timeout within 5.5 s: %r' % f)
+        st0 = p.status()
+        time.sleep(1)
+        st = p.status()
+        check(st['state'] == 'Playing' and st['posMs'] - st0['posMs'] > 800 and st['frames']['shown'] > st0['frames']['shown'],
+              'the picture goes on')
+        t1 = time.monotonic()
+        r = p.cmd('stop', timeout=10)
+        check(r['ok'] and time.monotonic() - t1 < 4, 'stop within the stop timeout: %.2f s' % (time.monotonic() - t1))
+        p.cmd('hello', proto=1)
+        h = p.wait(lambda e: e.get('ev') == 'hello' and e['_m'] > t1, 5)
+        check('pcm_out' not in h['caps'] and h['pcm']['ok'] is False and h['pcm']['reason'] == 'open_timeout', 'hello %r' % h)
+        m = p.mark()
+        pcm_open(p, media('fixture_h264_aac_720p.mp4'))
+        check(ao_on(p) == 'failed', 'a new session: failed at once')
+        check(ao_wait(p, 'failed', 5, m)['reason'] == 'open_timeout', 'reason kept')
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+@test
+def pcm_write_hang():
+    """A write that blocks for 4 s: failed alsa_stuck within 2.5 s, the picture goes on; when the call comes back late
+    the clock does not move; stop works."""
+    p = pcm_player(env={'FAKE_ASOUND_HANG_WRITE_AT_MS': '2000', 'FAKE_ASOUND_HANG_MS': '4000'}).connect()
+    try:
+        m = p.mark()
+        pcm_open(p, media('fixture_noise_60s.mkv'))
+        p.cmd('video', on=True)
+        ao_on(p)
+        ao_wait(p, 'playing', 10, m)
+        f = ao_wait(p, 'failed', 8, m)
+        hang = [e for e in alog(p) if e['ev'] == 'hang']
+        check(hang, 'the fake write hung')
+        print('    failed %s %.2f s after the write hung' % (f['reason'], f['_m'] - hang[0]['t']))
+        check(f['reason'] == 'alsa_stuck' and f['_m'] - hang[0]['t'] <= 2.5, 'alsa_stuck within 2.5 s: %r' % f)
+        samples = []
+        while time.monotonic() < hang[0]['t'] + 5.5:
+            st = p.status()
+            samples.append((time.monotonic(), st['posMs']))
+            time.sleep(0.1)
+        check([e for e in alog(p) if e['ev'] == 'hang_end'], 'the call came back')
+        rates = [(b[1] - a[1]) / ((b[0] - a[0]) * 1000) for a, b in zip(samples, samples[1:])]
+        check(all(0.5 < r < 1.5 for r in rates), 'the clock runs on, no jump at the late return: %r' % rates)
+        st = p.status()
+        check(st['state'] == 'Playing' and st['pcm']['clock'] == 'mono', 'free clock: %r' % st['pcm'])
+        t1 = time.monotonic()
+        check(p.cmd('stop')['ok'] and time.monotonic() - t1 < 4, 'stop')
+        check(not [e for e in alog(p) if e['ev'] in ('open',) and e['t'] > f['_m']], 'never opened again')
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+@test
+def pcm_hang_at_stop():
+    """A libasound call that never returns while a stop waits (the tick's watchdog cannot fire then): an open that
+    hangs and a stop before the open timeout, and a close that hangs at stop. Either way the abandoned session switches
+    PCM off for the process: hello has no pcm_out and the next session's audioOut on fails at once with the reason,
+    no second hang."""
+    cases = (('open', {'FAKE_ASOUND_OPEN_MEDIASINK': 'hang', 'FAKE_ASOUND_HANG_MS': '120000'}, 'open_timeout'),
+             ('close', {'FAKE_ASOUND_HANG_CLOSE': '1', 'FAKE_ASOUND_HANG_MS': '120000'}, 'alsa_stuck'))
+    for what, env, why in cases:
+        p = pcm_player(env=env).connect()
+        try:
+            m = p.mark()
+            pcm_open(p, media('fixture_noise_60s.mkv'))
+            p.cmd('video', on=True)
+            ao_on(p)
+            if what == 'open':
+                p.wait(lambda e: e.get('ev') == 'audioOut' and e.get('state') == 'opening', 5, 'opening', m)
+                time.sleep(1)
+                check(not [e for e in p.events[m:] if e.get('ev') == 'audioOut' and e.get('state') == 'failed'],
+                      'stopped before the open timeout')
+            else:
+                ao_wait(p, 'playing', 10, m)
+            t1 = time.monotonic()
+            r = p.cmd('stop', timeout=10)
+            print('    %s hang: stop answered after %.2f s' % (what, time.monotonic() - t1))
+            check(r['ok'] and time.monotonic() - t1 < 4, 'stop within the stop timeout: %.2f s' % (time.monotonic() - t1))
+            check([e for e in alog(p) if e['ev'] == 'hang' and e.get('call') == what], 'the fake %s hung' % what)
+            check('PCM off for this process (%s)' % why in p.logtext(), 'the wedge switched PCM off: %s' % p.logtext()[-600:])
+            p.cmd('hello', proto=1)
+            h = p.wait(lambda e: e.get('ev') == 'hello' and e['_m'] > t1, 5)
+            check('pcm_out' not in h['caps'] and h['pcm']['ok'] is False and h['pcm']['reason'] == why, 'hello %r' % h)
+            m = p.mark()
+            n_open = len([e for e in alog(p) if e['ev'] in ('open', 'hang') and e.get('call', 'open') == 'open'])
+            pcm_open(p, media('fixture_h264_aac_720p.mp4'))
+            check(ao_on(p) == 'failed', 'a new session: failed at once')
+            check(ao_wait(p, 'failed', 5, m)['reason'] == why, 'reason kept')
+            time.sleep(0.5)
+            check(len([e for e in alog(p) if e['ev'] in ('open', 'hang') and e.get('call', 'open') == 'open']) == n_open,
+                  'the device was not opened again')
+            check(p.cmd('stop', timeout=10)['ok'], 'the second stop')
+        finally:
+            check(p.close() == 0, 'clean exit')
+
+
+@test
+def pcm_stale_open_outcome():
+    """The gate goes off, or to the other route, during a slow open: the outcome of that open is nobody's answer.
+    No ready after the off reply; a failure of the old route is never reported under the new route's name."""
+    p = pcm_player(env={'FAKE_ASOUND_OPEN_DELAY_MS': '800', 'FAKE_ASOUND_OPEN_MEDIASINK': 'fail:-16'}).connect()
+    try:
+        pcm_open(p, media('fixture_noise_60s.mkv'))
+        # off during the open: no ready / failed after the off reply
+        m = p.mark()
+        ao_on(p, 'media_sink')
+        p.wait(lambda e: e.get('ev') == 'audioOut' and e.get('state') == 'opening', 5, 'opening', m)
+        r = p.cmd('audioOut', on=False)
+        check(r['ok'] and r['data']['state'] == 'off', 'off: %r' % r)
+        m2 = p.mark()
+        time.sleep(1.5)
+        late = [e for e in p.events[m2:] if e.get('ev') == 'audioOut' and e.get('state') in ('ready', 'failed', 'playing')]
+        check(not late, 'nothing after the off reply: %r' % late)
+        st = p.status()
+        check(st['pcm']['state'] == 'off', 'status off: %r' % st['pcm'])
+        # media_sink (fails busy, slowly) and then carlife at once: no failed tagged carlife from media_sink's open
+        m = p.mark()
+        ao_on(p, 'media_sink')
+        p.wait(lambda e: e.get('ev') == 'audioOut' and e.get('state') == 'opening' and e.get('route') == 'media_sink',
+               5, 'opening media_sink', m)
+        ao_on(p, 'carlife')
+        ready = ao_wait(p, 'ready', 8, m)
+        check(ready['route'] == 'carlife', 'ready on carlife: %r' % ready)
+        evs = [e for e in p.events[m:] if e.get('ev') == 'audioOut']
+        for e in evs:
+            check(e['route'] in ('media_sink', 'carlife'), 'route named: %r' % e)
+        check(not [e for e in evs if e['state'] == 'failed'], 'the stale media_sink failure is not reported: %r' % evs)
+        check(p.cmd('stop')['ok'], 'stop')
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+@test
+def pcm_on_after_end_or_error():
+    """audioOut on in Ended is refused at once (bad_state state): the writer opens nothing there, so an `opening` reply
+    would never get an event. A normal stop with an open device ends with event off."""
+    p = pcm_player().connect()
+    try:
+        m = p.mark()
+        pcm_open(p, media('fixture_h264_aac_720p.mp4'))
+        ao_on(p)
+        ao_wait(p, 'ready', 10, m)
+        r = p.cmd('stop')
+        check(r['ok'], 'stop')
+        off = [e for e in p.events[m:] if e.get('ev') == 'audioOut' and e.get('state') == 'off']
+        check(off and off[-1]['route'] == 'media_sink', 'event off at stop: %r' % off)
+        m = p.mark()
+        pcm_open(p, media('fixture_h264_aac_720p.mp4'))
+        p.wait_state('Playing', 15, m)
+        check(p.cmd('seek', ms=9500)['ok'], 'seek near the end')
+        p.wait_state('Ended', 15, m)
+        r = p.cmd('audioOut', on=True, route='media_sink')
+        check(not r['ok'] and r['err'] == 'bad_state' and r.get('detail') == 'state', 'refused: %r' % r)
+        check(p.status()['pcm']['state'] != 'opening', 'status not opening')
+        check(p.cmd('stop')['ok'], 'stop')
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+@test
+def pcm_stall():
+    """The device stops taking sound: lost stalled, closed; audioOut on opens it again."""
+    p = pcm_player(env={'FAKE_ASOUND_STALL_AT_MS': '3000'}).connect()
+    try:
+        m = p.mark()
+        pcm_open(p, media('fixture_noise_60s.mkv'))
+        ao_on(p)
+        ao_wait(p, 'playing', 10, m)
+        lost = ao_wait(p, 'lost', 10, m)
+        check(lost['reason'] == 'stalled', 'lost %r' % lost)
+        st = p.status()
+        check(st['pcm']['stalls'] == 1 and not st['pcm']['on'] and st['pcm']['state'] == 'lost' and st['state'] == 'Playing',
+              'closed, the film goes on: %r' % st['pcm'])
+        check([e for e in alog(p) if e['ev'] == 'close'], 'device closed')
+        m = p.mark()
+        ao_on(p)
+        ao_wait(p, 'playing', 10, m)
+        time.sleep(1)
+        check(p.status()['pcm']['opens'] == 2, 'opened again')
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+@test
+def pcm_gate_orphan_disconnect():
+    """audioOut off closes (idempotent), on opens again; a UI disconnect turns the gate off; the orphan stop."""
+    p = pcm_player(extra=['--orphan-ms', '1500']).connect()
+    try:
+        m = p.mark()
+        pcm_open(p, media('fixture_noise_60s.mkv'))
+        ao_on(p, 'carlife')
+        r = ao_wait(p, 'ready', 10, m)
+        check(r['route'] == 'carlife' and r['device'] == 'plug:smartx:CarLifeMedia_CF_48_STEREO', 'carlife %r' % r)
+        ao_wait(p, 'playing', 10, m)
+        params = [e for e in alog(p) if e['ev'] == 'params']
+        check(params[-1]['ch'] == 2 and params[-1]['soft'] == 1, 'carlife: 2 channels, soft resample')
+        time.sleep(1)
+        m = p.mark()
+        r = p.cmd('audioOut', on=False)
+        check(r['ok'] and r['data']['state'] == 'off' and r['data']['writtenMs'] > 500 and r['data']['xruns'] == 0, 'off %r' % r)
+        ao_wait(p, 'off', 5, m)
+        check(p.cmd('audioOut', on=False)['data']['state'] == 'off', 'off twice')
+        check([e for e in alog(p) if e['ev'] == 'close'], 'closed')
+        st = p.status()
+        check(st['state'] == 'Playing' and st['pcm']['clock'] == 'mono' and not st['pcm']['on'], 'free clock %r' % st['pcm'])
+        m = p.mark()
+        ao_on(p, 'media_sink')
+        ao_wait(p, 'playing', 10, m)
+        n = len([e for e in alog(p) if e['ev'] == 'close'])
+        p.drop()
+        time.sleep(0.5)
+        check(len([e for e in alog(p) if e['ev'] == 'close']) == n + 1, 'UI disconnect: gate off')
+        p.events = []
+        p.connect()
+        st = p.status()
+        check(st['state'] == 'Paused' and not st['pcm']['on'], 'paused, gate off: %r' % st['pcm'])
+        p.drop()
+        time.sleep(2.5)
+        p.events = []
+        p.connect()
+        check(p.status()['state'] == 'Idle', 'orphan stop')
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+@test
+def pcm_lib_missing_and_env():
+    """No libasound (or one without a symbol, or a changed loader environment): no pcm_out, hello says why; a pcm
+    session plays without sound and audioOut says failed with that reason."""
+    cases = (('alsa_load', ['--pcm-test', '--pcm-lib', '/nonexistent/fixture/libasound.so.2'], {}),
+             ('alsa_symbols', ['--pcm-test', '--pcm-lib', ARGS.fake_asound_nosym], {}),
+             ('env', [], {'LD_LIBRARY_PATH': '/nonexistent/fixture'}))
+    for why, args, env in cases:
+        p = Player(extra=args, env=env).connect()
+        try:
+            h = p.wait(lambda e: e.get('ev') == 'hello', 5)
+            check('pcm_out' not in h['caps'] and h['pcm']['ok'] is False and h['pcm']['reason'] == why
+                  and h['pcm']['smartxGid'] is None, '%s: hello %r' % (why, h))
+            m = p.mark()
+            pcm_open(p, media('fixture_h264_aac_720p.mp4'))
+            p.wait_state('Playing', 10, m)
+            check(ao_on(p) == 'failed', 'reply failed')
+            f = ao_wait(p, 'failed', 5, m)
+            check(f['reason'] == why, '%s: event %r' % (why, f))
+            time.sleep(1)
+            check(p.status()['state'] == 'Playing', 'plays without sound')
+        finally:
+            check(p.close() == 0, 'clean exit')
+
+
+@test
+def pcm_route_names():
+    """Only the route enum; test options only with --pcm-test."""
+    for bad in (['--pcm-lib', '/x'], ['--pcm-test-device', 'cdtest'], ['--pcm-test', '--pcm-test-device', 'a b'],
+                ['--pcm-test', '--pcm-test-device', 'x/y'], ['--pcm-latency-ms', '10'], ['--pcm-ring-ms', '20000'],
+                ['--smartx-gid', '-1'], ['--smartx-gid', 'mgu_alsa'], ['--pcm-start-hold-ms', '6000'], ['--pcm-gid', '5'],
+                ['--pcm-fake'], ['--pcm-idle-ms', '5']):
+        r = subprocess.run([ARGS.bin, '--socket', '/nonexistent/x.sock'] + bad, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=10)
+        check(r.returncode == 2, '%r must exit 2, got %d' % (bad, r.returncode))
+    p = pcm_player().connect()
+    try:
+        check(p.cmd('audioOut', on=True, route='media_sink')['err'] == 'bad_state', 'no session')
+        check(p.cmd('audioOut', on=True, route='media_sink').get('detail') == 'route', 'detail route')
+        m = p.mark()
+        pcm_open(p, media('fixture_h264_aac_720p.mp4'))
+        for args in ({'on': True}, {'on': True, 'route': 'sink'}, {'on': True, 'route': 'plug:smartx:CarLifeMedia_CF_48_STEREO'},
+                     {'on': True, 'route': ''}, {'on': True, 'route': 5}, {'on': 'yes', 'route': 'carlife'}, {'route': 'carlife'}):
+            r = p.cmd('audioOut', **args)
+            check(not r['ok'] and r['err'] == 'bad_request', '%r: %r' % (args, r))
+        for old in ('pcmOut', 'pcmOff', 'audioCard'):
+            check(p.cmd(old)['err'] == 'unknown_cmd', old)
+        check(p.cmd('open', session=new_token(), audioRoute='sink')['err'] == 'bad_request', 'audioRoute enum')
+        check(not [e for e in alog(p) if e['ev'] == 'open'], 'nothing opened')
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+@test
+def pcm_no_audio_track():
+    p = pcm_player().connect()
+    try:
+        m = p.mark()
+        pcm_open(p, media('fixture_h264_sd_601.mkv'))
+        p.wait_state('Playing', 10, m)
+        check(ao_on(p) == 'none', 'reply none')
+        ao_wait(p, 'none', 5, m)
+        check(not alog(p), 'nothing opened')
+        m = p.mark()
+        pcm_open(p, media('fixture_h264_sd_601.mkv'))
+        ao_on(p)  # before Resolving is done: the event comes when the tracks are known
+        ao_wait(p, 'none', 10, m)
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+@test
+def pcm_mode_guards():
+    """In a pcm session the cut route answers bad_state route and clock why route; a mediaplayer session has no
+    audioOut and status route mediaplayer."""
+    p = pcm_player().connect()
+    try:
+        m = p.mark()
+        pcm_open(p, media('fixture_h264_aac_720p.mp4'))
+        p.wait_state('Playing', 10, m)
+        for cmd, args in (('audioCut', {}), ('rebuffer', {})):
+            r = p.cmd(cmd, **args)
+            check(r['err'] == 'bad_state' and r.get('detail') == 'route', '%s: %r' % (cmd, r))
+        r = p.cmd('clock', elapsedMs=1000, monoMs=mono_ms())
+        check(r['ok'] and r['data']['applied'] is False and r['data']['why'] == 'route', 'clock %r' % r)
+        st = p.status()
+        check(st['route'] == 'pcm' and st['pcm']['state'] == 'off' and st['clock']['route'] == 1, 'status %r' % st['pcm'])
+        check(not os.listdir(p.media) or all(not n.startswith('a-') for d in os.listdir(p.media)
+                                             for n in os.listdir(os.path.join(p.media, d))), 'no audio files')
+        m = p.mark()
+        p.open(media('fixture_h264_aac_720p.mp4'))
+        p.wait_state('Playing', 10, m)
+        st = p.status()
+        check(st['route'] == 'mediaplayer' and st['pcm'] is None, 'mediaplayer status %r' % st['route'])
+        r = p.cmd('audioOut', on=True, route='media_sink')
+        check(r['err'] == 'bad_state' and r['detail'] == 'route', 'audioOut in a mediaplayer session %r' % r)
+        audio_cut(p)
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+def ffprobe_secs(path):
+    ffp = shutil.which('ffprobe')
+    if not ffp:
+        return None
+    out = subprocess.run([ffp, '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', path],
+                         stdout=subprocess.PIPE, check=True).stdout
+    return float(out.strip())
+
+
+@test
+def car_card():
+    """carCard: the tag first, then one silent frame repeated; its length; digital silence; a new card replaces the
+    old; cut to 0 bytes and removed at stop and at the orphan stop (also while a reader has it open)."""
+    p = pcm_player(extra=['--orphan-ms', '1000']).connect()
+    try:
+        check(p.cmd('carCard', fromMs=0)['err'] == 'bad_state', 'Idle')
+        tag = fixture_id3()
+        m = p.mark()
+        p.cmd('open', session=p.session(media('fixture_h264_aac_720p.mp4'), audio_tag=base64.b64encode(tag).decode()),
+              audioRoute='pcm')
+        p.wait_state('Playing', 10, m)
+        check(p.cmd('carCard')['err'] == 'bad_request' and p.cmd('carCard', fromMs=-1)['err'] == 'bad_request', 'fromMs')
+        r = p.cmd('carCard', fromMs=2000)
+        check(r['ok'], 'carCard %r' % r)
+        c = r['data']
+        check(c['lenMs'] == 60000 and not c['capped'] and c['path'].endswith('/card-1.aac'), 'reply %r' % c)
+        st = os.stat(c['path'])
+        check(oct(st.st_mode & 0o777) == '0o644' and st.st_size == c['bytes'] + c['tagBytes'], 'file %r' % c)
+        with open(c['path'], 'rb') as f:
+            data = f.read()
+        t, rest = id3_split(data)
+        check(len(t) == c['tagBytes'] and b'TIT2' in t and b'TPE1' in t, 'the tag first')
+        frames = adts_split(rest)
+        check(len(frames) == 2813 and len(set(frames)) == 1 and len(frames[0]) <= 64, 'one frame x 2813: %d' % len(frames))
+        secs = ffprobe_secs(c['path'])
+        if secs is not None:
+            print('    card: %d bytes, ffprobe %.2f s' % (st.st_size, secs))
+            check(abs(secs - 60.0) < 0.2, 'ffprobe length %.2f' % secs)
+        if FFMPEG:
+            raw = subprocess.run([FFMPEG, '-hide_banner', '-loglevel', 'error', '-i', c['path'], '-f', 's16le', '-'],
+                                 stdout=subprocess.PIPE, check=True).stdout
+            check(len(raw) > 48000 * 4 * 59 and raw.count(0) == len(raw), 'digital silence')
+        r2 = p.cmd('carCard', fromMs=0)['data']
+        check(r2['path'].endswith('/card-2.aac') and not os.path.exists(c['path']), 'replaced')
+        fh = open(r2['path'], 'rb')
+        p.cmd('stop')
+        check(os.fstat(fh.fileno()).st_size == 0 and not os.path.exists(r2['path']), 'cut and removed at stop')
+        fh.close()
+        m = p.mark()
+        pcm_open(p, media('fixture_no_duration.mkv'))
+        p.wait_state('Playing', 10, m)
+        c = p.cmd('carCard', fromMs=1000)['data']
+        check(c['lenMs'] == 3600000 and c['capped'] and c['tagBytes'] == 0, 'no duration: 60 min %r' % c)
+        fh = open(c['path'], 'rb')
+        p.drop()
+        time.sleep(2)
+        check(os.fstat(fh.fileno()).st_size == 0 and not os.path.exists(c['path']), 'cut and removed at the orphan stop')
+        fh.close()
+        p.events = []
+        p.connect()
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+@test
+def pcm_memory():
+    """20 minutes of AC-3 read 300 s ahead through PCM: the compressed queue and the ring stay within their caps."""
+    p = pcm_player().connect()
+    try:
+        m = p.mark()
+        pcm_open(p, media('fixture_sync_ac3_20min.mkv'))
+        ao_on(p)
+        ao_wait(p, 'playing', 15, m)
+        deadline = time.time() + 60
+        while p.status()['transcode']['queued'] == 0 or p.status()['queue']['ms'] < 280000:
+            check(time.time() < deadline, 'read ahead: %r' % p.status()['queue'])
+            time.sleep(0.5)
+        st = p.status()
+        rss = p.proc_status('VmRSS')
+        print('    300 s read ahead: compressed sound %d KB queued, ring %d ms ahead, RSS %d MB'
+              % (st['transcode']['queuedBytes'] // 1024, st['pcm']['ringMs'], rss // 1024))
+        check(st['transcode']['queuedBytes'] <= 32 << 20 and st['pcm']['ringMs'] <= 3300, 'caps %r' % st['transcode'])
+        if not ARGS.sanitized:
+            check(rss < 200 * 1024, 'RSS %d KB' % rss)
+    finally:
+        check(p.close() == 0, 'clean exit')
+
+
+ASOUND_CONF = '''pcm.cdtest {
+    type file
+    slave.pcm { type null }
+    file "%s"
+    format "raw"
+}
+'''
+
+
+def real_libasound():
+    for d in ('/usr/lib/x86_64-linux-gnu', '/usr/lib', '/lib/x86_64-linux-gnu'):
+        if os.path.exists(os.path.join(d, 'libasound.so.2')):
+            return os.path.join(d, 'libasound.so.2')
+    return None
+
+
+@test
+def pcm_real_alsa_lib():
+    """ABI only: the real alsa-lib (not the fake) with a `type file` device: what it writes is the decoded film sound,
+    8 channels (pairs copied) for media_sink and 2 for carlife."""
+    lib = real_libasound()
+    if not lib:
+        print('    no libasound.so.2 here: skipped')
+        return
+    for route, ch in (('media_sink', 8), ('carlife', 2)):
+        def conf(pl):
+            with open(os.path.join(pl.tmp, 'asound.conf'), 'w') as f:
+                f.write(ASOUND_CONF % os.path.join(pl.tmp, 'cd.raw'))
+            os.mkdir(os.path.join(pl.tmp, 'smartx'))
+            for name in ('smartx_MediaSink_AudioOut_Front_CF_48_COMBINED_STEREO_MULTICHANNEL_p.lock',
+                         'smartx_CarLifeMedia_CF_48_STEREO_p.lock'):  # the locks SmartX would have
+                fp = os.path.join(pl.tmp, 'smartx', name)
+                open(fp, 'w').close()
+                os.chmod(fp, 0o660)
+        env = {}
+        p = Player(extra=['--pcm-test', '--pcm-test-device', 'cdtest', '--smartx-gid', str(os.getegid())], env=env,
+                   before_start=lambda pl: (conf(pl), env.update({'ALSA_CONFIG_PATH': os.path.join(pl.tmp, 'asound.conf'),
+                                                                 'FAKE_ASOUND_LOCKDIR': os.path.join(pl.tmp, 'smartx')})))
+        try:
+            h = p.connect().wait(lambda e: e.get('ev') == 'hello', 5)
+            check(h['pcm']['ok'], 'the real libasound loaded: %r' % h['pcm'])
+            m = p.mark()
+            pcm_open(p, media('fixture_h264_aac_720p.mp4'), autoplay=False)
+            p.wait_state('Ready', 10, m)
+            ao_on(p, route)
+            r = ao_wait(p, 'ready', 10, m)
+            check(r['device'] == 'cdtest' and r['lock']['state'] in ('ok', 'foreign'), 'ready %r' % r)
+            p.cmd('play')
+            time.sleep(1.5)
+            p.cmd('audioOut', on=False)
+            ao_wait(p, 'off', 5, m)
+            with open(os.path.join(p.tmp, 'cd.raw'), 'rb') as f:
+                raw = f.read()
+            a = array('h')
+            a.frombytes(raw[:len(raw) // (2 * ch) * 2 * ch])
+            frames = len(a) // ch
+            rms = (sum(x * x for x in a[0:ch * 48000:ch]) / max(1, min(frames, 48000))) ** 0.5
+            same = all(a[i * ch + c] == a[i * ch + (c & 1)] for i in range(0, min(frames, 20000), 7) for c in range(ch))
+            print('    %s: %d bytes, %d frames of %d channels, RMS %.0f' % (route, len(raw), frames, ch, rms))
+            check(len(raw) % (2 * ch) == 0 and frames >= 24000 and rms > 1000 and same, '%s: the decoded tone' % route)
+        finally:
+            check(p.close() == 0, 'clean exit')
+
+
 def main():
     global ARGS
     ap = argparse.ArgumentParser()
@@ -3354,12 +4486,17 @@ def main():
     ap.add_argument('--sanitized', action='store_true', help='ASan/UBSan build: skip RSS limits')
     ap.add_argument('--dns-shim', default='', help='test-only LD_PRELOAD getaddrinfo shim (fake_slow_dns)')
     ap.add_argument('--fake-msdk', default='', help='test-only FAKE MSDK + libva library (fake_msdk)')
+    ap.add_argument('--fake-asound', default='', help='test-only FAKE libasound.so.2 (fake_asound)')
+    ap.add_argument('--fake-asound-nosym', default='', help='the FAKE libasound without snd_pcm_delay')
     ARGS = ap.parse_args()
     if ARGS.measure_kept:
         return measure_kept(ARGS.measure_kept)
     if not ARGS.bin or not ARGS.media:
         ap.error('--bin and --media are required')
     ARGS.bin = os.path.abspath(ARGS.bin)
+    for k in ('fake_asound', 'fake_asound_nosym'):
+        if getattr(ARGS, k):
+            setattr(ARGS, k, os.path.abspath(getattr(ARGS, k)))
     passed = failed = 0
     t_all = time.time()
     for fn in TESTS:

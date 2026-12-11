@@ -37,6 +37,12 @@ $FF -f lavfi -i "testsrc2=size=640x360:rate=30:duration=20" -f lavfi -i "$TONE:d
 # 60 s with noise as sound: every AAC packet is different (audio cuts)
 $FF -f lavfi -i "testsrc2=size=640x360:rate=30:duration=60" -f lavfi -i "anoisesrc=r=48000:a=0.1:d=60:seed=1" -ac 2 \
     -c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 60 -b:v 400k -c:a aac -b:a 128k "$OUT/fixture_noise_60s.mkv"
+# 40 s of noise with 1.5 s of digital silence at 8.0-9.5 s: the quiet switch (docs/PLAYER.md §4.3), as AAC (copied)
+# and as AC-3 (turned into AAC, §4.3a)
+QN="anoisesrc=r=48000:a=0.3:d=40:seed=3,volume=enable='between(t,8,9.5)':volume=0"
+$FF -f lavfi -i "testsrc2=size=320x180:rate=25:duration=40" -f lavfi -i "$QN" -ac 2 \
+    -c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 25 -c:a aac -b:a 128k "$OUT/fixture_quiet_8s.mkv"
+$FF -i "$OUT/fixture_quiet_8s.mkv" -c:v copy -c:a ac3 -b:a 192k "$OUT/fixture_quiet_8s_ac3.mkv"
 # 30 s of picture: sound that ends at 6 s, and sound with a hole from 8 to 16 s (packets dropped)
 $FF -t 30 -i "$OUT/fixture_noise_60s.mkv" -t 6 -i "$OUT/fixture_noise_60s.mkv" -map 0:v -map 1:a -c copy "$OUT/fixture_audio_6s_of_30s.mkv"
 $FF -t 30 -i "$OUT/fixture_noise_60s.mkv" -c copy -bsf:a "noise=amount=0:drop='between(pts*tb,8,16)'" "$OUT/fixture_audio_hole_8_16.mkv"
@@ -90,6 +96,10 @@ sync_clip() { # NAME SECONDS LAYOUT(51|20) AUDIO-ARGS...
 }
 burst 3
 sync_clip fixture_sync_ac3.mkv 12 51 -c:a ac3 -b:a 448k
+# 30 s, keyframes only at 0, 10 and 20 s, AAC stereo bursts every 3 s from 2 s: the 0.1.7 PCM seek 9 s past a
+# keyframe, the start and pause positions (integration.py pcm_*)
+$FF -f lavfi -i "$SV:duration=30" -f lavfi -i "aevalsrc='$B20':c=stereo:s=48000:d=30" -c:v libx264 -preset ultrafast \
+    -pix_fmt yuv420p -g 250 -keyint_min 250 -sc_threshold 0 -x264-params scenecut=0 -c:a aac -b:a 160k "$OUT/fixture_sync_gop10s.mkv"
 sync_clip fixture_sync_ac3.ts 12 51 -c:a ac3 -b:a 448k
 sync_clip fixture_sync_eac3.mkv 12 51 -c:a eac3 -b:a 640k
 sync_clip fixture_sync_eac3.mp4 12 51 -c:a eac3 -b:a 640k

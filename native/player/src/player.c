@@ -18,17 +18,28 @@
 #include <libswscale/swscale.h>
 
 #include "adts.h"
+#include "aring.h"
+#include "card.h"
 #include "id3tag.h"
 #include "atrans.h"
 #include "json.h"
 #include "log.h"
 #include "mgvf.h"
+#include "pcm.h"
+#include "quiet.h"
 #include "source.h"
 
 #define AVIO_BUF 65536
 #define MAX_AFILES 2            /* cut files on disk: the one MediaPlayer plays and the next one */
 #define CUT_HOLE_MS 200         /* a cut ends where the packet times leave the sound by more than this */
 #define CUT_LATE_MS 500         /* no sound this close after the asked position: nothing to cut now */
+#define QUIET_MARGIN_MS 100     /* quiet switch (docs/PLAYER.md §4.3): the window is the switch time plus this, the
+                                   switch begins at its first half (so a switch time off by up to half of it still
+                                   falls in the window) */
+#define QUIET_LEAD_MS 400       /* the switch not sooner than this after the ask (the reply and the UI's timer) */
+#define QUIET_DECODE_MS 20000   /* at most this much sound decoded per ask */
+#define QUIET_PREROLL_MS 100    /* decoded before the range too: the first AAC frame of a decoder is half missing */
+#define MEM_HYST_MB 100         /* a larger queue cap only this far above its MemAvailable threshold */
 #define EV_BUF 16384
 #define RAWQ_MAX_BYTES (8 * 1024 * 1024) /* compressed non-AAC audio waiting for the transcoder: */
 #define RAWQ_MAX_MS 20000                 /*   a burst buffer only, the transcoder is far faster than the film */
@@ -38,6 +49,12 @@
 #define ATR_FAIL_MAX 8                    /* a track that never gave AAC in this session: chain errors in a row, */
 #define ATR_QUIET_MS 8000                 /*   or this much of its film time sent with at least half of it refused
                                              by the decoder: the track cannot play (unsupported_audio_codec) */
+/* 0.1.7 PCM output (docs/PLAYER.md §4.3b) */
+#define PCM_RETAIN_MS 300                 /* decoded sound kept behind the clock / the heard position */
+#define PCM_TOL_US 20000                  /* a position this close to a block counts as in it (align) */
+#define PCM_SLEW_DIV 8                    /* the clock moves 1/8 of a small difference per reading */
+#define PCM_STATS_LOG_MS 10000            /* `pcm: stats` log line */
+#define PCM_WRITE_MAX 4096                /* frames per write */
 
 int64_t cd_now_ms(void)
 {
@@ -55,16 +72,19 @@ void cd_config_defaults(cd_config *c)
     c->media_dir = "/run/cinedrive-media";
     c->max_w = 1280;
     c->max_h = 720;
-    c->vq_max_ms = 90000;
-    c->vq_max_bytes = 64 * 1024 * 1024;
-    c->vq_max_pkts = 8192;
+    c->vq_max_ms = 300000;
+    c->vq_max_bytes = 192 * 1024 * 1024;
+    c->vq_max_pkts = 24000;
     c->start_ms = 10000;
     c->start_soft_wait_ms = 8000;
     c->start_soft_ms = 5000;
+    c->mid_mem_mb = 1500;
+    c->mid_mem_bytes = 64 * 1024 * 1024;
     c->low_mem_mb = 600;
     c->low_mem_bytes = 16 * 1024 * 1024;
     c->meminfo_path = "/proc/meminfo";
-    c->audio_max_bytes = 16 * 1024 * 1024;
+    c->audio_max_bytes = 32 * 1024 * 1024;
+    c->cut_max_bytes = 24 * 1024 * 1024;
     c->audio_keep_behind_ms = 5000;
     c->net_retry_ms = 120000;
     c->probe_bytes = 5 * 1024 * 1024;
@@ -79,6 +99,16 @@ void cd_config_defaults(cd_config *c)
     c->http_idle_ms = 0;
     c->stop_timeout_ms = 3000;
     c->progress_ms = 500;
+    c->pcm_ring_ms = 3000;
+    c->pcm_latency_us = 160000;
+    c->pcm_start_ms = 300;
+    c->pcm_start_hold_ms = 1500;
+    c->pcm_open_timeout_ms = 5000;
+    c->pcm_call_timeout_ms = 2000;
+    c->pcm_stall_ms = 2000;
+    c->pcm_retry_ms = 5000;
+    c->pcm_rawq_max_bytes = 32 * 1024 * 1024;
+    c->smartx_gid = -1;
 }
 
 typedef struct qpkt {
@@ -120,8 +150,17 @@ typedef struct {
     char path[CD_CUT_PATH];
 } afile;
 
-enum { CK_STATE, CK_TIME, CK_FILE, CK_REPEAT, CK_FAR, CK_BUDGET, CK__COUNT };
-static const char *const CK_NAMES[CK__COUNT] = { "state", "time", "file", "repeat", "far", "budget" };
+enum { CK_ROUTE, CK_STATE, CK_TIME, CK_FILE, CK_REPEAT, CK_FAR, CK_BUDGET, CK__COUNT };
+static const char *const CK_NAMES[CK__COUNT] = { "route", "state", "time", "file", "repeat", "far", "budget" };
+
+/* audioOut states (PLAYER_CLIENT.md §2.0) */
+enum { PS_OFF, PS_OPENING, PS_READY, PS_PLAYING, PS_PAUSED, PS_FAILED, PS_LOST, PS_ENDED, PS_NONE };
+static const char *const PS_NAMES[] = { "off", "opening", "ready", "playing", "paused", "failed", "lost", "ended", "none" };
+
+typedef struct {
+    uint64_t opens, written, silence, late, xruns, recover_fails, starves, stalls, snaps;
+    int64_t starve_ms, delay_ms, drift_ms;
+} pcm_stats;
 
 struct cd_player {
     cd_config cfg;
@@ -214,6 +253,35 @@ struct cd_player {
     int64_t a_next_us;              /* film time after the last AAC packet read, INT64_MIN unknown */
     int64_t audio_skip_until;       /* after a seek or video resync: packets up to here are in the store */
     int64_t mem_checked;            /* control thread */
+
+    /* --- 0.1.7 PCM output (docs/PLAYER.md §4.3b); guarded by mu unless noted --- */
+    int pcm_mode;                   /* open audioRoute "pcm" */
+    int pcm_track;                  /* -1 not known yet, 0 the film has no sound, 1 it has */
+    cd_aring *ring;                 /* decoded sound (own lock); made at open, freed at teardown */
+    int pcm_on;                     /* the UI's gate (audioOut) */
+    const cd_pcm_route_t *pcm_route;     /* the route asked for */
+    const cd_pcm_route_t *pcm_dev_route; /* the route of the open device */
+    unsigned pcm_epoch;             /* seeks, gate and route changes: the writer drops and starts again */
+    int pcm_st;                     /* PS_*: the last audioOut event */
+    const char *pcm_reason;
+    int pcm_err;
+    cd_pcm_lock pcm_lock;
+    int pcm_lock_valid;
+    int pcm_dev_open;
+    int pcm_buffer_ms, pcm_period_ms;
+    int64_t pcm_hold_since;         /* start hold: the buffered condition first met while the open runs */
+    int64_t pcm_call_since;         /* __atomic: CLOCK_MONOTONIC ms an ALSA call began, 0 none */
+    int pcm_call_open;              /* __atomic: that call is the open */
+    int pcm_stuck;                  /* the watchdog fired: this session's writer never touches the device again */
+    int64_t pcm_fail_at;            /* the last failed open or write (retry after pcm_retry_ms) */
+    int aclk_valid;                 /* the clock follows the heard position */
+    int snap_pending;               /* one reading beyond the snap limit was seen */
+    int64_t pcm_ring_ms_now;        /* status: decoded sound ahead of the heard position */
+    pcm_stats pst;
+    int card_id;
+    char card_path[CD_CUT_PATH];    /* the current car card, "" none */
+    pthread_t pcm_th;               /* started by demux; read after its join */
+    int pcm_started;
 };
 
 /* ------------------------------------------------------------------------------------------ */
@@ -380,6 +448,13 @@ static int64_t lead_ms(cd_player *p)
 {
     int64_t v = buffered_ms(p), a;
     if (p->aidx < 0) return v;
+    if (p->pcm_mode) {
+        /* pcm: the compressed sound read so far (it turns into PCM far faster than the film plays); the ring is
+         * checked on its own, and only while a device takes from it (check_buffered) */
+        a = p->a_until != INT64_MIN ? p->a_until - play_pos(p) : 0;
+        if (a < 0) a = 0;
+        return a < v ? a : v;
+    }
     a = audio_lead_ms(p);
     if (p->atr && a >= ATR_START_MS && p->rh && p->a_until != INT64_MIN && p->a_until - play_pos(p) > a)
         a = p->a_until - play_pos(p);
@@ -399,6 +474,10 @@ static int astore_full(cd_player *p)
 
 static int rawq_full(cd_player *p)
 {
+    /* pcm: the compressed queue is the read-ahead (the ring holds only seconds): its own byte cap, the video
+     * queue's time cap */
+    if (p->pcm_mode)
+        return p->rbytes >= (size_t)p->cfg.pcm_rawq_max_bytes || (p->rh && p->rt->end_ms - p->rh->ms >= p->cfg.vq_max_ms);
     return p->rbytes >= RAWQ_MAX_BYTES || (p->rh && p->rt->end_ms - p->rh->ms >= RAWQ_MAX_MS);
 }
 
@@ -415,6 +494,13 @@ static int demux_full(cd_player *p)
     return q_full(p) || ((astore_full(p) || rawq_full(p)) && buffered_ms(p) >= start_need_ms(p));
 }
 
+/* pcm: the ring holds all it can, so the audio thread waits for the writer; with the file read to its end
+ * (near the end of a film), nothing more can come before Playing: that counts as the sound's end here. */
+static int pcm_ring_full(cd_player *p)
+{
+    return p->pcm_mode && p->ring && cd_aring_full(p->ring);
+}
+
 static void check_buffered(cd_player *p)
 {
     int need, soft;
@@ -423,8 +509,25 @@ static void check_buffered(cd_player *p)
     soft = p->cfg.start_soft_ms < need ? p->cfg.start_soft_ms : need;
     /* Soft rule: a slow link, or a sound track with a hole or an early end, must not hold the film. */
     /* (not demux_full: a full transcoder queue says nothing about the sound that is ready) */
-    if (!((p->eof && audio_eof(p)) || q_full(p) || (astore_full(p) && buffered_ms(p) >= need) || lead_ms(p) >= need
-          || (cd_now_ms() - p->buffering_since >= p->cfg.start_soft_wait_ms && buffered_ms(p) >= soft))) return;
+    if (!((p->eof && (audio_eof(p) || pcm_ring_full(p))) || q_full(p) || (astore_full(p) && buffered_ms(p) >= need) || lead_ms(p) >= need
+          || (cd_now_ms() - p->buffering_since >= p->cfg.start_soft_wait_ms && buffered_ms(p) >= soft))) {
+        p->pcm_hold_since = 0;
+        return;
+    }
+    if (p->pcm_mode && p->pcm_track > 0 && p->intent_play && (p->first_buffered || p->autoplay)) {
+        /* pcm (docs/PLAYER.md §4.3b): the ring counts only while a device takes from it, so nothing that does
+         * not play holds the film; an open in progress holds the start for up to pcm_start_hold_ms, so the first
+         * frame and the first sample start together. After the soft wait nothing of this holds. */
+        int64_t now = cd_now_ms();
+        int over = now - p->buffering_since >= p->cfg.start_soft_wait_ms;
+        if (!over && p->pcm_dev_open && !p->pcm_stuck && !audio_eof(p)
+            && cd_aring_ahead_ms(p->ring, play_pos(p) * 1000) < p->cfg.pcm_start_ms) return;
+        if (!over && p->pcm_on && p->pcm_st == PS_OPENING && !p->pcm_stuck) {
+            if (!p->pcm_hold_since) p->pcm_hold_since = now;
+            if (now - p->pcm_hold_since < p->cfg.pcm_start_hold_ms) return;
+        }
+    }
+    p->pcm_hold_since = 0;
     if (!p->first_buffered && !p->autoplay) sess_event(p, CD_EV_BUFFERED_READY, "buffered");
     else sess_event(p, p->intent_play ? CD_EV_BUFFERED_PLAY : CD_EV_BUFFERED_PAUSE, "buffered");
     p->first_buffered = 1;
@@ -572,6 +675,34 @@ static void astore_add_locked(cd_player *p, apkt *list)
     }
 }
 
+/* mu held: the decoded sound behind the clock is dropped (play_pos: the seek target while Seeking, so the
+ * keyframe-to-target pre-roll never fills the ring), also while no device takes from it. */
+static void pcm_trim_locked(cd_player *p)
+{
+    if (p->ring) cd_aring_set_floor(p->ring, play_pos(p) * 1000 - PCM_RETAIN_MS * 1000LL);
+}
+
+/* audio thread, mu not held: the transcoder's PCM blocks into the ring (waits for room). 1 when any came out. */
+static int pcm_put_blocks(cd_player *p, unsigned agen, int16_t *blk)
+{
+    int n, any = 0;
+    int64_t us;
+    while ((n = cd_at_receive_pcm(p->atr, blk, CD_AT_FRAME, &us)) > 0) {
+        any = 1;
+        for (;;) {
+            int r;
+            pthread_mutex_lock(&p->mu);
+            if (p->abort || agen != p->audio_gen) { pthread_mutex_unlock(&p->mu); return any; } /* cd_at_reset drops the rest */
+            pcm_trim_locked(p);
+            pthread_mutex_unlock(&p->mu);
+            r = cd_aring_put(p->ring, agen, blk, n, us);
+            if (r != 1) break; /* stored, stale, or behind the clock */
+            cd_aring_wait_space(p->ring, 50);
+        }
+    }
+    return any;
+}
+
 /* The audio thread of a transcoded track: compressed packets -> cd_atrans -> AAC packets into the store.
  * Nothing waits for it but the start of the film (lead_ms counts the stored sound); the demuxer waits on
  * its queue only with enough picture queued (demux_full), so the picture never waits for the sound. */
@@ -579,6 +710,7 @@ static void *audio_main(void *arg)
 {
     cd_player *p = arg;
     uint8_t *ob = malloc(CD_AT_PKT_MAX);
+    int16_t *pblk = malloc(CD_AT_FRAME * 2 * sizeof(int16_t));
     unsigned my_agen;
     int64_t base_us;
     int fail_run = 0;               /* chain errors in a row */
@@ -587,7 +719,7 @@ static void *audio_main(void *arg)
     int64_t quiet_ms = INT64_MIN;   /* ... from this film time on ... */
     uint64_t quiet_err0 = 0;        /* ... and the decoder's error count then */
     int64_t r_ms = 0, r_end = 0;
-    if (!ob) { fail(p, "out_of_memory", "audio", 0); return NULL; }
+    if (!ob || !pblk) { free(ob); free(pblk); fail(p, "out_of_memory", "audio", 0); return NULL; }
     pthread_setname_np(pthread_self(), "cd-audio"); /* its CPU is measured on its own (integration.py) */
     pthread_mutex_lock(&p->mu);
     my_agen = p->audio_gen;
@@ -596,13 +728,14 @@ static void *audio_main(void *arg)
         rpkt *r;
         apkt *head = NULL, *tail = NULL;
         int64_t us, dur;
-        int n, err, end, sent;
+        int n, err, end, sent, pcm_any;
         if (p->state == CD_ST_ERROR) { timedwait_ms(p, 100); continue; }
         if (my_agen != p->audio_gen) {
             my_agen = p->audio_gen;
             pthread_mutex_unlock(&p->mu);
             cd_at_reset(p->atr);
             pthread_mutex_lock(&p->mu);
+            if (p->ring && my_agen == p->audio_gen) cd_aring_reset(p->ring, my_agen, play_pos(p) * 1000 - PCM_RETAIN_MS * 1000LL);
             fail_run = quiet_pkts = 0;
             quiet_ms = INT64_MIN;
             quiet_err0 = p->atst.errors;
@@ -611,7 +744,7 @@ static void *audio_main(void *arg)
         r = p->rh;
         end = !r && p->eof && !p->a_done;
         if (!r && !end) { timedwait_ms(p, 50); continue; }
-        if (r && astore_full(p)) { timedwait_ms(p, 50); continue; } /* trimmed as the film goes on */
+        if (r && !p->pcm_mode && astore_full(p)) { timedwait_ms(p, 50); continue; } /* trimmed as the film goes on */
         if (r) {
             p->rh = r->next;
             if (!p->rh) p->rt = NULL;
@@ -629,7 +762,8 @@ static void *audio_main(void *arg)
         if (r) { r_ms = r->ms; r_end = r->end_ms; }
         err = cd_at_send(p->atr, r ? r->pkt : NULL, base_us);
         if (r) { av_packet_free(&r->pkt); free(r); }
-        while ((n = cd_at_receive(p->atr, ob, CD_AT_PKT_MAX, &us, &dur)) > 0) {
+        pcm_any = p->pcm_mode && err >= 0 ? pcm_put_blocks(p, my_agen, pblk) : 0;
+        while (!p->pcm_mode && (n = cd_at_receive(p->atr, ob, CD_AT_PKT_MAX, &us, &dur)) > 0) {
             apkt *a = malloc(sizeof *a + (size_t)n);
             if (!a) { err = AVERROR(ENOMEM); break; }
             memcpy(a->data, ob, (size_t)n);
@@ -642,7 +776,7 @@ static void *audio_main(void *arg)
         }
         pthread_mutex_lock(&p->mu);
         cd_at_stats_get(p->atr, &p->atst);
-        if (head) {
+        if (head || pcm_any) {
             ever_out = 1;
             fail_run = 0;
         } else if (sent) {
@@ -677,6 +811,540 @@ static void *audio_main(void *arg)
     }
     pthread_mutex_unlock(&p->mu);
     free(ob);
+    free(pblk);
+    return NULL;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* 0.1.7 PCM output: the "cd-pcm" writer thread and the audio-master clock (docs/PLAYER.md §4.3b, §5)       */
+
+static const cd_pcm_route_t *pcm_ev_route(cd_player *p) { return p->pcm_dev_route ? p->pcm_dev_route : p->pcm_route; }
+
+/* mu held: one audioOut event naming route r (NULL: none); records the state for status. dev: with
+ * bufferMs/periodMs. */
+static void pcm_emit_r_locked(cd_player *p, const cd_pcm_route_t *r, int st, const char *reason, int err, int dev)
+{
+    char buf[1024], tmp[256];
+    cd_jw w;
+    p->pcm_st = st;
+    p->pcm_reason = reason;
+    p->pcm_err = err;
+    cd_jw_begin(&w, buf, sizeof buf);
+    cd_jw_str(&w, "ev", "audioOut");
+    cd_jw_str(&w, "state", PS_NAMES[st]);
+    if (r) {
+        cd_jw_str(&w, "route", r->name);
+        cd_jw_str(&w, "device", cd_pcm_device(r));
+    } else {
+        cd_jw_null(&w, "route");
+        cd_jw_null(&w, "device");
+    }
+    if (reason) cd_jw_str(&w, "reason", reason);
+    if (err) cd_jw_int(&w, "err", err);
+    if (dev) {
+        cd_jw_int(&w, "bufferMs", p->pcm_buffer_ms);
+        cd_jw_int(&w, "periodMs", p->pcm_period_ms);
+    }
+    if (p->pcm_lock_valid && (st == PS_READY || (st == PS_FAILED && reason && strcmp(reason, "smartx_lock") == 0))) {
+        const cd_pcm_lock *l = &p->pcm_lock;
+        int n = snprintf(tmp, sizeof tmp, "{\"state\":\"%s\",\"uid\":", l->state);
+        n += l->uid >= 0 ? snprintf(tmp + n, sizeof tmp - (size_t)n, "%ld", l->uid) : snprintf(tmp + n, sizeof tmp - (size_t)n, "null");
+        n += snprintf(tmp + n, sizeof tmp - (size_t)n, ",\"gid\":");
+        n += l->gid >= 0 ? snprintf(tmp + n, sizeof tmp - (size_t)n, "%ld", l->gid) : snprintf(tmp + n, sizeof tmp - (size_t)n, "null");
+        n += l->uid >= 0 ? snprintf(tmp + n, sizeof tmp - (size_t)n, ",\"mode\":\"%04o\"", l->mode)
+                         : snprintf(tmp + n, sizeof tmp - (size_t)n, ",\"mode\":null");
+        if (l->detail) snprintf(tmp + n, sizeof tmp - (size_t)n, ",\"detail\":\"%s\"}", l->detail);
+        else snprintf(tmp + n, sizeof tmp - (size_t)n, "}");
+        cd_jw_raw(&w, "lock", tmp);
+    }
+    emit_jw(p, &w, 0);
+}
+
+/* mu held: as pcm_emit_r_locked for the open device's route, else the gate's route. */
+static void pcm_emit_locked(cd_player *p, int st, const char *reason, int err, int dev)
+{
+    pcm_emit_r_locked(p, pcm_ev_route(p), st, reason, err, dev);
+}
+
+static void call_begin(cd_player *p, int open)
+{
+    __atomic_store_n(&p->pcm_call_open, open, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&p->pcm_call_since, cd_now_ms(), __ATOMIC_SEQ_CST);
+}
+
+static void call_end(cd_player *p) { __atomic_store_n(&p->pcm_call_since, 0, __ATOMIC_SEQ_CST); }
+
+/* mu held: the clock follows the heard film position (heard_ms, true at CLOCK_MONOTONIC mono_ms). A difference
+ * beyond max(80, 2 periods) on two readings in a row moves the clock there at once (a snap), a smaller one 1/8 per
+ * reading; re-anchored at mono_ms. */
+static void clock_from_audio_locked(cd_player *p, int64_t heard_ms, int64_t mono_ms)
+{
+    int64_t cur, d, snap, step;
+    if (p->state != CD_ST_PLAYING || !p->clk_run || !p->aclk_valid) return;
+    cur = p->clk_media + (mono_ms - p->clk_mono);
+    d = heard_ms - cur;
+    snap = 2 * (int64_t)p->pcm_period_ms > 80 ? 2 * (int64_t)p->pcm_period_ms : 80;
+    p->pst.drift_ms = d;
+    if (d > snap || d < -snap) {
+        if (p->snap_pending) {
+            p->clk_media = heard_ms;
+            p->clk_mono = mono_ms;
+            p->snap_pending = 0;
+            p->pst.snaps++;
+            if (p->pst.snaps <= 5 || p->pst.snaps % 100 == 0) cd_log("pcm: clock snapped by %lld ms", (long long)d);
+            pthread_cond_broadcast(&p->cv);
+        } else {
+            p->snap_pending = 1;
+        }
+        return;
+    }
+    p->snap_pending = 0;
+    step = d / PCM_SLEW_DIV;
+    if (!step && d) step = d > 0 ? 1 : -1;
+    p->clk_media = cur + step;
+    p->clk_mono = mono_ms;
+}
+
+static void pcm_log_stats(cd_player *p)
+{
+    cd_log("pcm: stats written=%llu silence=%llu late=%llu xruns=%llu starves=%llu stalls=%llu snaps=%llu delay_ms=%lld drift_ms=%lld",
+           (unsigned long long)p->pst.written, (unsigned long long)p->pst.silence, (unsigned long long)p->pst.late,
+           (unsigned long long)p->pst.xruns, (unsigned long long)p->pst.starves, (unsigned long long)p->pst.stalls,
+           (unsigned long long)p->pst.snaps, (long long)p->pst.delay_ms, (long long)p->pst.drift_ms);
+}
+
+/* mu held: closes the device (unlocked around the call); the clock runs free from here. */
+static void pcm_close_locked(cd_player *p, cd_pcm **dev)
+{
+    cd_pcm *d = *dev;
+    *dev = NULL;
+    p->pcm_dev_open = 0;
+    p->aclk_valid = 0;
+    p->snap_pending = 0;
+    p->pcm_ring_ms_now = 0;
+    if (d) {
+        pthread_mutex_unlock(&p->mu);
+        call_begin(p, 0);
+        cd_pcm_close(d);
+        call_end(p);
+        pthread_mutex_lock(&p->mu);
+    }
+    pthread_cond_broadcast(&p->cv);
+}
+
+/* mu held, after an unlocked open of route r: 1 when the gate no longer wants r (off, another route) or the film
+ * left the states a device may be open in. Gate off: event off for r (the state recorded for status leaves
+ * opening); another route: nothing, that route's open reports for itself. */
+static int pcm_gate_moved_locked(cd_player *p, const cd_pcm_route_t *r)
+{
+    cd_state st = p->state;
+    int closing = st == CD_ST_SUSPENDED || st == CD_ST_ERROR || st == CD_ST_IDLE || st == CD_ST_ENDED;
+    if (p->pcm_on && p->pcm_route == r && !closing) return 0;
+    if (!p->pcm_on || closing) pcm_emit_r_locked(p, r, PS_OFF, NULL, 0, 0);
+    return 1;
+}
+
+/* The writer: the ring -> libasound, one device at a time; under mu, released around every ALSA call and every
+ * ring copy. After every re-lock: abort, a stuck call (the watchdog fired) or a new epoch first. */
+static void *pcm_main(void *arg)
+{
+    cd_player *p = arg;
+    cd_pcm *dev = NULL;
+    cd_pcm_info info;
+    int16_t *buf = malloc(PCM_WRITE_MAX * 2 * sizeof(int16_t));
+    unsigned my_epoch;
+    int64_t w_end = 0;              /* 48 kHz film sample number after the last frame written */
+    int64_t last_heard = 0, moved_at = 0, stats_at;
+    int writing = 0;                /* the device holds sound of this run */
+    int reprefill = 0;              /* after an xrun: fill again from w_end (the clock follows) */
+    int moved = 0;                  /* the heard position moved in this run */
+    int at_end = 0;
+    int64_t hd_smp = 0, hd_mono = 0;  /* the last heard reading (film sample) and its CLOCK_MONOTONIC ms */
+    int64_t run_s0 = 0, run_t0 = 0; /* where and when this run's first write began (the pacing guard) */
+    int unpaced = 0;                /* this run's device took data faster than real time: the clock runs free */
+    memset(&info, 0, sizeof info);
+    if (!buf) { fail(p, "out_of_memory", "pcm", 0); return NULL; }
+    pthread_setname_np(pthread_self(), "cd-pcm");
+    pthread_mutex_lock(&p->mu);
+    my_epoch = p->pcm_epoch;
+    stats_at = cd_now_ms();
+    while (!p->abort) {
+        cd_state st = p->state;
+        int64_t now = cd_now_ms();
+        int closing = st == CD_ST_SUSPENDED || st == CD_ST_ERROR || st == CD_ST_IDLE || st == CD_ST_ENDED;
+        long av, k;
+        int n, got, err = 0, aeof;
+        cd_aring_rd rd;
+        if (p->pcm_stuck) {
+            /* a call came back after the watchdog: close, never touch the clock (aclk_valid stays 0) */
+            if (dev) {
+                cd_pcm *d = dev;
+                dev = NULL;
+                pthread_mutex_unlock(&p->mu);
+                call_begin(p, 0);
+                cd_pcm_close(d);
+                call_end(p);
+                pthread_mutex_lock(&p->mu);
+            }
+            p->pcm_dev_open = 0;
+            p->aclk_valid = 0;
+            timedwait_ms(p, 200);
+            continue;
+        }
+        if (dev && (!p->pcm_on || p->pcm_route != p->pcm_dev_route || closing)) {
+            pcm_close_locked(p, &dev);
+            if (p->abort || p->pcm_stuck) continue;
+            writing = 0;
+            cd_log("pcm: closed (%s)", !p->pcm_on ? "off" : closing ? cd_state_name(st) : "route");
+            pcm_log_stats(p);
+            pcm_emit_locked(p, PS_OFF, NULL, 0, 0);
+            p->pcm_dev_route = NULL;
+            continue;
+        }
+        if (!dev) {
+            const char *why = NULL, *reason = NULL;
+            const cd_pcm_route_t *r = p->pcm_route;
+            long gid = p->cfg.smartx_gid;
+            char lpath[512];
+            cd_pcm_lock lb, la;
+            cd_pcm *d = NULL;
+            int missing, e, lr;
+            if (!p->pcm_on || !r || closing) {
+                /* the gate went on just before the film ended or failed: nothing will be opened, say so */
+                if (p->pcm_on && r && p->pcm_st == PS_OPENING) pcm_emit_r_locked(p, r, PS_OFF, NULL, 0, 0);
+                timedwait_ms(p, 100);
+                continue;
+            }
+            if (!cd_pcm_usable(&why)) {
+                if (p->pcm_st != PS_FAILED || p->pcm_reason != why) pcm_emit_locked(p, PS_FAILED, why, 0, 0);
+                timedwait_ms(p, 500);
+                continue;
+            }
+            if (p->pcm_fail_at && now < p->pcm_fail_at + p->cfg.pcm_retry_ms) {
+                int64_t left = p->pcm_fail_at + p->cfg.pcm_retry_ms - now;
+                timedwait_ms(p, left > 100 ? 100 : (int)left);
+                continue;
+            }
+            p->pcm_lock_valid = 0;
+            pcm_emit_r_locked(p, r, PS_OPENING, NULL, 0, 0);
+            pthread_mutex_unlock(&p->mu);
+            cd_pcm_lock_path(r, lpath, sizeof lpath);
+            missing = cd_pcm_lock_check(lpath, gid, r->rule, 0, 0, &lb);
+            if (missing < 0) {
+                pthread_mutex_lock(&p->mu);
+                if (p->abort || p->pcm_stuck) continue;
+                if (pcm_gate_moved_locked(p, r)) continue;
+                p->pcm_lock = lb;
+                p->pcm_lock_valid = 1;
+                p->pcm_fail_at = cd_now_ms();
+                cd_log("pcm: lock refused route=%s (%s)", r->name, lb.detail ? lb.detail : "-");
+                pcm_emit_r_locked(p, r, PS_FAILED, "smartx_lock", 0, 0);
+                continue;
+            }
+            call_begin(p, 1);
+            e = cd_pcm_open(&d, r, p->cfg.pcm_latency_us, &info, &reason);
+            call_end(p);
+            /* even a failed open may have made the plugin's lock: only our own new one is given 0660 */
+            lr = cd_pcm_lock_check(lpath, gid, r->rule, 1, missing == 1, &la);
+            pthread_mutex_lock(&p->mu);
+            p->pst.opens++;
+            if (p->abort || p->pcm_stuck || (e == 0 && pcm_gate_moved_locked(p, r))) {
+                /* stopping, stuck, or the gate went off / to another route during the open: this outcome is
+                 * nobody's answer any more (the next open, if any, reports its own) */
+                if (d) {
+                    pthread_mutex_unlock(&p->mu);
+                    call_begin(p, 0);
+                    cd_pcm_close(d);
+                    call_end(p);
+                    pthread_mutex_lock(&p->mu);
+                }
+                continue;
+            }
+            if (e < 0 && pcm_gate_moved_locked(p, r)) continue;
+            p->pcm_lock = la;
+            p->pcm_lock_valid = 1;
+            if (e < 0) {
+                p->pcm_fail_at = cd_now_ms();
+                cd_log("pcm: open failed route=%s (%s %d: %s)", r->name, reason ? reason : "?", e, cd_pcm_strerror(e));
+                pcm_emit_r_locked(p, r, PS_FAILED, reason ? reason : "device_open", e, 0);
+                continue;
+            }
+            if (lr < 0) {
+                pthread_mutex_unlock(&p->mu);
+                call_begin(p, 0);
+                cd_pcm_close(d);
+                call_end(p);
+                pthread_mutex_lock(&p->mu);
+                if (p->abort || p->pcm_stuck || pcm_gate_moved_locked(p, r)) continue;
+                p->pcm_fail_at = cd_now_ms();
+                cd_log("pcm: lock refused after the open route=%s (%s)", r->name, la.detail ? la.detail : "-");
+                pcm_emit_r_locked(p, r, PS_FAILED, "smartx_lock", 0, 0);
+                continue;
+            }
+            dev = d;
+            p->pcm_dev_route = r;
+            p->pcm_dev_open = 1;
+            p->pcm_buffer_ms = (int)((int64_t)info.buffer_frames * 1000 / CD_PCM_RATE);
+            p->pcm_period_ms = (int)((int64_t)info.period_frames * 1000 / CD_PCM_RATE);
+            cd_log("pcm: open route=%s device=%s ch=%d buffer_ms=%d period_ms=%d lock=%s gid=%ld", r->name, cd_pcm_device(r),
+                   info.channels, p->pcm_buffer_ms, p->pcm_period_ms, la.state, gid);
+            pcm_emit_locked(p, PS_READY, NULL, 0, 1);
+            writing = reprefill = at_end = 0;
+            my_epoch = p->pcm_epoch;
+            check_buffered(p); /* the start hold may end now */
+            pthread_cond_broadcast(&p->cv);
+            continue;
+        }
+        if (my_epoch != p->pcm_epoch) {
+            /* a seek, or the gate went off and on: drop, start again at the clock */
+            my_epoch = p->pcm_epoch;
+            if (writing) {
+                pthread_mutex_unlock(&p->mu);
+                call_begin(p, 0);
+                cd_pcm_flush(dev);
+                call_end(p);
+                pthread_mutex_lock(&p->mu);
+            }
+            writing = reprefill = at_end = 0;
+            p->aclk_valid = 0;
+            continue;
+        }
+        if (st != CD_ST_PLAYING) {
+            /* Paused, Buffering, Seeking, Ready, Reconnecting: dropped and prepared, the device stays open */
+            if (writing) {
+                long d = 0;
+                pthread_mutex_unlock(&p->mu);
+                call_begin(p, 0);
+                cd_pcm_delay(dev, &d);
+                cd_pcm_flush(dev);
+                call_end(p);
+                pthread_mutex_lock(&p->mu);
+                writing = reprefill = 0;
+                if (p->abort || p->pcm_stuck) continue;
+                cd_log("pcm: drop (%s), %ld frames queued", cd_state_name(p->state), d);
+            }
+            p->aclk_valid = 0;
+            at_end = 0;
+            if (p->pcm_st == PS_PLAYING || p->pcm_st == PS_ENDED) pcm_emit_locked(p, PS_PAUSED, NULL, 0, 0);
+            if (p->state != CD_ST_PLAYING && my_epoch == p->pcm_epoch && !p->abort) timedwait_ms(p, 50);
+            continue;
+        }
+        if (at_end) { timedwait_ms(p, 50); continue; }
+        if (now - stats_at >= PCM_STATS_LOG_MS) { stats_at = now; pcm_log_stats(p); }
+        aeof = audio_eof(p);
+        memset(&rd, 0, sizeof rd);
+        if (!writing) {
+            /* start (or again after an xrun): fill the whole buffer from the clock (from w_end after an xrun); the
+             * device starts when it is full, so the first sample is heard now */
+            int64_t start = reprefill ? w_end : cd_aring_us_to_smp(clock_pos(p) * 1000);
+            uint64_t sil = 0, wr = 0;
+            pthread_mutex_unlock(&p->mu);
+            w_end = start;
+            call_begin(p, 0);
+            for (;;) {
+                /* at most one buffer: a device that never fills (alsa's null slave) cannot keep the writer here */
+                if ((long)wr >= info.buffer_frames) break;
+                av = cd_pcm_avail(dev);
+                if (av < 0) { err = (int)av; break; }
+                if (av == 0) break;
+                if (av > info.buffer_frames - (long)wr) av = info.buffer_frames - (long)wr;
+                n = av > PCM_WRITE_MAX ? PCM_WRITE_MAX : (int)av;
+                got = cd_aring_read(p->ring, buf, n, cd_aring_smp_to_us(w_end), PCM_TOL_US, &rd);
+                k = cd_pcm_write(dev, buf, n);
+                if (k == -EAGAIN) break;
+                if (k < 0) { err = (int)k; break; }
+                if (got < k) sil += (uint64_t)(k - got);
+                w_end += k;
+                wr += (uint64_t)k;
+                call_begin(p, 0); /* each call is timed on its own */
+            }
+            call_end(p);
+            pthread_mutex_lock(&p->mu);
+            if (p->abort || p->pcm_stuck) continue;
+            if (my_epoch != p->pcm_epoch) {
+                /* a seek or a gate change during the prefill: what it wrote must be dropped too (the epoch branch
+                 * flushes only a device that holds sound) */
+                if (wr > 0 || err) writing = 1;
+                continue;
+            }
+            p->pst.written += wr;
+            p->pst.silence += sil + (uint64_t)rd.hole;
+            p->pst.late += (uint64_t)rd.late;
+            if (!err) {
+                writing = 1;
+                moved = 0;
+                last_heard = start;
+                moved_at = cd_now_ms();
+                hd_smp = start;
+                hd_mono = moved_at;
+                run_s0 = start;
+                run_t0 = moved_at;
+                unpaced = 0;
+                p->aclk_valid = 1;
+                if (!reprefill) p->snap_pending = 0;
+                reprefill = 0;
+                continue;
+            }
+        } else {
+            pthread_mutex_unlock(&p->mu);
+            call_begin(p, 0);
+            av = cd_pcm_avail(dev);
+            call_end(p);
+            if (av >= 0 && av < info.period_frames) {
+                /* nothing to do yet: sleep up to min(10 ms, half a period), waking on a state change */
+                int sl = p->pcm_period_ms / 2 < 10 ? p->pcm_period_ms / 2 : 10;
+                pthread_mutex_lock(&p->mu);
+                if (p->abort || p->pcm_stuck || my_epoch != p->pcm_epoch || p->state != CD_ST_PLAYING) continue;
+                if (cd_now_ms() - moved_at >= p->cfg.pcm_stall_ms) goto stalled;
+                timedwait_ms(p, sl < 1 ? 1 : sl);
+                continue;
+            }
+            if (av >= 0) {
+                long d = 0;
+                int64_t mono = 0, heard;
+                /* Pacing guard: a real device takes about 48000 frames/s. One that wants more than 5 % above real
+                 * time plus a buffer since this run began (alsa's null slave: always room, delay 0) does not keep
+                 * time: it is fed at that limit and the clock runs free for the rest of the run. */
+                int64_t allow = run_s0 + (cd_now_ms() - run_t0) * (CD_PCM_RATE / 1000) * 105 / 100 + info.buffer_frames - w_end;
+                n = av > PCM_WRITE_MAX ? PCM_WRITE_MAX : (int)av;
+                if (n > allow) {
+                    n = allow > 0 ? (int)allow : 0;
+                    pthread_mutex_lock(&p->mu);
+                    if (!unpaced) {
+                        unpaced = 1;
+                        p->aclk_valid = 0;
+                        cd_log("pcm: the device takes sound faster than real time: the clock runs free");
+                    }
+                    if (n < info.period_frames) {
+                        if (p->abort || p->pcm_stuck || my_epoch != p->pcm_epoch || p->state != CD_ST_PLAYING) continue;
+                        timedwait_ms(p, 10);
+                        continue;
+                    }
+                    pthread_mutex_unlock(&p->mu);
+                }
+                got = cd_aring_read(p->ring, buf, n, cd_aring_smp_to_us(w_end), PCM_TOL_US, &rd);
+                if (got == 0 && aeof) {
+                    pthread_mutex_lock(&p->mu);
+                    if (p->abort || p->pcm_stuck || my_epoch != p->pcm_epoch) continue;
+                    at_end = 1;
+                    p->aclk_valid = 0; /* the device plays out what it has; the picture goes on on the free clock */
+                    cd_log("pcm: end of the sound");
+                    pcm_emit_locked(p, PS_ENDED, NULL, 0, 0);
+                    continue;
+                }
+                if (got < n && aeof) n = got; /* the last block */
+                call_begin(p, 0);
+                k = cd_pcm_write(dev, buf, n);
+                call_end(p);
+                if (k == -EAGAIN) k = 0;
+                if (k < 0) err = (int)k;
+                if (!err) {
+                    w_end += k;
+                    call_begin(p, 0);
+                    err = cd_pcm_delay(dev, &d);
+                    mono = cd_now_ms(); /* read right after the delay call, before the lock */
+                    call_end(p);
+                }
+                pthread_mutex_lock(&p->mu);
+                if (p->abort || p->pcm_stuck || my_epoch != p->pcm_epoch) continue;
+                if (!err) {
+                    p->pst.written += (uint64_t)k;
+                    p->pst.silence += (uint64_t)rd.hole;
+                    p->pst.late += (uint64_t)rd.late;
+                    if (got < k) {
+                        /* the ring ran dry before the sound's end: silence keeps the device and the clock going */
+                        p->pst.starves++;
+                        p->pst.silence += (uint64_t)(k - got);
+                        p->pst.starve_ms += (k - got) * 1000 / CD_PCM_RATE;
+                    }
+                    p->pst.delay_ms = d * 1000 / CD_PCM_RATE;
+                    heard = w_end - d;
+                    hd_smp = heard;
+                    hd_mono = mono;
+                    if (heard != last_heard) {
+                        last_heard = heard;
+                        moved_at = cd_now_ms();
+                        if (!moved) {
+                            moved = 1;
+                            if (p->pcm_st != PS_PLAYING) {
+                                cd_log("pcm: playing route=%s", p->pcm_dev_route ? p->pcm_dev_route->name : "-");
+                                pcm_emit_locked(p, PS_PLAYING, NULL, 0, 0);
+                            }
+                        }
+                        if (p->state == CD_ST_PLAYING && !unpaced) clock_from_audio_locked(p, cd_aring_smp_to_us(heard) / 1000, mono);
+                    } else if (cd_now_ms() - moved_at >= p->cfg.pcm_stall_ms && p->state == CD_ST_PLAYING) {
+                        goto stalled;
+                    }
+                    cd_aring_release(p->ring, cd_aring_smp_to_us(heard), PCM_RETAIN_MS * 1000LL);
+                    p->pcm_ring_ms_now = cd_aring_ahead_ms(p->ring, cd_aring_smp_to_us(heard));
+                    continue;
+                }
+            } else {
+                err = (int)av;
+                pthread_mutex_lock(&p->mu);
+                if (p->abort || p->pcm_stuck || my_epoch != p->pcm_epoch) continue;
+            }
+        }
+        /* mu held, err < 0: an xrun is recovered and filled again from w_end (the clock follows: the picture
+         * holds briefly, the sound does not skip); anything else, or a failed recover: failed alsa_write, closed,
+         * opened again after pcm_retry_ms */
+        {
+            int rr;
+            if (err == -EPIPE || err == -ESTRPIPE) p->pst.xruns++;
+            pthread_mutex_unlock(&p->mu);
+            call_begin(p, 0);
+            rr = cd_pcm_recover(dev, err);
+            call_end(p);
+            pthread_mutex_lock(&p->mu);
+            if (p->abort || p->pcm_stuck) continue;
+            if (rr == 0 && (err == -EPIPE || err == -ESTRPIPE)) {
+                if (p->pst.xruns <= 5 || p->pst.xruns % 100 == 0) cd_log("pcm: xrun recovered (%llu so far)", (unsigned long long)p->pst.xruns);
+                if (writing) {
+                    /* what was queued but not heard is gone with the xrun (an underrun leaves nothing queued): fill
+                     * again from where the sound was heard last, moved on by the time since, so it never skips */
+                    int64_t est = hd_smp + (cd_now_ms() - hd_mono) * (CD_PCM_RATE / 1000);
+                    if (est < w_end) w_end = est > hd_smp ? est : hd_smp;
+                }
+                writing = 0;
+                reprefill = my_epoch == p->pcm_epoch;
+                continue;
+            }
+            p->pst.recover_fails++;
+            cd_log("pcm: write failed (%d: %s), device closed", err, cd_pcm_strerror(err));
+            pcm_close_locked(p, &dev);
+            if (p->abort || p->pcm_stuck) continue;
+            writing = 0;
+            p->pcm_fail_at = cd_now_ms();
+            pcm_emit_locked(p, PS_FAILED, "alsa_write", err, 0);
+            p->pcm_dev_route = NULL;
+            continue;
+        }
+    stalled:
+        /* mu held: the device takes nothing any more */
+        p->pst.stalls++;
+        cd_log("pcm: lost: the heard position did not move for %d ms", p->cfg.pcm_stall_ms);
+        pcm_close_locked(p, &dev);
+        if (p->abort || p->pcm_stuck) continue;
+        writing = 0;
+        p->pcm_on = 0; /* armed again by audioOut on */
+        pcm_emit_locked(p, PS_LOST, "stalled", 0, 0);
+        p->pcm_dev_route = NULL;
+    }
+    if (dev) {
+        cd_pcm *d = dev;
+        p->pcm_dev_open = 0;
+        p->aclk_valid = 0;
+        pthread_mutex_unlock(&p->mu);
+        call_begin(p, 0);
+        cd_pcm_close(d);
+        call_end(p);
+        pthread_mutex_lock(&p->mu);
+        pcm_log_stats(p);
+        pcm_emit_locked(p, PS_OFF, NULL, 0, 0);
+        p->pcm_dev_route = NULL;
+    }
+    pthread_mutex_unlock(&p->mu);
+    free(buf);
     return NULL;
 }
 
@@ -737,24 +1405,173 @@ static void audio_packet(cd_player *p, AVPacket *pkt, unsigned gen)
     pthread_mutex_unlock(&p->mu);
 }
 
-const char *cd_player_audio_cut(cd_player *p, int ahead_ms, int min_ms, cd_cut *out, const char **detail)
+/* ------------------------------------------------------------------------------------------ */
+/* quiet switch: where the car's switch time is not heard (docs/PLAYER.md §4.3)                 */
+
+int cd_player_quiet_ok(void) { return avcodec_find_decoder(AV_CODEC_ID_AAC) != NULL; }
+
+/* Adds the squared samples of a decoded frame (any of FFmpeg's sample formats, all channels) to b. */
+static void frame_energy(const AVFrame *f, cd_qblk *b)
+{
+    int ch = f->ch_layout.nb_channels, planar = av_sample_fmt_is_planar((enum AVSampleFormat)f->format);
+    int planes = planar ? ch : 1, per = planar ? f->nb_samples : f->nb_samples * ch, c, i;
+    enum AVSampleFormat fmt = av_get_packed_sample_fmt((enum AVSampleFormat)f->format);
+    double s = 0;
+    if (ch < 1 || f->nb_samples <= 0) return;
+    for (c = 0; c < planes; c++) {
+        const uint8_t *d = f->extended_data[c];
+        for (i = 0; i < per; i++) {
+            double v;
+            switch (fmt) {
+            case AV_SAMPLE_FMT_FLT: v = ((const float *)d)[i]; break;
+            case AV_SAMPLE_FMT_DBL: v = ((const double *)d)[i]; break;
+            case AV_SAMPLE_FMT_S16: v = ((const int16_t *)d)[i] / 32768.0; break;
+            case AV_SAMPLE_FMT_S32: v = ((const int32_t *)d)[i] / 2147483648.0; break;
+            case AV_SAMPLE_FMT_U8: v = (((const uint8_t *)d)[i] - 128) / 128.0; break;
+            default: return; /* not a format an AAC decoder gives */
+            }
+            s += v * v;
+        }
+    }
+    b->sumsq += s;
+    b->n += (double)f->nb_samples * ch;
+}
+
+/* Decodes n stored ADTS packets (data at off[i], len[i]) into one energy block each. Packets the decoder refuses
+ * keep n = 0 (no window crosses them). -1: no decoder, or more than a quarter of the packets refused. */
+static int quiet_decode(const uint8_t *data, const size_t *off, const size_t *len, cd_qblk *blk, int n)
+{
+    const AVCodec *dc = avcodec_find_decoder(AV_CODEC_ID_AAC);
+    AVCodecContext *d = dc ? avcodec_alloc_context3(dc) : NULL;
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame *fr = av_frame_alloc();
+    int i, bad = 0, r = -1;
+    if (!d || !pkt || !fr) goto out;
+    d->thread_count = 1;
+    if (avcodec_open2(d, dc, NULL) < 0) goto out;
+    for (i = 0; i < n; i++) {
+        av_packet_unref(pkt);
+        if (av_new_packet(pkt, (int)len[i]) < 0) goto out;
+        memcpy(pkt->data, data + off[i], len[i]);
+        if (avcodec_send_packet(d, pkt) < 0) { bad++; continue; }
+        while (avcodec_receive_frame(d, fr) == 0) {
+            frame_energy(fr, &blk[i]);
+            av_frame_unref(fr);
+        }
+        if (blk[i].n <= 0) bad++;
+    }
+    r = bad * 4 > n ? -1 : 0;
+out:
+    av_frame_free(&fr);
+    av_packet_free(&pkt);
+    avcodec_free_context(&d);
+    return r;
+}
+
+/* Control thread, mu not held. The film time at which the car should switch files so that its switch time
+ * (q->hole_ms) falls in the quietest stretch of the stored sound, or INT64_MIN with *why. The packets are copied
+ * under the lock and decoded without it (at most QUIET_DECODE_MS of sound). */
+static int64_t quiet_switch(cd_player *p, const cd_quiet_args *q, int min_ms, int *db, const char **why)
+{
+    int win = q->hole_ms + QUIET_MARGIN_MS, n = 0, i;
+    int64_t pos, lo, hi, t0;
+    unsigned gen;
+    size_t total = 0, *off = NULL, *len = NULL;
+    uint8_t *data = NULL;
+    cd_qblk *blk = NULL;
+    cd_quiet_res res;
+    apkt *a;
+    int64_t out = INT64_MIN;
+    *why = "range";
+    pthread_mutex_lock(&p->mu);
+    if (p->state != CD_ST_PLAYING || p->abort || p->wedged || p->aidx < 0 || !p->at) { pthread_mutex_unlock(&p->mu); return INT64_MIN; }
+    pos = clock_pos(p);
+    lo = q->from_ms > pos + QUIET_LEAD_MS ? q->from_ms : pos + QUIET_LEAD_MS;
+    if (p->at->end_ms - lo - win < min_ms && !audio_eof(p)) {
+        /* even the earliest switch leaves less than minMs: short_audio, the UI rotates later with a longer file */
+        *why = "short";
+        pthread_mutex_unlock(&p->mu);
+        return INT64_MIN;
+    }
+    hi = q->to_ms;
+    if (hi > p->at->end_ms - min_ms - win) hi = p->at->end_ms - min_ms - win; /* the new file keeps min_ms */
+    if (hi > lo + QUIET_DECODE_MS - win) hi = lo + QUIET_DECODE_MS - win;
+    t0 = lo - QUIET_PREROLL_MS;
+    for (a = p->ah; hi >= lo && a && a->ms < hi + win; a = a->next)
+        if (a->end_ms > t0) { n++; total += a->len; }
+    if (n > 0) {
+        blk = calloc((size_t)n, sizeof *blk);
+        off = malloc((size_t)n * sizeof *off);
+        len = malloc((size_t)n * sizeof *len);
+        data = malloc(total);
+        if (blk && off && len && data) {
+            size_t o = 0;
+            i = 0;
+            for (a = p->ah; a && i < n && a->ms < hi + win; a = a->next) {
+                if (a->end_ms <= t0) continue;
+                blk[i].ms = a->ms;
+                blk[i].end_ms = a->end_ms;
+                off[i] = o;
+                len[i] = a->len;
+                memcpy(data + o, a->data, a->len);
+                o += a->len;
+                i++;
+            }
+            n = i;
+        } else {
+            n = 0;
+            *why = "decode";
+        }
+    }
+    gen = p->audio_gen;
+    pthread_mutex_unlock(&p->mu);
+    if (n > 0 && quiet_decode(data, off, len, blk, n) < 0) { *why = "decode"; n = 0; }
+    if (n > 0 && cd_quiet_find(blk, n, lo, hi, win, &res) == 0) {
+        pthread_mutex_lock(&p->mu);
+        if (gen != p->audio_gen) *why = "stale";
+        else if (res.start_ms + QUIET_MARGIN_MS / 2 < clock_pos(p) + QUIET_LEAD_MS / 2) *why = "late"; /* the decode took too long */
+        else { *why = NULL; *db = cd_quiet_db(res.level, res.avg); out = res.start_ms + QUIET_MARGIN_MS / 2; }
+        pthread_mutex_unlock(&p->mu);
+    }
+    free(blk);
+    free(off);
+    free(len);
+    free(data);
+    return out;
+}
+
+const char *cd_player_audio_cut(cd_player *p, int ahead_ms, int min_ms, const cd_quiet_args *q, cd_cut *out,
+                                const char **detail)
 {
     apkt *a, *first, *last;
     uint8_t *buf, *w;
     unsigned gen;
     size_t tag;
-    int64_t now, from, off = 0;
+    int64_t now, from, off = 0, sw = INT64_MIN;
     const char *err = NULL;
     afile *f;
-    int fd, bad;
+    int fd, bad, hole = 0, db = 0;
     memset(out, 0, sizeof *out);
     *detail = NULL;
     pthread_mutex_lock(&p->mu);
+    fd = p->pcm_mode;
+    pthread_mutex_unlock(&p->mu);
+    if (fd) { *detail = "route"; return "bad_state"; } /* 0.1.7 pcm session: no audio files */
+    if (q) {
+        hole = q->hole_ms < 50 ? 50 : q->hole_ms > 3000 ? 3000 : q->hole_ms;
+        {
+            cd_quiet_args qa = *q;
+            qa.hole_ms = hole;
+            sw = quiet_switch(p, &qa, min_ms, &db, &out->quiet_why);
+        }
+    }
+    pthread_mutex_lock(&p->mu);
     if (p->state != CD_ST_PLAYING || p->abort || p->wedged) { err = "bad_state"; goto unlock; }
     if (p->aidx < 0) { err = "no_audio"; *detail = "none"; goto unlock; }
+    if (q && out->quiet_why && strcmp(out->quiet_why, "short") == 0) { out->quiet_why = NULL; err = "short_audio"; goto unlock; }
     now = cd_now_ms();
     out->pos_ms = p->clk_media + (now - p->clk_mono);
-    from = out->pos_ms + ahead_ms;
+    from = sw != INT64_MIN ? sw + hole : out->pos_ms + ahead_ms;
     for (first = p->ah; first && first->ms < from - 10; first = first->next) {}
     if (!first || first->ms > from + CUT_LATE_MS) {
         err = "no_audio";
@@ -768,11 +1585,19 @@ const char *cd_player_audio_cut(cd_player *p, int ahead_ms, int min_ms, cd_cut *
         int64_t d = a->ms - last->end_ms;
         if (d > 5 || d < -5) off += d;
         if (off > CUT_HOLE_MS || off < -CUT_HOLE_MS) break;
+        /* the media tmpfs holds two files (afiles_prune) and their tags: the cut ends early, the next one goes on */
+        if (out->bytes + a->len > (size_t)p->cfg.cut_max_bytes) { out->capped = 1; break; }
         out->bytes += a->len;
     }
     out->start_ms = first->ms;
     out->until_ms = last->end_ms;
     out->due_mono_ms = now + (first->ms - out->pos_ms);
+    if (sw != INT64_MIN) {
+        out->quiet = 1;
+        out->quiet_db = db;
+        out->switch_ms = first->ms - hole;
+        out->switch_due_mono_ms = out->due_mono_ms - hole;
+    }
     out->final = audio_eof(p) && !last->next;
     if (!out->final && out->until_ms - out->start_ms < min_ms) { err = "short_audio"; goto unlock; }
     if (make_sdir(p) < 0) { err = "internal"; *detail = "audio_file"; goto unlock; }
@@ -830,12 +1655,14 @@ unlock:
     return err;
 }
 
-const char *cd_player_rebuffer(cd_player *p, int *applied)
+const char *cd_player_rebuffer(cd_player *p, int *applied, const char **detail)
 {
     const char *err = NULL;
     *applied = 0;
+    *detail = NULL;
     pthread_mutex_lock(&p->mu);
-    if (p->state != CD_ST_PLAYING || p->abort) err = "bad_state";
+    if (p->pcm_mode) { err = "bad_state"; *detail = "route"; }
+    else if (p->state != CD_ST_PLAYING || p->abort) err = "bad_state";
     else if (!p->eof && !q_full(p) && buffered_ms(p) < start_need_ms(p)) /* a full queue would end Buffering at once */
         *applied = sess_event(p, CD_EV_UNDERRUN, "audio_low") >= 0;
     pthread_mutex_unlock(&p->mu);
@@ -1463,7 +2290,21 @@ static int resolve(cd_player *p)
         AVCodecParameters *ap = p->fmt->streams[p->aidx]->codecpar;
         int lv = track_level(p->fmt->streams[p->aidx]);
         p->atb = p->fmt->streams[p->aidx]->time_base;
-        if (lv == 2) {
+        if (p->pcm_mode && lv >= 2) {
+            /* 0.1.7 pcm: every playable track (AAC too) decoded, mixed to stereo, 48 kHz S16 (§4.3b) */
+            cd_atrans *t = cd_at_open2(ap, p->atb, CD_AT_OUT_PCM, &why);
+            if (!t) {
+                char d[64];
+                snprintf(d, sizeof d, "%s %s", codec_name(ap->codec_id), why);
+                fail(p, "unsupported_audio_codec", d, 0);
+                return -1;
+            }
+            cd_log("audio: %s %d ch %d Hz -> PCM S16 stereo 48 kHz", cd_at_decoder_name(t), ap->ch_layout.nb_channels, ap->sample_rate);
+            pthread_mutex_lock(&p->mu);
+            p->atr = t;
+            p->atr_codec = codec_name(ap->codec_id);
+            pthread_mutex_unlock(&p->mu);
+        } else if (lv == 2) {
             /* not AAC (or AAC that ADTS cannot carry): decoded, mixed to stereo and encoded as AAC-LC (§4.3a) */
             cd_atrans *t = cd_at_open(ap, p->atb, &why);
             if (!t) {
@@ -1488,6 +2329,10 @@ static int resolve(cd_player *p)
     }
     for (i = 0; i < p->fmt->nb_streams; i++)
         if ((int)i != p->vidx && (int)i != p->aidx) p->fmt->streams[i]->discard = AVDISCARD_ALL;
+    pthread_mutex_lock(&p->mu);
+    p->pcm_track = p->aidx >= 0;
+    if (p->pcm_mode && !p->pcm_track && p->pcm_on) pcm_emit_locked(p, PS_NONE, NULL, 0, 0);
+    pthread_mutex_unlock(&p->mu);
     return 0;
 }
 
@@ -1544,6 +2389,10 @@ static void *demux_main(void *arg)
     if (p->atr) {
         if (pthread_create(&p->audio_th, NULL, audio_main, p) != 0) { fail(p, "internal", "thread", 0); goto out; }
         p->audio_started = 1;
+    }
+    if (p->pcm_mode && p->aidx >= 0 && p->ring) {
+        if (pthread_create(&p->pcm_th, NULL, pcm_main, p) != 0) { fail(p, "internal", "thread", 0); goto out; }
+        p->pcm_started = 1;
     }
 
     for (;;) {
@@ -1680,8 +2529,13 @@ static void teardown(cd_player *p)
     pthread_mutex_lock(&p->mu);
     astore_clear(p);
     afiles_prune(p, 0);
+    if (p->card_path[0]) { cd_card_kill(p->card_path); p->card_path[0] = '\0'; }
     if (p->sdir[0]) { rmdir(p->sdir); p->sdir[0] = '\0'; }
     cd_at_free(&p->atr);
+    cd_aring_free(p->ring);
+    p->ring = NULL;
+    p->pcm_dev_open = 0;
+    p->pcm_dev_route = NULL;
     cd_wipe(p->url, sizeof p->url);
     cd_wipe(p->user, sizeof p->user);
     cd_wipe(p->pass, sizeof p->pass);
@@ -1709,6 +2563,7 @@ static void *reaper_main(void *arg)
     pthread_join(p->demux_th, NULL);
     if (p->vout_started) pthread_join(p->vout_th, NULL); /* set by demux: read after its join */
     if (p->audio_started) pthread_join(p->audio_th, NULL);
+    if (p->pcm_started) pthread_join(p->pcm_th, NULL);
     teardown(p);
     pthread_mutex_lock(&p->mu);
     p->reap_done = 1;
@@ -1759,6 +2614,20 @@ static const char *stop_ev(cd_player *p, cd_event ev, const char *reason)
                     cd_vdec_hw_disable();
                     cd_log("vdec: the abandoned session had a hardware decoder: software decode from now on");
                 }
+                if (p->pcm_started && !p->pcm_stuck
+                    && (__atomic_load_n(&p->pcm_call_since, __ATOMIC_SEQ_CST) != 0 || cd_pcm_busy())) {
+                    /* the writer is in a libasound call that did not return (the tick's watchdog cannot run while
+                     * the stop waits): the next session must not open that device again. PCM off for the process. */
+                    const char *why = __atomic_load_n(&p->pcm_call_since, __ATOMIC_SEQ_CST) != 0
+                                              && __atomic_load_n(&p->pcm_call_open, __ATOMIC_SEQ_CST)
+                                          ? "open_timeout"
+                                          : "alsa_stuck";
+                    p->pcm_stuck = 1;
+                    p->aclk_valid = 0;
+                    p->pcm_dev_open = 0;
+                    cd_pcm_disable(why);
+                    cd_log("pcm: the abandoned session was in an ALSA call: PCM off for this process (%s)", why);
+                }
                 p->clk_run = 0;
                 sess_event(p, ev, reason);
                 p->muted = 1;
@@ -1766,6 +2635,7 @@ static const char *stop_ev(cd_player *p, cd_event ev, const char *reason)
                 q_flush(p);
                 astore_clear(p);
                 afiles_prune(p, 0);
+                if (p->card_path[0]) { cd_card_kill(p->card_path); p->card_path[0] = '\0'; }
                 if (p->sdir[0]) { rmdir(p->sdir); p->sdir[0] = '\0'; }
                 pthread_mutex_unlock(&p->mu);
                 return NULL;
@@ -1775,9 +2645,10 @@ static const char *stop_ev(cd_player *p, cd_event ev, const char *reason)
             pthread_join(p->demux_th, NULL);
             if (p->vout_started) pthread_join(p->vout_th, NULL);
             if (p->audio_started) pthread_join(p->audio_th, NULL);
+            if (p->pcm_started) pthread_join(p->pcm_th, NULL);
         }
     }
-    p->demux_started = p->vout_started = p->audio_started = 0;
+    p->demux_started = p->vout_started = p->audio_started = p->pcm_started = 0;
     if (!reaped) teardown(p);
     pthread_mutex_lock(&p->mu);
     p->abort = 0;
@@ -1789,23 +2660,39 @@ static const char *stop_ev(cd_player *p, cd_event ev, const char *reason)
 
 const char *cd_player_stop(cd_player *p, const char *reason) { return stop_ev(p, CD_EV_STOP, reason); }
 
-/* Control thread, mu not held: the queue's byte cap follows the free memory of the machine. Memory
- * that cannot be read counts as short. */
+/* The queue cap for MemAvailable `mb` with thresholds raised by `up` MB: vq_max_bytes, mid_mem_bytes below
+ * mid_mem_mb, low_mem_bytes below low_mem_mb or unreadable (mb < 0); never above vq_max_bytes. */
+static size_t mem_cap(const cd_config *c, long mb, long up)
+{
+    size_t top = (size_t)c->vq_max_bytes, cap = top;
+    if (mb < 0 || mb < c->low_mem_mb + up) cap = (size_t)c->low_mem_bytes;
+    else if (c->mid_mem_mb > 0 && mb < c->mid_mem_mb + up) cap = (size_t)c->mid_mem_bytes;
+    return cap < top ? cap : top;
+}
+
+/* Control thread, mu not held: the queue's byte cap follows the free memory of the machine (three steps,
+ * docs/PLAYER.md §9). Memory that cannot be read counts as short. A smaller cap applies at once; a larger one
+ * only MEM_HYST_MB above its threshold, so a machine near a threshold does not switch every 5 s. */
 static void check_memory(cd_player *p)
 {
     long kb = -1;
-    int low = 0;
     size_t cap = (size_t)p->cfg.vq_max_bytes;
     p->mem_checked = cd_now_ms();
     if (p->cfg.low_mem_mb > 0) {
         char line[128];
+        size_t down, up;
         FILE *f = fopen(p->cfg.meminfo_path, "re");
         while (f && fgets(line, sizeof line, f))
             if (sscanf(line, "MemAvailable: %ld", &kb) == 1) break;
         if (f) fclose(f);
-        low = kb < (long)p->cfg.low_mem_mb * 1024;
+        down = mem_cap(&p->cfg, kb < 0 ? -1 : kb / 1024, 0);
+        up = mem_cap(&p->cfg, kb < 0 ? -1 : kb / 1024, MEM_HYST_MB);
+        pthread_mutex_lock(&p->mu);
+        cap = p->vq_cap;
+        pthread_mutex_unlock(&p->mu);
+        if (down < cap) cap = down;
+        else if (up > cap) cap = up;
     }
-    if (low && cap > (size_t)p->cfg.low_mem_bytes) cap = (size_t)p->cfg.low_mem_bytes;
     pthread_mutex_lock(&p->mu);
     if (cap != p->vq_cap) {
         cd_log("memory: %ld MB available, video queue cap now %zu KiB", kb < 0 ? -1 : kb / 1024, cap / 1024);
@@ -1834,6 +2721,30 @@ const char *cd_player_open(cd_player *p, const cd_open_args *a)
     memcpy(p->langs, a->langs, sizeof p->langs);
     p->atag_len = a->audio_tag && a->audio_tag_len <= sizeof p->atag ? a->audio_tag_len : 0;
     if (p->atag_len) memcpy(p->atag, a->audio_tag, p->atag_len);
+    p->pcm_mode = a->audio_pcm;
+    p->pcm_track = -1;
+    p->pcm_on = 0;
+    p->pcm_route = p->pcm_dev_route = NULL;
+    p->pcm_epoch++;
+    p->pcm_st = PS_OFF;
+    p->pcm_reason = NULL;
+    p->pcm_err = 0;
+    p->pcm_lock_valid = 0;
+    p->pcm_dev_open = 0;
+    p->pcm_buffer_ms = p->pcm_period_ms = 0;
+    p->pcm_hold_since = 0;
+    p->pcm_stuck = 0;
+    p->pcm_fail_at = 0;
+    p->aclk_valid = p->snap_pending = 0;
+    p->pcm_ring_ms_now = 0;
+    memset(&p->pst, 0, sizeof p->pst);
+    p->card_id = 0;
+    p->card_path[0] = '\0';
+    if (p->pcm_mode) {
+        p->ring = cd_aring_new(p->cfg.pcm_ring_ms + PCM_RETAIN_MS);
+        if (!p->ring) { pthread_mutex_unlock(&p->mu); return "internal"; }
+        cd_aring_reset(p->ring, p->audio_gen, a->start_ms * 1000 - PCM_RETAIN_MS * 1000LL);
+    }
     p->first_buffered = 0;
     p->video_on = 0; /* every session starts with video off (ARCHITECTURE §7.7) */
     p->video_epoch++;
@@ -1911,6 +2822,13 @@ const char *cd_player_seek(cd_player *p, int64_t ms, int relative)
      * stop (MediaPlayer may still read it), but its clock ticks are ignored. */
     p->audio_gen++;
     astore_clear(p);
+    if (p->ring) {
+        /* pcm: the old position's sound is void; what the audio thread decodes from the keyframe before the target
+         * is dropped up to the target (the floor), the writer drops and starts again at the target */
+        cd_aring_reset(p->ring, p->audio_gen, target * 1000 - PCM_RETAIN_MS * 1000LL);
+        p->pcm_epoch++;
+        p->aclk_valid = 0;
+    }
     afiles_prune(p, 1);
     if (p->nafiles) p->afiles[0].stale = 1;
     p->clk_nofile.last_elapsed = -1;
@@ -1959,7 +2877,8 @@ void cd_player_clock(cd_player *p, int64_t elapsed_ms, int64_t mono_ms, long lon
     memset(res, 0, sizeof *res);
     pthread_mutex_lock(&p->mu);
     now = cd_now_ms();
-    if (p->state != CD_ST_PLAYING || p->abort) why = CK_STATE;
+    if (p->pcm_mode) why = CK_ROUTE; /* the device is the clock */
+    else if (p->state != CD_ST_PLAYING || p->abort) why = CK_STATE;
     else if (mono_ms > now + CD_CLOCK_MAX_AHEAD_MS || now - mono_ms > CD_CLOCK_MAX_AGE_MS) why = CK_TIME;
     else {
         int64_t base = 0;
@@ -2010,6 +2929,121 @@ void cd_player_offset(cd_player *p, int ms)
     pthread_mutex_lock(&p->mu);
     p->offset_ms = ms;
     pthread_mutex_unlock(&p->mu);
+}
+
+const char *cd_player_audio_out(cd_player *p, int on, const char *route, char *data, size_t cap, const char **detail)
+{
+    const cd_pcm_route_t *r = on ? cd_pcm_route(route) : NULL;
+    const char *why = NULL;
+    int st;
+    *detail = NULL;
+    pthread_mutex_lock(&p->mu);
+    if (!p->pcm_mode || p->state == CD_ST_IDLE || p->wedged) {
+        pthread_mutex_unlock(&p->mu);
+        *detail = "route";
+        return "bad_state";
+    }
+    if (!on) {
+        /* idempotent: the writer drops and closes the device (event off when one was open) */
+        if (p->pcm_on) {
+            p->pcm_on = 0;
+            p->pcm_epoch++;
+            p->aclk_valid = 0;
+            pthread_cond_broadcast(&p->cv);
+        }
+        snprintf(data, cap, "{\"state\":\"off\",\"writtenMs\":%llu,\"xruns\":%llu}",
+                 (unsigned long long)(p->pst.written * 1000 / CD_PCM_RATE), (unsigned long long)p->pst.xruns);
+        pthread_mutex_unlock(&p->mu);
+        return NULL;
+    }
+    if (!r) { pthread_mutex_unlock(&p->mu); *detail = "route"; return "bad_request"; }
+    if (p->state == CD_ST_ENDED || p->state == CD_ST_ERROR || p->state == CD_ST_SUSPENDED) {
+        /* the writer opens nothing in these states: an `opening` reply would never be followed by an event */
+        pthread_mutex_unlock(&p->mu);
+        *detail = "state";
+        return "bad_state";
+    }
+    if (p->pcm_track == 0) {
+        p->pcm_route = r;
+        pcm_emit_locked(p, PS_NONE, NULL, 0, 0);
+        st = PS_NONE;
+    } else if (!cd_pcm_usable(&why)) {
+        p->pcm_route = r;
+        p->pcm_on = 0;
+        pcm_emit_locked(p, PS_FAILED, why, 0, 0);
+        st = PS_FAILED;
+    } else {
+        if (!p->pcm_on || p->pcm_route != r) p->pcm_epoch++;
+        p->pcm_on = 1;
+        p->pcm_route = r;
+        p->pcm_fail_at = 0; /* the UI asked: try at once */
+        if (p->pcm_dev_open && p->pcm_dev_route == r) st = p->pcm_st;
+        else st = p->pcm_st = PS_OPENING; /* the writer emits `opening` when it begins */
+        pthread_cond_broadcast(&p->cv);
+    }
+    snprintf(data, cap, "{\"state\":\"%s\"}", PS_NAMES[st]);
+    pthread_mutex_unlock(&p->mu);
+    return NULL;
+}
+
+int cd_player_card_ok(void)
+{
+    uint8_t f[CD_AT_SILENT_MAX];
+    return cd_at_silent_adts(f, sizeof f) > 0;
+}
+
+const char *cd_player_car_card(cd_player *p, int64_t from_ms, cd_card_res *out, const char **detail)
+{
+    uint8_t frame[CD_AT_SILENT_MAX], *tag = NULL;
+    int flen = cd_at_silent_adts(frame, sizeof frame), capped = 0, fd, bad;
+    size_t tl = 0;
+    int64_t len, nfr, opened;
+    char old[CD_CUT_PATH];
+    memset(out, 0, sizeof *out);
+    *detail = NULL;
+    pthread_mutex_lock(&p->mu);
+    if (p->wedged || p->abort || p->state == CD_ST_IDLE || p->state == CD_ST_RESOLVING || p->state == CD_ST_CONNECTING
+        || p->state == CD_ST_ERROR) {
+        pthread_mutex_unlock(&p->mu);
+        return "bad_state";
+    }
+    if (flen <= 0 || make_sdir(p) < 0) { pthread_mutex_unlock(&p->mu); *detail = "audio_file"; return "internal"; }
+    len = cd_card_len_ms(p->duration_ms, from_ms, &capped);
+    if (p->atag_len && (tag = malloc(p->atag_len + CD_ID3_TIME_MAX)))
+        tl = cd_id3_for_cut(p->atag, p->atag_len, from_ms, p->duration_ms, tag, p->atag_len + CD_ID3_TIME_MAX);
+    memcpy(old, p->card_path, sizeof old);
+    p->card_path[0] = '\0';
+    snprintf(out->path, sizeof out->path, "%s/card-%d.aac", p->sdir, ++p->card_id);
+    opened = p->opened_at;
+    pthread_mutex_unlock(&p->mu);
+    if (old[0]) cd_card_kill(old); /* a new card replaces the old one */
+    fd = open(out->path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644);
+    if (fd < 0) {
+        cd_log("card: cannot create file (%s)", strerror(errno));
+        free(tag);
+        *detail = "audio_file";
+        return "internal";
+    }
+    nfr = cd_card_frames(len);
+    bad = fchmod(fd, 0644) < 0 || cd_card_write(fd, tag, tl, frame, (size_t)flen, nfr) < 0; /* readable by MediaPlayer */
+    if (bad) cd_log("card: write failed (%s)", strerror(errno));
+    if (close(fd) < 0) bad = 1;
+    free(tag);
+    if (bad) { unlink(out->path); *detail = "audio_write"; return "internal"; }
+    pthread_mutex_lock(&p->mu);
+    if (p->abort || p->wedged || p->opened_at != opened || p->state == CD_ST_IDLE) {
+        pthread_mutex_unlock(&p->mu);
+        cd_card_kill(out->path);
+        return "bad_state";
+    }
+    memcpy(p->card_path, out->path, sizeof p->card_path);
+    pthread_mutex_unlock(&p->mu);
+    out->len_ms = len;
+    out->bytes = (size_t)(nfr * flen);
+    out->tag_bytes = tl;
+    out->capped = capped;
+    cd_log("card: %lld ms from %lld ms, %zu bytes", (long long)len, (long long)from_ms, out->bytes + tl);
+    return NULL;
 }
 
 cd_state cd_player_state(cd_player *p)
@@ -2073,6 +3107,32 @@ void cd_player_status(cd_player *p, char *out, size_t cap)
     }
     cd_jw_raw(&w, "clock", tmp);
     cd_jw_int(&w, "offsetMs", p->offset_ms);
+    cd_jw_str(&w, "route", p->pcm_mode ? "pcm" : "mediaplayer");
+    if (p->pcm_mode) {
+        const cd_pcm_route_t *r = pcm_ev_route(p);
+        char lk[160], big[1024];
+        if (p->pcm_lock_valid)
+            snprintf(lk, sizeof lk, "{\"state\":\"%s\",\"gid\":%ld,\"mode\":\"%04o\"}", p->pcm_lock.state, p->pcm_lock.gid, p->pcm_lock.mode);
+        else
+            snprintf(lk, sizeof lk, "null");
+        snprintf(big, sizeof big,
+                 "{\"on\":%s,\"route\":%s%s%s,\"device\":%s%s%s,\"state\":\"%s\",\"reason\":%s%s%s,\"err\":%d,\"clock\":\"%s\","
+                 "\"opens\":%llu,\"writtenFrames\":%llu,\"silenceFrames\":%llu,\"lateFrames\":%llu,\"delayMs\":%lld,"
+                 "\"bufferMs\":%d,\"periodMs\":%d,\"ringMs\":%lld,\"xruns\":%llu,\"recoverFails\":%llu,\"starves\":%llu,"
+                 "\"starveMs\":%lld,\"stalls\":%llu,\"snaps\":%llu,\"driftMs\":%lld,\"lock\":%s}",
+                 p->pcm_on ? "true" : "false", r ? "\"" : "", r ? r->name : "null", r ? "\"" : "",
+                 r ? "\"" : "", r ? cd_pcm_device(r) : "null", r ? "\"" : "", PS_NAMES[p->pcm_st],
+                 p->pcm_reason ? "\"" : "", p->pcm_reason ? p->pcm_reason : "null", p->pcm_reason ? "\"" : "", p->pcm_err,
+                 p->aclk_valid ? "pcm" : "mono", (unsigned long long)p->pst.opens, (unsigned long long)p->pst.written,
+                 (unsigned long long)p->pst.silence, (unsigned long long)p->pst.late, (long long)p->pst.delay_ms,
+                 p->pcm_dev_open ? p->pcm_buffer_ms : 0, p->pcm_dev_open ? p->pcm_period_ms : 0, (long long)p->pcm_ring_ms_now,
+                 (unsigned long long)p->pst.xruns, (unsigned long long)p->pst.recover_fails, (unsigned long long)p->pst.starves,
+                 (long long)p->pst.starve_ms, (unsigned long long)p->pst.stalls, (unsigned long long)p->pst.snaps,
+                 (long long)p->pst.drift_ms, lk);
+        cd_jw_raw(&w, "pcm", big);
+    } else {
+        cd_jw_null(&w, "pcm");
+    }
     /* drop the trailing newline: the caller embeds this object */
     if (cd_jw_end(&w) > 2) { w.len -= 1; w.buf[w.len] = '\0'; }
     pthread_mutex_unlock(&p->mu);
@@ -2129,6 +3189,27 @@ void cd_player_tick(cd_player *p, int suspend_timeout_ms)
     int timeout = 0;
     if (cd_player_state(p) != CD_ST_IDLE && cd_now_ms() - p->mem_checked >= 5000) check_memory(p);
     pthread_mutex_lock(&p->mu);
+    if (p->pcm_mode) {
+        int64_t since = __atomic_load_n(&p->pcm_call_since, __ATOMIC_SEQ_CST);
+        pcm_trim_locked(p); /* also when the audio thread is blocked */
+        if (since && !p->pcm_stuck) {
+            int open = __atomic_load_n(&p->pcm_call_open, __ATOMIC_SEQ_CST);
+            int64_t lim = open ? p->cfg.pcm_open_timeout_ms : p->cfg.pcm_call_timeout_ms;
+            if (cd_now_ms() - since > lim) {
+                /* Watchdog: a libasound call did not return. PCM off for the process; the writer is left in its
+                 * call (a stop abandons the session to the reaper, the bounded-stop path); the picture goes on. */
+                const char *why = open ? "open_timeout" : "alsa_stuck";
+                p->pcm_stuck = 1;
+                p->aclk_valid = 0;
+                p->pcm_dev_open = 0;
+                cd_pcm_disable(why);
+                cd_log("pcm: an ALSA call has not returned for %lld ms: PCM off for this process (%s)",
+                       (long long)(cd_now_ms() - since), why);
+                pcm_emit_locked(p, PS_FAILED, why, 0, 0);
+                pthread_cond_broadcast(&p->cv);
+            }
+        }
+    }
     check_buffered(p); /* the soft start rule must also work while the demuxer waits for the network */
     progress_locked(p);
     if ((p->state == CD_ST_RESOLVING || p->state == CD_ST_CONNECTING) && !p->abort

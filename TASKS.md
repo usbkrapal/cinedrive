@@ -1,4 +1,4 @@
-# CINEDRIVE tasks (phases 1-5 and releases 0.1.0, 0.1.1, 0.1.2, 0.1.3, 0.1.5; 0.1.6 unreleased)
+# CINEDRIVE tasks (phases 1-5 and releases 0.1.0, 0.1.1, 0.1.2, 0.1.3, 0.1.5, 0.1.6; 0.1.7 release candidate)
 
 Source of scope: [docs/ROADMAP.md](docs/ROADMAP.md). Areas (owners): **ui**, **emulator**, **player**,
 **providers**, **core**; **scaffold** for repo-wide infrastructure. Every task also meets the
@@ -8,7 +8,7 @@ SPDX, notices). `[desk]` = laptop/Docker only; `[car]` = needs the car and a hum
 Status markers: `[ ]` open, `[~]` in progress, `[x]` done (desk acceptance met; evidence noted). `[x]`
 never means anything was checked on the car.
 
-## 0.1.6 (unreleased) [desk], then [car]
+## 0.1.6 (released 2026-12-10) [desk], then [car]
 
 Branches https016, jpeg016, cluster016 and codec016 are merged into one tree; their task ids repeated and are renumbered here.
 
@@ -54,8 +54,8 @@ Branches https016, jpeg016, cluster016 and codec016 are merged into one tree; th
 
 - [x] **REL-52 Integration, version 0.1.6** (release): `package.json`, `app.json`, `mgu-repo.json`, Core's default and the
   app version at 0.1.6; CORE_API 1.4 stays additive. *Evidence:* STATUS "0.1.6". Desk only.
-- [ ] **REL-53 Tag and publish 0.1.6** (owner/lead): move `BUILD_FLOOR` to the release date (REL-13), the release player
-  build, `cinedrive` and `cinedrive-d` together.
+- [x] **REL-53 Tag and publish 0.1.6** (owner/lead): move `BUILD_FLOOR` to the release date (REL-13), the release player
+  build, `cinedrive` and `cinedrive-d` together. *Done:* 0.1.6 released 2026-12-10 (release commit 763c115; the git tag `v0.1.6` is not in this clone's tag list, which stops at v0.1.3: push or fetch it).
 - [ ] **REL-54 Car test of 0.1.6** (human) [car]: the https film for 10 minutes (first check of CAR_TEST_PLAN), the four
   sound checks (AC3 5.1 Russian, DTS, sync, CPU and heat; sections Z0-Z4), pictures (REL-47), section K (REL-49), then a
   manual report.
@@ -63,7 +63,51 @@ Branches https016, jpeg016, cluster016 and codec016 are merged into one tree; th
   car; `status.transcode` is not in the error report); a real DTS-HD stream; a 6-channel track without a layout is
   taken as 5.1; the `fast` AAC coder if the car's CPU is short.
 
-## 0.1.7 (planned) [desk], then [car]
+## 0.1.7 (release candidate, 2026-12-11) [desk], then [car]
+
+### Film sound: direct PCM into SmartX (ADR-0004 revision 5, owner's decision)
+
+- [x] **REL-58 Player PCM output** (player): `pcm.c` (libasound by dlopen, routes `media_sink`/`carlife`, lock rule),
+  `aring.c`, PCM mode of `atrans.c`, `card.c`, writer thread, audio-master clock, `audioOut`/`carCard`, watchdog.
+  *Evidence:* ctest (`test_pcm`, `test_aring`, `test_card`, `test_atrans`), `integration.py` pcm cases, STATUS "0.1.7 PCM". Desk only.
+- [x] **REL-59 UI PCM route, bridge and silent card** (ui + platform): `pcm_route_mgu.js`, `pcm_route_emu.js`,
+  `pcm_bridge.js`, `createPcmRoute`, notices. *Evidence:* `pcm_route.test.js`, `pcm_bridge.test.js`, `tests/e2e/run.js`. Desk only.
+- [x] **REL-60 One player group rule** (supervisor + launcher): `mgu_alsa` primary gid, `--smartx-gid`, status.json
+  `audio`. *Evidence:* `native/launcher/test/container_test.js`, supervisor tests, `gen_paths --check`. Desk only.
+- [x] **REL-61 Real-player e2e with PCM** (tests): `tests/e2e/run_docker.sh` with the FAKE libasound (rate, xruns, clock,
+  tone level, +10 s, carlife, notices). *Evidence:* tests/e2e/README "Results". Desk only.
+- [ ] **REL-62 Car report on PCM** [car]: CAR_TEST_PLAN "0.1.7 звук PCM"; then set `PCM_OFFSET_MS` and decide the
+  8-channel fill, `RLIMIT_NICE` and the device order for 0.1.8.
+- [x] **REL-63 Versions 0.1.7** (release): `package.json`, `app.json`, `mgu-repo.json` `requires["cinedrive-d"]`
+  0.1.7 (the app and the tool must be updated together), the app's fallback constant, Core's default version, the FAKE
+  Core, the player's `--version` / `hello` (from `package.json` at release build). *Evidence:* `release/dry_run.sh`
+  makes `cinedrive@0.1.7.tgz` and `cinedrive-d@0.1.7.tgz`, catalog `requires["cinedrive-d"]` `0.1.7`; the release player
+  BUILDINFO `-DCD_VERSION="0.1.7"`. Desk only.
+
+### Other 0.1.7 work (int017, rep017, aud017)
+
+- [x] **REL-64 No in-player video off button; cluster title and poster always on** (ui + core): ADR-0020 revision 6,
+  `player.carInfo` legacy key. *Evidence:* STATUS "0.1.7 (branch int017)". Desk only.
+- [x] **REL-65 Picture loading without touches** (ui): at most 6 `image.get` at once, `busy` asked again after 2 s, a redraw
+  when a pause ends. *Evidence:* `picture_load.test.js`, `picture_source.test.js`. Desk only. [car] check: REL-47.
+- [x] **REL-66 «Отправить отчёт» always in Diagnostics; the known / unknown error rule** (ui): ADR-0028 revision 2.
+  *Evidence:* `error_rule.test.js`, STATUS "After 0.1.6: report button". Desk only.
+- [x] **REL-67 Fewer audio file switches and the quiet switch** (player + ui): ADR-0004 revision 4; in the code, no longer used
+  by the film since PCM. *Evidence:* STATUS "After 0.1.6: the half-second dropout". Desk only.
+- [x] **REL-68 0.1.7 release docs** (docs): CHANGELOG "0.1.7", STATUS "0.1.7 release candidate", INSTALL notes, this list.
+- [ ] **REL-69 Car test of 0.1.7** (human) [car]: CAR_TEST_PLAN "0.1.7 звук PCM" first, then the report button (the owner's photo of
+  the «Стоянка» line), the cluster title and poster (K), pictures (REL-47). Unverified list: STATUS "0.1.7 release candidate".
+
+### Follow-ups for 0.1.8 (after the car report)
+
+- [ ] **REL-70 Read the car report on PCM** [car] (human + lead): the `pcm:` / `pcm try:` / `carlife spoof=` report lines
+  (Diagnostics → «Отправить отчёт», parked): which device was audible, lock owner, xruns, `status.pcm.driftMs`, errors named on screen.
+  Decide the device order, the 8-channel fill, `RLIMIT_NICE`, and whether the card conflicts with our PCM on the MediaSink.
+- [ ] **REL-71 Latency offset table** (player + ui): replace `PCM_OFFSET_MS` 0 by measured values per device (`media_sink`,
+  `carlife`) and per codec / output layout from the car's cabin delay; a table in the player, an e2e check that the offset moves the clock.
+- [ ] **REL-72 Decide the kept MediaPlayer cut route** (player + ui): remove `audioCut`, the quiet switch and `createMediaAudio` if the
+  car shows PCM is audible, or keep them as a fallback only on the owner's decision (today: unused code and tests).
+- [ ] **REL-73 RAM of the 192 MiB video queue on the MGU** [car]: measure the player's RSS with a full queue; lower the 1500 MB step if needed.
 
 - [ ] **REL-56 Sound clock: late getter answers and event age** (ui): `play/late-ticks` (the 2 s stall watchdog fires while a
   getter answer is on its way, 4 false stalls in 20 s end the recovery) and `play/events` (an event value is up to 250 ms old in

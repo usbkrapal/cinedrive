@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # ADR-0028: Error reports «Сообщить разработчику» through an owner-controlled relay to Telegram
 
-- Status: Accepted (owner decision 2026-12-06: Telegram)
+- Status: Accepted (owner decision 2026-12-06: Telegram); revision 2 2026-12-11 (the error rule)
 - Date: 2026-12-06
 - Related: [ADR-0026](0026-built-in-tmdb-key.md) (build-time injection into the service package),
   [ADR-0021](0021-core-api-contract-v1.md) (contract v1; this adds API 1.2.0),
@@ -126,6 +126,33 @@ hidden credentials in the app**. A Telegram bot token inside the package would b
     Durable Object runtime with storage latency for the concurrency tests, no network). The relay is
     ES-module code for Workers, outside the Node 8 tree and the main
     `npm test` discovery; it runs in the deploy workflow before deploying.
+
+## Revision 2 (2026-12-11): the error rule, Diagnostics never drops the button silently
+
+Owner's report from the car on 0.1.6 (human): «Отправить отчёт» was not in Diagnostics; the button must appear
+in the window at any unknown error, and a known error must be shown to the user.
+
+- Desk investigation: the 0.1.6 code, the released package and the layout (1790x638, the button fits with
+  about 47 px to spare) do not hide the button while parked with Core up; Core always announces `report`.
+  The button is offered only by `kit.canReport` (parked, Core up, cap `report`) and was simply left out
+  otherwise. Most likely cause on the car (INFERRED, not proven; no 0.1.6 car data): the park gate read not
+  parked (fail-closed: stale speed, no P, the selector provider unavailable, the first seconds after start) or
+  Core was reconnecting.
+- Decision 1: the button is never missing without a reason. Where it cannot be offered, a short dim line says
+  why (moving with the gate's reason in words, Core not answering, a Core without reports), and the reason is
+  logged. In Diagnostics the button itself is always shown (review of revision 2): its press opens the preview
+  only when allowed, else it says why; the preview is never shown while the gate does not read parked.
+  The rules above stay: never while moving, preview before sending, redaction in Core.
+- Decision 2 (the error rule, docs/UI.md «Errors»): every error shown in a window, panel or note is KNOWN (a
+  mapped code: its message, no button) or UNKNOWN (internal faults, unexpected codes, exceptions:
+  «Неизвестная ошибка: <code>» plus «Сообщить разработчику»). One table (`err.*` in `cd_strings.js`), one
+  helper (`kit.errorInfo`). Known errors in Sources, the player and Settings no longer offer the button; the
+  manual «Отправить отчёт» in Diagnostics stays for anything else. Unknown errors shown only by a toast are
+  kept for Diagnostics, whose report carries them. The screen-build error frame shows no raw exception text.
+  `upstream` counts as known only with a remote HTTP status; `player_down` is unknown (CINEDRIVE's own player).
+- No contract change: other screens than sources / player / settings / diagnostics send origin `diagnostics`
+  with the screen in `error.screen` and `app.screen`.
+- UNVERIFIED ON CAR: the dim line and the button with the real park gate.
 
 ## Consequences
 

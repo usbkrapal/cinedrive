@@ -245,81 +245,28 @@ describe('player panels: never hidden while there is something to tell', () => {
 });
 
 describe('player panels: mode 3 (ADR-0020)', () => {
-    it('moving: the off button stays when the panels hide, alone; one touch switches the picture off', () => playing({ mode3: true }, async t => {
-        t.h.gate.set(false); t.hide();
-        const b = t.h.find('pl:vimOff');
-        assert.ok(b.isShown());
-        assert.strictEqual(t.h.find('pl:vimOff:label').props.text, 'Выключить видео');
-        assert.ok(b.frame.h >= 88 && b.frame.w >= 88, JSON.stringify(b.frame));
-        assert.strictEqual(t.focus(), null, 'no focus, no ring on it while hidden');
-        const lines = t.h.lines();
-        assert.strictEqual(lines.filter(l => /^GLYPHS/.test(l)).length, 1, 'its label is the only text');
-        assertInsideSafe(lines, t.h.host.view.safe);
-        t.tapKey('pl:vimOff');
-        assert.strictEqual(t.h.app.drive.decision().video, false);
-        assert.ok(!t.h.lines().some(l => /^VIDEO /.test(l)), 'op 19 gone');
-        assert.ok(t.acted().indexOf('pause') >= 0);
-        assert.ok(t.shown());
-        await t.h.settle();
-    }));
-    it('the touch counts also when the screen is rebuilt under the finger', () => playing({ mode3: true }, async t => {
-        t.h.gate.set(false); t.hide();
-        const f = t.h.find('pl:vimOff').frame;
-        t.h.host.touch(1, f.x + 50, f.y + 44); t.h.host.refresh(t.p); t.h.host.touch(3, f.x + 50, f.y + 44);
-        assert.strictEqual(t.h.app.drive.decision().video, false);
-        await t.h.settle();
-    }));
-    // a finger on the off button while the car starts or stops, with the panels shown or hidden
-    [[true, false, 'shown'], [false, true, 'shown'], [false, true, 'hidden']].forEach(x => it((x[0] ? 'parked -> moving' : 'moving -> parked') + ' under the finger, panels ' + x[2] + ': the tap still switches off', () => playing({ mode3: true }, async t => {
-        t.h.gate.set(x[0]); t.h.clk.advance(1);
-        if (x[2] === 'hidden') t.hide();
-        const f = t.h.find('pl:vimOff').frame;
-        t.h.host.touch(1, f.x + 4, f.y + 44);                     // the long label's left end
-        t.h.gate.set(x[1]); t.h.clk.advance(1);
-        assert.ok(t.h.find('pl:vimOff').isShown(), 'stays under the finger');
-        t.h.host.touch(3, f.x + 4, f.y + 44);
-        await t.h.settle();
-        assert.strictEqual(t.h.app.settings['playback.drivingMode'], 'pause');
-    })));
-    it('moving, panels hidden: a finger that slips inside the off button switches off; one that leaves it shows the panels', () => playing({ mode3: true }, async t => {
-        t.h.gate.set(false); t.hide();
-        const f = t.h.find('pl:vimOff').frame, y = f.y + 44;
-        t.h.host.touch(1, f.x + 50, y); t.h.host.touch(2, f.x + 50, f.y + f.h + 60); t.h.host.touch(3, f.x + 50, f.y + f.h + 60); t.h.clk.advance(1);
-        assert.strictEqual(t.h.app.drive.decision().video, true);
-        assert.ok(t.shown());
-        t.hide();
-        t.h.host.touch(1, f.x + 50, y); t.h.host.touch(2, f.x + 80, y + 14); t.h.host.touch(3, f.x + 80, y + 14);
-        assert.strictEqual(t.h.app.drive.decision().video, false);
-        await t.h.settle();
-    }));
-    it('a dialog over the off button keeps a held finger from pressing it', () => playing({ mode3: true }, t => {
-        const f = t.h.find('pl:vimOff').frame, build = t.p.build;
-        t.h.host.touch(1, f.x + 50, f.y + 44);
-        t.p.build = ctx => build(ctx).add(kit.dialog(ctx, 'dlg', 'FIXTURE', '', [{ key: 'dlg:ok', label: 'OK', onPress: () => {} }]));
-        t.h.host.refresh(t.p);
-        t.h.host.touch(3, f.x + 50, f.y + 44);
-        assert.strictEqual(t.h.app.settings['playback.drivingMode'], 'videoForPassengers');
-    }));
-    it('knob: tilt up goes to it, the next press switches off; a press on hidden panels does not', () => playing({ mode3: true }, async t => {
-        t.h.gate.set(false); t.hide();
-        t.input({ press: 'short' });
-        assert.strictEqual(t.h.app.drive.decision().video, true);
-        t.hide();
-        t.input({ tilt: 'up' });
-        assert.strictEqual(t.focus(), 'pl:vimOff');
-        assert.strictEqual(t.h.app.drive.decision().video, true);
-        t.input({ press: 'short' });
-        assert.strictEqual(t.h.app.drive.decision().video, false);
-        await t.h.settle();
-    }));
-    it('parked it hides with the panels, and comes back by itself when the car starts', () => playing({ mode3: true }, t => {
-        t.hide();
-        assert.ok(!t.h.find('pl:vimOff').isShown());
+    // revision 6 (0.1.7, owner): no off button in the player, moving or parked, as in RideTube
+    it('no off button: parked and moving, panels shown and hidden; hidden panels draw nothing in motion', () => playing({ mode3: true }, t => {
+        const none = what => {
+            ['pl:vimOff', 'pl:offLayer', 'pl:vimOff:label'].forEach(k => assert.ok(!t.h.find(k), what + ': ' + k));
+            assert.ok(t.h.host.focus.focusables().every(n => !/vimOff|offLayer/.test(n.key)), what);
+        };
+        none('parked, shown');
+        t.hide(); none('parked, hidden');
         t.h.gate.set(false); t.h.clk.advance(1);
-        assert.ok(t.h.find('pl:vimOff').isShown());
-        assert.ok(t.hidden(), 'the rest stays hidden');
-        t.h.gate.set(true); t.h.clk.advance(1);
-        assert.ok(!t.h.find('pl:vimOff').isShown());
+        assert.strictEqual(t.h.app.drive.decision().video, true, 'the passengers keep the picture');
+        none('moving, hidden');
+        assert.ok(t.hidden(), 'nothing brings the panels back');
+        assert.strictEqual(t.h.lines().filter(l => /^GLYPHS/.test(l)).length, 0, 'no text over the film');
+        t.input({ tilt: 'up' }); assert.ok(t.shown(), 'the first input only shows the panels');
+        none('moving, shown');
+        t.h.gate.set(true); t.h.clk.advance(1); none('parked again');
+    }));
+    it('moving: Pause in the player still stops the film', () => playing({ mode3: true }, async t => {
+        t.h.gate.set(false); t.h.clk.advance(1);
+        t.tapKey('pl:toggle');
+        assert.ok(t.acted().indexOf('pause') >= 0);
+        await t.h.settle();
     }));
     it('the panels offer nothing new in motion', () => playing({ mode3: true, item: EPISODE }, t => {
         const keys = () => t.h.host.focus.focusables().map(n => n.key).sort();
@@ -382,17 +329,17 @@ describe('player panels: look', () => {
             assert.ok(a.y >= card.y + card.h + 8 && a.y + a.h + 8 <= line.y, code + ' ' + JSON.stringify([card, a, line]));
         });
     })));
-    it('what the eye sees lines up at both sides: icons, times, the off switch (parked and moving)', () => playing({ mode3: true, item: EPISODE }, t => {
+    it('what the eye sees lines up at both sides: icons, times (parked and moving)', () => playing({ mode3: true, item: EPISODE }, t => {
         t.c.emit('info', { durationMs: DUR, audio: [{ index: 1, lang: 'rus', selected: true }, { index: 2, lang: 'eng' }], subs: [] });
         t.h.clk.advance(1); t.h.host.scene.layout();
         const safe = t.h.host.view.safe, L = safe.x + EDGE, R = safe.x + safe.w - EDGE, f = k => t.h.find(k).frame, right = k => f(k).x + f(k).w;
-        // an icon's ink is 4 px inside its 48 px box, the off switch's text 24 px inside its pill
+        // an icon's ink is 4 px inside its 48 px box
         assert.strictEqual(f('pl:back:icon').x + 4, L);
         assert.strictEqual(f('pl:time').x, L);
         assert.strictEqual(f('pl:title').x, L);
-        ['pl:left', 'pl:audio:label', 'pl:vimOff:label'].forEach(k => assert.strictEqual(right(k), R, k));
+        ['pl:left', 'pl:audio:label'].forEach(k => assert.strictEqual(right(k), R, k));
         t.h.gate.set(false); t.h.clk.advance(1); t.h.host.scene.layout();
-        assert.strictEqual(right('pl:vimOff:pill'), R);
+        ['pl:left', 'pl:audio:label'].forEach(k => assert.strictEqual(right(k), R, 'moving: ' + k));
         [[], [{ index: 1, lang: 'rus', selected: true }]].forEach(audio => {
             t.c.emit('info', { durationMs: DUR, audio: audio, subs: [] }); t.h.clk.advance(1); t.h.host.scene.layout();
             assert.strictEqual(right('pl:audio:label'), R, 'the audio button is also there with ' + audio.length + ' track(s)');
@@ -407,7 +354,7 @@ describe('player panels: look', () => {
         const f = k => t.h.find(k).frame;
         assert.ok(/…$/.test(t.h.find('pl:title').props.text));
         assert.strictEqual(t.h.find('pl:episode').props.text, 'S1E1');
-        assert.ok(f('pl:episode').x >= f('pl:title').x + f('pl:title').w + 16 && f('pl:episode').x + f('pl:episode').w + 16 <= f('pl:vimOff:pill').x);
+        assert.ok(f('pl:episode').x >= f('pl:title').x + f('pl:title').w + 16 && f('pl:episode').x + f('pl:episode').w <= t.h.host.view.safe.x + t.h.host.view.safe.w - EDGE);
         assert.ok(/… 1\/2$/.test(t.h.find('pl:audio:label').props.text), t.h.find('pl:audio:label').props.text);
         assert.ok(f('pl:ctl:right').x + 1 >= f('pl:fwd2').x + f('pl:fwd2').w && f('pl:subs').x >= f('pl:ctl:right').x, 'the right group keeps its room');
     }));
@@ -419,13 +366,6 @@ describe('player panels: look', () => {
         assert.ok(t.h.lines().some(l => /^RRECT \S+ \S+ 104 104 r52 #f5f7faff$/.test(l)), 'white main button');
         t.input({ rotate: 1 });
         assert.deepStrictEqual([ring(), t.focus()], [1, 'pl:fwd2']);
-    }));
-    it('parked the off switch is quiet (no fill, no outline), moving a pill', () => playing({ mode3: true }, t => {
-        const p = () => t.h.find('pl:vimOff:pill');
-        assert.ok(!p().props.background && !p().props.border);
-        assert.strictEqual(t.h.find('pl:vimOff:label').props.text, 'Не показывать в пути');
-        t.h.gate.set(false); t.h.clk.advance(1);
-        assert.ok(p().props.background && p().props.border);
     }));
     it('the playhead sits at the end of the played part, inside the line, and moves in place', () => playing({}, t => {
         const dot = t.h.find('pl:prog:dot');
@@ -445,7 +385,7 @@ describe('player panels: look', () => {
         assertInsideSafe(lines, t.h.host.view.safe);
         if (lang === 'ru') checkSnapshot('player_osd.ops.txt', lines);
         const all = t.h.host.focus.focusables();
-        assert.deepStrictEqual(all.map(n => n.key), ['pl:vimOff', 'pl:seek', 'pl:back', 'pl:rew2', 'pl:rew', 'pl:toggle', 'pl:fwd', 'pl:fwd2', 'pl:subs', 'pl:next', 'pl:audio']);
+        assert.deepStrictEqual(all.map(n => n.key), ['pl:seek', 'pl:back', 'pl:rew2', 'pl:rew', 'pl:toggle', 'pl:fwd', 'pl:fwd2', 'pl:subs', 'pl:next', 'pl:audio']);
         all.forEach((n, i) => {
             const f = n.frame;
             assert.ok(f.w >= 76 && f.h >= 76, n.key + ' ' + f.w + 'x' + f.h);
@@ -454,7 +394,7 @@ describe('player panels: look', () => {
         assert.strictEqual(t.h.find('pl:audio:label').props.text, 'RUS 1/2');
         const mid = t.h.find('pl:toggle').frame, safe = t.h.host.view.safe;
         assert.ok(Math.abs(mid.x + mid.w / 2 - (safe.x + safe.w / 2)) <= 1, 'play/pause in the middle');
-        t.input({ rotate: -9 }); assert.strictEqual(t.focus(), 'pl:vimOff');
+        t.input({ rotate: -9 }); assert.strictEqual(t.focus(), 'pl:seek');
         all.slice(1).forEach(n => { t.input({ rotate: 1 }); assert.strictEqual(t.focus(), n.key); });
     })));
     // The film is hardly dimmed, so contrast is counted against the dark edge each thing brings along, over a white

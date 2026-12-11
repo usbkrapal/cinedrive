@@ -5,9 +5,14 @@
 // film over a bad mobile link. REAL Core, UI, audio code, player, TorrServer (https) and torrent; the car is the
 // strict FAKE of tests/e2e/audio_rig. The shown frame comes from the film's bar code, the heard moment from its
 // AAC frames, the message from the UI's scene. The app's clock runs in real time here.
+// 0.1.7: MediaPlayer rig, kept. The app's film sound is now the player's PCM (ADR-0004 rev 5): the route is patched
+// to createMguPcmRoute on the FAKE car's signals, but this rig has no PCM sink (no libasound in the player container,
+// so hello.pcm says ok:false and the film plays silent with the «Нет звука» notice). Its picture, stall and message
+// measurements still hold; its sound columns stay empty and the sound limits fail. Not in the default real-chain run
+// (phase car is optional); the 0.1.7 sound is measured by tests/e2e/e2e_stack.js with fake_asound.
 const fs = require('fs'), path = require('path'), cp = require('child_process'), https = require('https');
 const { connectCore } = require('../../../packages/core_api/core_client');
-const { createMguMediaAudio } = require('../../../packages/platform/media_audio_mgu');
+const { createMguPcmRoute } = require('../../../packages/platform/pcm_route_mgu');
 const { createFakeCar, monoNow } = require('../audio_rig/fake_car');
 const { startUi, fakeGate } = require('../run');
 const { startServers, KEYS } = require('../fake_e2e_servers');
@@ -193,7 +198,7 @@ async function main() {
     setInterval(() => u.clk.advance(), 40);
     const car = createFakeCar({ film: film, appJson: appJson, log: log }, {});
     const say = l => m => log('app ' + l + ': ' + m);
-    u.a.platform.createMediaAudio = () => createMguMediaAudio({ signals: car.signals, log: { debug() {}, info: say('info'), warn: say('warn'), error: say('error') }, mediaDir: RUN + '/media/' });
+    u.a.platform.createPcmRoute = () => createMguPcmRoute({ signals: car.signals, log: { debug() {}, info: say('info'), warn: say('warn'), error: say('error') }, mediaDir: RUN + '/media/' });
     await u.until(() => u.top() && u.top().id === 'home', 20000, 'home');
 
     /* ---- sampler ---- */

@@ -4,7 +4,7 @@
 # ADR-0006, ADR-0023). Host needs: docker (linux/amd64), curl, sha256sum or shasum.
 #
 #   sh native/player/release/build.sh                 # -> dist/ (repo root)
-#   CD_RELEASE_VERSION=0.1.6 CD_DIST_DIR=/some/dir sh native/player/release/build.sh
+#   CD_RELEASE_VERSION=0.1.7 CD_DIST_DIR=/some/dir sh native/player/release/build.sh
 #   CD_FFMPEG_TARBALL=/path/ffmpeg-5.1.11.tar.xz sh ...   # use a local copy (hash still checked)
 #
 # Steps: fetch the pinned FFmpeg tarball (ffmpeg.lock) and check its SHA-256 -> build (or reuse) the
@@ -14,6 +14,8 @@
 #   cinedrive-playerd-x86_64, cinedrive-playerd-x86_64.debug, cinedrive-playerd-BUILDINFO.txt,
 #   cinedrive-playerd-audit.txt, cinedrive-playerd-objects.tar, ffmpeg-<v>.tar.xz (the exact source),
 #   ffmpeg-<v>-CONFIGURE_LINE.txt, LICENSE.FFmpeg-LGPL-2.1.txt, cinedrive-playerd-SHA256SUMS.
+# Also (not a release file): native/player/build/release-fakes/, the test-only FAKE libasound.so.2 built with the
+# release toolchain, for test_release.sh.
 set -eu
 
 HERE=$(cd "$(dirname "$0")/.." && pwd)          # native/player
@@ -89,6 +91,10 @@ cp "$STAGE/out/playerd-objects.tar" "$DIST/cinedrive-playerd-objects.tar"
 cp "$STAGE/out/ffmpeg-CONFIGURE_LINE.txt" "$DIST/ffmpeg-$FFMPEG_VERSION-CONFIGURE_LINE.txt"
 cp "$STAGE/out/LICENSE.FFmpeg-LGPL-2.1.txt" "$DIST/"
 cp "$CACHE/$TARBALL" "$DIST/$TARBALL"
+# test-only FAKE libasound.so.2 built with the release toolchain (test_release.sh's glibc 2.27 run); not a release file
+rm -rf "$HERE/build/release-fakes"
+mkdir -p "$HERE/build/release-fakes"
+cp -R "$STAGE/out/test-fakes/." "$HERE/build/release-fakes/"
 {
     echo "source: $FFMPEG_URL"
     echo "ffmpeg source sha256: $FFMPEG_SHA256 (signature checked against key $FFMPEG_KEY_FPR when pinned)"

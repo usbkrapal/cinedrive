@@ -350,8 +350,9 @@ function createPlayback(opts) {
         }
         tr.stage = 'preload';
         tr.tail = rec.resumed ? null : prefetchTail(t, file, ctx.signal);
-        // the car's media display (setting player.carInfo, off by default): the poster comes while the preload runs
-        const carTag = opts.carTag && settings.value('player.carInfo') === true
+        // the car's media display, always on since 0.1.7 (player.carInfo is a legacy key, ignored): the poster comes
+        // while the preload runs
+        const carTag = opts.carTag
             ? opts.carTag.tag({ title: a.title || rec.media.title, item: a.item, posterPath: a.posterPath }, { signal: ctx.signal }) : null;
         // Preload (bounded). A stall or error here does not stop playback: the player buffers too.
         if (!rec.resumed) try {

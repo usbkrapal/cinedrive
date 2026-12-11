@@ -125,3 +125,25 @@ files; Store rollback; whether uninstall deletes `/var/opt/cinedrive-d/state`; t
 keeps the old version next to the new one and switches to it, and that the state dir survives it;
 the order of the Store hooks: whether `check` runs after `current` is switched to the new version
 and after the unit is started (the check is written not to depend on either, see point 9).
+
+## Revision (0.1.7): the player's audio group for direct PCM (ADR-0004 revision 5)
+
+- **One group rule**, in `services/supervisor/identity.json` `"audio": {"group": "mgu_alsa", "forbiddenGroups":
+  ["ent_alsa"]}`, emitted into `native/launcher/paths.h` (`CD_AUDIO_GROUP`, `CD_AUDIO_FORBIDDEN_GROUP`) by
+  `tools/gen_paths.js` (`--check` in CI) and applied the same way by the launcher (`audio_gid()`) and the supervisor
+  (`setup.js audioGroupRule`). The gid comes from the same root-safe `/etc/group` reader as `video` (no NSS). It is
+  refused when there is no usable line, the line is duplicated, an `ent_alsa` line is duplicated, the gid equals
+  `ent_alsa`'s, or it equals the player, Core or app uid.
+- **Player groups:** supplementary `{P, video?, mgu_alsa?}`; the **primary gid is `mgu_alsa`** when usable (SmartX
+  creates its lock file under the writer's primary group), else P. `drop_g` checks real = effective = that gid and
+  that root cannot be regained. With the group the player gets `--smartx-gid <gid>` (its lock check,
+  PLAYER_CLIENT §2.0). Without it the player still starts; `media_sink` works only with an existing lock and
+  `carlife` not at all (`smartx_lock`), and the screen says «Нет звука: нет доступа к звуковому выходу».
+- **File group effects:** files the player creates (the card in `/run/cinedrive-media`) are `P:mgu_alsa 0644`; the
+  MGVF file is unchanged (A:P 0660, made by the supervisor; the player writes it through its supplementary group P).
+- **No plugin gate.** Whether the SmartX ALSA plugin exists is reported only (`--check` JSON `smartxGid`/`smartxWhy`,
+  status.json `audio: {group, gid, smartxPlugin[, reason]}`, `check.js`), because withholding the group would not
+  stop the plugin from being loaded. A missing group is a warning, never a failed check.
+- No `RLIMIT_NICE` / real-time priority in 0.1.7 (the report's xruns and starves decide this for 0.1.8).
+- **Unverified on a car:** that `mgu_alsa` exists, its gid, that SmartX accepts a writer with it as primary group,
+  `ls -ln /run/smartx` (CAR_TEST_PLAN "0.1.7 звук PCM").

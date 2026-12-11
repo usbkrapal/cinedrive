@@ -98,7 +98,7 @@ function detailsScreen(app, args) {
         if (d.year) args2.year = d.year;
         app.call(was ? 'library.bookmark.remove' : 'library.bookmark.add', was ? { item: item } : args2).then(
             () => app.toast(app.t(was ? 'details.bookmarkRemoved' : 'details.bookmarkAdded')),
-            e => { m.bookmarked = was; U.refreshSoon(app, scr); app.toast(kit.errorText(app, e)); });
+            e => { m.bookmarked = was; U.refreshSoon(app, scr); kit.toastError(app, e, 'library.bookmark'); });
     }
 
     function top(ctx, d) {
@@ -148,7 +148,11 @@ function detailsScreen(app, args) {
         out.push(ui.Text({ key: 'det:seasons:title', text: app.t('details.seasons'), style: t.type.secondaryStrong, color: t.colors.text }), chips);
         const list = ui.Column({ key: 'det:eps', gap: t.space(1), align: 'stretch', focusScope: 'det:eps' });
         if (m.eps.status === 'loading') for (let i = 0; i < 4; i++) list.add(ui.Skeleton('det:epsk' + i, kit.mainWidth(ctx) - 2 * t.space(4), t.touch.minTarget, t));
-        else if (m.eps.status === 'error') list.add(kit.choiceRow(ctx, 'det:eps:retry', kit.errorText(app, m.eps.error), app.t('common.retry'), () => loadSeason(0)));
+        else if (m.eps.status === 'error') {
+            list.add(kit.choiceRow(ctx, 'det:eps:retry', kit.errorText(app, m.eps.error), app.t('common.retry'), () => loadSeason(0)));
+            // the error rule: an UNKNOWN error also offers «Сообщить разработчику» (or the dim reason it is not offered)
+            if (!kit.errorInfo(app, m.eps.error).known) list.add(kit.reportControl(ctx, 'det:eps:report', () => kit.errorReport(app, 'details', 'catalog.season', m.eps.error, { title: args.card ? args.card.title : undefined }), null, { width: kit.mainWidth(ctx) - 2 * t.space(4) }));
+        }
         const barW = 240;
         m.eps.list.forEach(ep => {
             const b = ui.Button({ key: 'det:ep' + ep.episode, variant: 'secondary', radius: t.radius.md, justify: 'spaceBetween', padding: [t.space(1), t.space(3)], gap: t.space(3), onPress: () => watch(goesOn(ep.progress), ep) }, t);
@@ -173,7 +177,7 @@ function detailsScreen(app, args) {
         const t = ctx.theme, st = m.d;
         if (!st.data) {
             scr.initialFocus = st.status === 'error' ? 'det:retry' : 'det:watch';
-            if (st.status === 'error') return kit.frame(ctx, kit.sectionOf(ctx, scr), kit.messageBox(ctx, 'det:msg', args.card ? args.card.title : app.t('home.rowError'), kit.errorText(app, st.error), [{ key: 'det:retry', label: app.t('common.retry'), onPress: () => load() }, { key: 'det:back', label: app.t('common.back'), onPress: () => app.host.back('button') }]));
+            if (st.status === 'error') return kit.frame(ctx, kit.sectionOf(ctx, scr), kit.errorBox(ctx, 'det:msg', args.card ? args.card.title : app.t('home.rowError'), st.error, [{ key: 'det:retry', label: app.t('common.retry'), onPress: () => load() }, { key: 'det:back', label: app.t('common.back'), onPress: () => app.host.back('button') }], () => kit.errorReport(app, 'details', 'catalog.details', st.error, { title: args.card ? args.card.title : undefined })));
             return kit.frame(ctx, kit.sectionOf(ctx, scr), kit.messageBox(ctx, 'det:msg', args.card ? args.card.title : app.t('common.loading'), app.t('common.loading'), [{ key: 'det:back', label: app.t('common.back'), onPress: () => app.host.back('button') }]));
         }
         const d = st.data;
@@ -207,8 +211,9 @@ function personScreen(app, args) {
         if (!st.data) {
             const err = st.status === 'error';
             scr.initialFocus = err ? 'person:retry' : null;
-            return kit.frame(ctx, kit.sectionOf(ctx, scr), kit.messageBox(ctx, 'person:msg', args.name || '', err ? kit.errorText(app, st.error) : app.t('common.loading'),
-                [err ? { key: 'person:retry', label: app.t('common.retry'), onPress: load } : null, { key: 'person:back', label: app.t('common.back'), onPress: () => app.host.back('button') }].filter(Boolean)));
+            const btns = [err ? { key: 'person:retry', label: app.t('common.retry'), onPress: load } : null, { key: 'person:back', label: app.t('common.back'), onPress: () => app.host.back('button') }].filter(Boolean);
+            return kit.frame(ctx, kit.sectionOf(ctx, scr), err ? kit.errorBox(ctx, 'person:msg', args.name || '', st.error, btns, () => kit.errorReport(app, 'person', 'catalog.person', st.error, { title: args.name }))
+                : kit.messageBox(ctx, 'person:msg', args.name || '', app.t('common.loading'), btns));
         }
         scr.initialFocus = null;
         const p = st.data, pg = kit.page(ctx, 'person:page', { gap: t.space(2) });

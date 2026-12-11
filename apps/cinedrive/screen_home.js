@@ -145,12 +145,20 @@ function homeScreen(app) {
             const rows = m.rows.filter(r => r.source === 'tmdb').map(r => m.rowState[r.rowId] || { status: 'loading' });
             const loading = m.status !== 'ok' || rows.some(x => x.status === 'loading'), bad = rows.filter(x => x.status === 'error')[0];
             if (!loading && !bad && rows.length) return null;            // titles without a backdrop: the rows have them
-            const why = loading ? '' : kit.errorText(app, bad ? bad.error : { code: 'not_configured', detail: 'tmdb' });
+            const err = bad ? bad.error : { code: 'not_configured', detail: 'tmdb' }, info = loading ? null : kit.errorInfo(app, err);
+            const why = info ? info.text : '';
             const box = ui.Row({ key: 'hero:none', fill: true, align: 'center', justify: 'spaceBetween', gap: t.space(3), padding: [t.space(2), t.space(3)] });
             const text = ui.Column({ key: 'hero:none:text', gap: t.space(1), grow: 1 }).add(ui.Text({ key: 'hero:none:title', text: app.t(loading ? 'home.catalogLoading' : 'home.catalogDown'), style: t.type.section, color: loading ? t.colors.textDim : t.colors.text }));
             if (why) text.add(ui.Text({ key: 'hero:none:why', text: why, style: t.type.body, color: t.colors.warning, maxLines: 2, width: w - 360 }));
             box.add(text);
-            if (!loading) box.add(ui.Button({ key: 'hero:retry', label: app.t('common.retry'), variant: 'secondary', autofocus: true, onPress: () => load() }, t));
+            if (!loading) {
+                const acts = ui.Row({ key: 'hero:acts', gap: t.space(2), align: 'center' });
+                acts.add(ui.Button({ key: 'hero:retry', label: app.t('common.retry'), variant: 'secondary', autofocus: true, onPress: () => load() }, t));
+                // the error rule: an UNKNOWN error also offers «Сообщить разработчику»; when it cannot be offered
+                // (moving, Core down) a dim line says why, never a silent gap
+                if (info && !info.known) acts.add(kit.reportControl(ctx, 'hero:report', () => kit.errorReport(app, 'home', 'catalog.row', err), null, { width: 500 }));
+                box.add(acts);
+            }
             return st.add(box);
         }
         const pw = Math.min(1024, w), ph = Math.max(1, Math.round(h * pw / w));
@@ -207,7 +215,7 @@ function homeScreen(app) {
                 down ? [{ key: 'home:retry', label: app.t('common.retry'), onPress: () => app.core.retry() }] : []));
         }
         if (m.status === 'error' && !m.rows.length) {
-            return kit.frame(ctx, 'home', kit.messageBox(ctx, 'home:msg', app.t('home.noRows'), kit.errorText(app, m.error), [{ key: 'home:retry', label: app.t('common.retry'), onPress: () => load() }]));
+            return kit.frame(ctx, 'home', kit.errorBox(ctx, 'home:msg', app.t('home.noRows'), m.error, [{ key: 'home:retry', label: app.t('common.retry'), onPress: () => load() }], null, { op: 'catalog.home' }));
         }
         const pg = kit.page(ctx, 'home:page', { gap: t.space(2), padding: [t.space(2), t.space(4), t.space(4), t.space(4)] });
         if (dnsOffer()) {

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 'use strict';
-// The film's title and poster for the car's media display (instrument cluster, «Сейчас играет»), experimental and off
-// by default (setting `player.carInfo`, docs/PLAYER.md §4.3 "Car media display"). BMW's MediaPlayer is given only a file
-// (playFile has no title argument), so the title goes into the file: an ID3v2.3 tag that the player puts in front of
-// every ADTS file it cuts (session.open `audioTag`). The player adds a TPE1 frame of its own, "<start> / <length>" of
-// the film, because the car's own time and length are those of the cut file, not of the film.
+// The film's title and poster for the car's media display (instrument cluster, «Сейчас играет»), always on since 0.1.7
+// (the 0.1.6 setting `player.carInfo` is a legacy key Core ignores; docs/PLAYER.md §4.3 "Car media display"). BMW's
+// MediaPlayer is given only a file (playFile has no title argument), so the title goes into the file: an ID3v2.3 tag
+// that the player puts in front of every ADTS file it cuts (session.open `audioTag`). The player adds a TPE1 frame of
+// its own, "<start> / <length>" of the film, because the car's own time and length are those of the cut file, not of
+// the film.
 //
 //   const t = createCarMediaTag({ http, log });                       // http: Core's TMDB image transport
 //   const b64 = await t.tag({ title, item, posterPath }, { signal }); // base64 of the tag, or null (never throws)

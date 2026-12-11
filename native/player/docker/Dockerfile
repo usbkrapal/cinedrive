@@ -12,6 +12,8 @@
 # container and to decode reference frames for the pixel checks. It is never shipped. Its encoders
 # (AC-3, E-AC-3, DTS, TrueHD, MP3, Opus, ...) make the audio fixtures of the transcode tests: test
 # image only, the release FFmpeg has the AAC encoder and nothing else (release/ffmpeg_configure.sh).
+# libasound2 (alsa-lib, runtime only, no headers): the player's dlopen ABI test against the real library with a
+# `type file` device (integration.py writes its asound.conf); the player never links it.
 #
 #   docker build --platform linux/amd64 -t cinedrive-player-dev native/player/docker
 FROM debian:bookworm
@@ -21,7 +23,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       build-essential cmake pkg-config \
       libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
-      ffmpeg python3 procps ca-certificates \
+      ffmpeg python3 procps ca-certificates libasound2 \
  && rm -rf /var/lib/apt/lists/*
 
 # Record exact versions in the image for the build log (docs/PLAYER.md asks for them in reports).

@@ -64,7 +64,7 @@ describe('e2e: MOCK TorrServer streams a file with HTTP Range', () => {
 });
 
 describe('e2e: the whole desk run with the FAKE player (tests/e2e/run.js)', () => {
-    it('wizard -> home -> search -> details -> sources -> play -> pause -> progress -> Core restart -> continue -> series -> settings: every step ok', function () {
+    it('wizard -> home -> search -> details -> sources -> play (PCM sound, card) -> pause -> a call -> progress -> Core restart -> continue -> series -> PCM device failures -> settings: every step ok', function () {
         if (!hasOpenssl()) return this.skip('openssl not available (TMDB mock certificate)');
         this.timeout && this.timeout(120000);
         const dir = tmp.mkdtemp('cd-e2e-run-');
@@ -78,7 +78,7 @@ describe('e2e: the whole desk run with the FAKE player (tests/e2e/run.js)', () =
             const bad = rep.steps.filter(s => !s.ok).map(s => s.step + ': ' + s.error);
             assert.deepStrictEqual(bad, []);
             assert.strictEqual(rep.player, 'fake');
-            assert.ok(rep.passed >= 19, 'steps ' + rep.passed);
+            assert.ok(rep.passed >= 24, 'steps ' + rep.passed);
             assert.strictEqual(r.status, 0);
         } finally { tmp.rmrf(dir); }
     });

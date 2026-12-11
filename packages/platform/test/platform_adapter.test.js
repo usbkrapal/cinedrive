@@ -38,6 +38,16 @@ describe('platform adapter: selection', () => {
         assert.strictEqual(emu.createMediaAudio().constructor.name, 'EmuMediaAudio');
         emu.stop();
     });
+    it('0.1.7: mgu builds the PCM route on the kit signals, emu the emulated one; createMediaAudio stays (unused by the app)', () => {
+        const R = require('../pcm_route_mgu');
+        assert.ok(createPlatform({ env: {}, signals: null }).createPcmRoute() instanceof R.MguPcmRoute);
+        const emu = createPlatform({ env: { CINEDRIVE_PLATFORM: 'emu', CINEDRIVE_MEDIA_DIR: '/tmp/cd-fake-media' }, signals: null });
+        const r = emu.createPcmRoute();
+        assert.strictEqual(r.constructor.name, 'EmuPcmRoute');
+        assert.strictEqual(r.mediaDir, '/tmp/cd-fake-media/');
+        assert.strictEqual(typeof emu.createMediaAudio, 'function');
+        emu.stop();
+    });
     it('vehicleAllowsVideoInMotion: unknown; emu override only on emu', () => {
         assert.strictEqual(createPlatform({ env: { CINEDRIVE_EMU_VIM: 'false' } }).vehicleAllowsVideoInMotion(), 'unknown');
         const emu = createPlatform({ env: { CINEDRIVE_PLATFORM: 'emu', CINEDRIVE_EMU_VIM: 'false' } });
@@ -143,5 +153,12 @@ describe('platform adapter: app.json declares what the platform uses', () => {
         ['playFile', 'sendButtonEvent', 'setTime'].forEach(m => assert.ok(mp._methods.indexOf(m) >= 0, m));
         assert.ok(/r/.test(mp.currentItemTime) && /s/.test(mp.currentItemTime));
         assert.ok(typeof am._optional === 'string' && typeof mp._optional === 'string');
+    });
+    it('0.1.7: RoutingControlObserver with the method the PCM route calls (CarLifeMedia), _optional', () => {
+        const rt = sig[require('../pcm_route_mgu').ROUTING_IFACE];
+        assert.ok(rt, 'RoutingControlObserver missing');
+        assert.strictEqual(rt._instances, '1');
+        assert.deepStrictEqual(rt._methods, ['hookSourceAvailablityStatusChange']);
+        assert.ok(/CarLifeMedia/.test(rt._optional));
     });
 });

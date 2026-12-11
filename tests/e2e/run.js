@@ -3,8 +3,10 @@
 'use strict';
 // Desk end-to-end run (tests/e2e/README.md). LAPTOP / DOCKER ONLY: says nothing about the car.
 //
-//   node tests/e2e/run.js --media FILE [--player-bin PATH] [--cert-dir DIR] [--frames-dir DIR] [--report FILE] [--keep]
+//   node tests/e2e/run.js --media FILE [--player-bin PATH [--fake-asound LIB]] [--cert-dir DIR] [--frames-dir DIR] [--report FILE] [--keep]
 //     --frames-dir: PNGs of the player's newest MGVF frame at the play and resume steps (REAL player only)
+//     --fake-asound: the test-only FAKE libasound.so.2 for the REAL player (--pcm-test --pcm-lib); the run then also checks
+//       the samples the FAKE device consumed (rate, xruns, the 440 Hz tone's level, +10 s) and drives its open faults
 //   sh tests/e2e/run_docker.sh          (REAL player release binary, everything in ubuntu:18.04)
 //
 // Starts the FAKE outside world (tests/e2e/fake_e2e_servers.js: MOCK TMDB over HTTPS, Jackett, JacRed,
@@ -13,7 +15,10 @@
 // UI app (apps/cinedrive/cinedrive_app.js) headless on a FAKE renderer link with a FAKE park gate:
 // first-run wizard (typed on the on-screen keyboard; the TMDB key is the build's own, here the FIXTURE key
 // passed to Core as CINEDRIVE_TMDB_KEY, ADR-0026) -> home -> search -> details -> sources -> play ->
-// pause -> progress saved -> Core restart -> «Продолжить» -> series -> settings (driving mode).
+// pause -> a call -> progress saved -> Core restart -> «Продолжить» -> series -> PCM device failures -> settings (driving mode).
+// Film sound (0.1.7, ADR-0004 rev 5): the REAL PCM bridge and route on the EMULATED AudioManager + MediaPlayer
+// (pcm_route_emu.js), the player's PCM simulated (FAKE player) or written into fake_asound (REAL player, when its
+// hello has pcm_out). Nothing is audible; nothing here says anything about a car's sound.
 // Every step asserts on the app's screens, the op stream, Core answers and the player's state; the
 // report lists each step with ok/FAIL and its evidence. Exit code 0 only when every step passed.
 //
@@ -25,7 +30,8 @@ const app = require('../../apps/cinedrive/cinedrive_app');
 const { FakeLink, fakeClock } = require('../../packages/ui/test/fake_link');
 const { connectCore } = require('../../packages/core_api/core_client');
 const driveLock = require('../../packages/platform/drive_lock');
-const { createEmuMediaAudio } = require('../../packages/platform/media_audio_emu');
+const { createEmuPcmRoute } = require('../../packages/platform/pcm_route_emu');
+const P = require('../../packages/player_client/player_schemas');
 const mgvf = require('../../dev/mgvf/mgvf');
 const yuv = require('../../dev/mgvf/yuv');
 const { encodePng } = require('../../packages/ui/png_codec');
@@ -34,7 +40,7 @@ const { startStack } = require('./e2e_stack');
 const tmp = require('../../test/lib/tmp');
 
 function parseArgs(argv) {
-    const o = { media: '', playerBin: '', report: '', keep: false, nodeBin: '', certDir: '', framesDir: '' };
+    const o = { media: '', playerBin: '', report: '', keep: false, nodeBin: '', certDir: '', framesDir: '', fakeAsound: '' };
     for (let i = 0; i < argv.length; i++) {
         const a = argv[i];
         if (a === '--media') o.media = path.resolve(argv[++i]);
@@ -43,10 +49,12 @@ function parseArgs(argv) {
         else if (a === '--node-bin') o.nodeBin = path.resolve(argv[++i]);
         else if (a === '--cert-dir') o.certDir = path.resolve(argv[++i]);
         else if (a === '--frames-dir') o.framesDir = path.resolve(argv[++i]);
+        else if (a === '--fake-asound') o.fakeAsound = path.resolve(argv[++i]);
         else if (a === '--keep') o.keep = true;
-        else throw new Error('unknown option ' + a + '\nusage: node tests/e2e/run.js --media FILE [--player-bin PATH] [--node-bin PATH] [--cert-dir DIR] [--frames-dir DIR] [--report FILE] [--keep]');
+        else throw new Error('unknown option ' + a + '\nusage: node tests/e2e/run.js --media FILE [--player-bin PATH [--fake-asound LIB]] [--node-bin PATH] [--cert-dir DIR] [--frames-dir DIR] [--report FILE] [--keep]');
     }
     if (!o.media || !fs.existsSync(o.media)) throw new Error('--media FILE is required (sh tests/e2e/gen_media.sh OUTDIR)');
+    if (o.fakeAsound && !o.playerBin) throw new Error('--fake-asound needs --player-bin');
     return o;
 }
 
@@ -78,8 +86,9 @@ function startUi(env, gate, mediaDir) {
     const sendFrame = link.sendFrame.bind(link);
     link.sendFrame = function (w) { link.sent = link.sent.filter(m => m.type !== 'frame'); return sendFrame(w); };
     const platform = { name: 'e2e', createDriveLock: lo => driveLock.create(lo) };
-    // the real player makes sound files: the real adapter plays them on the EMULATED MediaPlayer (real timers)
-    if (mediaDir) platform.createMediaAudio = () => createEmuMediaAudio({ mediaDir: mediaDir });
+    // the player's PCM goes through the real route on the EMULATED AudioManager; the card from the player's media
+    // folder plays on the EMULATED MediaPlayer (real timers)
+    if (mediaDir) platform.createPcmRoute = () => createEmuPcmRoute({ mediaDir: mediaDir });
     const r = app.start(kitCtx(warns), {}, { link: link, timers: clk.timers, now: clk.now, env: env, gate: gate, platform: platform });
     link.becomeReady();
     // count Core calls by name and their error codes (evidence for the report)
@@ -177,6 +186,25 @@ function frameInfo(file, png) {
     } finally { fs.closeSync(fd); }
 }
 
+/** What the FAKE device consumed (FAKE_ASOUND_OUT: S16LE stereo, appended): its size in frames, and the RMS of the
+ *  frames [from, to) with the share of 20 ms blocks that are near silence (RMS < 200). */
+function rawFrames(file) { try { return Math.floor(fs.statSync(file).size / 4); } catch (e) { return 0; } }
+function rawLevel(file, from, to) {
+    const n = Math.max(0, to - from);
+    const b = Buffer.alloc(n * 4);
+    const fd = fs.openSync(file, 'r');
+    try { fs.readSync(fd, b, 0, b.length, from * 4); } finally { fs.closeSync(fd); }
+    let sum = 0, bsum = 0, blocks = 0, quiet = 0;
+    const quietAt = [];
+    for (let i = 0; i < n; i++) {
+        const l = b.readInt16LE(i * 4), r = b.readInt16LE(i * 4 + 2), q = (l * l + r * r) / 2;
+        sum += q; bsum += q;
+        if ((i + 1) % 960 === 0) { if (Math.sqrt(bsum / 960) < 200) { quiet++; quietAt.push(blocks); } blocks++; bsum = 0; }
+    }
+    // quietAt: the indexes of the near-silent 20 ms blocks (block k covers frames from + 960k .. from + 960(k+1))
+    return { frames: n, rms: Math.round(Math.sqrt(sum / Math.max(1, n))), blocks: blocks, quietBlocks: quiet, quietAt: quietAt };
+}
+
 async function main() {
     const o = parseArgs(process.argv.slice(2));
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cd-e2e-'));
@@ -194,15 +222,57 @@ async function main() {
             console.log('FAIL ' + name + '  ' + (e && e.message || e));
         }
     };
+    // the FAKE player: one AAC track (sound to switch on), its card in the run's media folder, failures by a file
+    const pcmFail = path.join(dir, 'pcm_fail.txt');
+    if (!o.playerBin) Object.assign(process.env, { CINEDRIVE_FAKE_AUDIO: 'one', CINEDRIVE_MEDIA_DIR: path.join(dir, 'media'), CINEDRIVE_FAKE_PCM_FAIL_FILE: pcmFail });
     try {
         servers = await startServers({ dir: dir, mediaFile: o.media, certDir: o.certDir || undefined });
-        stack = await startStack({ dir: dir, certFile: servers.certFile, tmdbOrigin: servers.tmdbOrigin, tmdbKey: KEYS.tmdb, playerBin: o.playerBin || undefined, nodeBin: o.nodeBin || undefined });
-        console.log('# player: ' + stack.kind + (o.playerBin ? ' (' + o.playerBin + ')' : ' (dev/fake_player.js)') + ', core: services/cinedrive-core/main.js, node ' + process.version);
+        stack = await startStack({ dir: dir, certFile: servers.certFile, tmdbOrigin: servers.tmdbOrigin, tmdbKey: KEYS.tmdb, playerBin: o.playerBin || undefined, nodeBin: o.nodeBin || undefined, fakeAsound: o.fakeAsound || undefined });
+        console.log('# player: ' + stack.kind + (o.playerBin ? ' (' + o.playerBin + ')' : ' (dev/fake_player.js)') + (stack.fakeAsound ? ', PCM into the FAKE libasound ' + o.fakeAsound : '') + ', core: services/cinedrive-core/main.js, node ' + process.version);
         const M = servers.mocks;
         admin = await connectCore({ path: stack.paths.core, version: 'e2e' });
 
         const gate = fakeGate();
-        u = startUi(stack.env, gate, stack.kind === 'real' ? stack.paths.media : null);
+        u = startUi(stack.env, gate, stack.paths.media);
+        /** The film's sound: the player writes PCM, the route of our device is connected (FAKE player or a 0.1.7 one). */
+        const pcmPlayer = async () => P.hasCap((await u.a.player.ensure()).hello, 'pcm_out');
+        const car = () => u.a.pcmRoute.emu;
+        const routes = () => car().mineNow().map(c => c.sourceID + '->' + c.sinkID + (c.connectionState && c.connectionState !== 'CS_CONNECTED' ? ' ' + c.connectionState : ''));
+        const pcmStatus = async () => (await (await u.a.player.ensure()).status()).pcm || null;
+        /** Device open faults: the FAKE player's --pcm-fail file, or the FAKE libasound's knob file (REAL player);
+         *  `fake` uses the FAKE player's codes (media_sink=device_open:-2,...), `knobs` the FAKE libasound's lines. */
+        const setFaults = (fake, knobs) => {
+            if (stack.fakeAsound) fs.writeFileSync(stack.paths.asoundKnobs, knobs ? knobs + '\n' : '');
+            else if (fake) fs.writeFileSync(pcmFail, fake + '\n');
+            else { try { fs.unlinkSync(pcmFail); } catch (e) { /* none */ } }
+        };
+        const raw = () => stack.paths.asoundOut;
+        /** REAL player into the FAKE device, steady play: written frames grow at 48000/s ±5 %, no xrun, the audio-master
+         *  clock, the tone's level in what the device consumed. */
+        const pcmSteady = async (what) => {
+            const s0 = await pcmStatus(), t0 = Date.now(), r0 = rawFrames(raw());
+            await wait(4000);
+            const s1 = await pcmStatus(), t1 = Date.now(), r1 = rawFrames(raw());
+            const rate = (s1.writtenFrames - s0.writtenFrames) * 1000 / (t1 - t0);
+            assert.ok(Math.abs(rate - 48000) <= 2400, what + ': written ' + Math.round(rate) + ' frames/s (48000 ±5 %)');
+            assert.strictEqual(s1.xruns - s0.xruns, 0, what + ': no xrun in steady play ' + JSON.stringify([s0.xruns, s1.xruns]));
+            assert.strictEqual(s1.clock, 'pcm', what + ': the clock follows the device');
+            const lv = rawLevel(raw(), r0, r1);
+            assert.ok(lv.frames >= 48000 * 3, what + ': the device consumed ' + lv.frames + ' frames in 4 s');
+            assert.ok(lv.rms >= 1000, what + ': the 440 Hz tone is in the consumed samples, RMS ' + lv.rms);
+            return { rate: Math.round(rate), xruns: s1.xruns, clock: s1.clock, state: s1.state, route: s1.route, device: s1.device, delayMs: s1.delayMs, rms: lv.rms, quietBlocks: lv.quietBlocks + '/' + lv.blocks, lock: s1.lock };
+        };
+        const soundUp = async (what, dev) => {
+            await u.until(() => u.a.soundStats && u.a.soundStats.snapshot().state === 'playing', 15000, what + ': sound playing');
+            const sn = u.a.soundStats.snapshot();
+            assert.strictEqual(sn.dev, dev, what + ': device');
+            assert.deepStrictEqual(routes(), [dev === 'carlife' ? '287->1024' : '901->1024'], what + ': CS_CONNECTED');
+            const a = await pcmStatus();
+            await wait(600);
+            const b = await pcmStatus();
+            assert.ok(a && b && b.writtenFrames > a.writtenFrames && b.route === dev, what + ': the player writes ' + JSON.stringify(b));
+            return { dev: sn.dev, routes: routes(), written: b.writtenFrames, lock: b.lock && b.lock.state };
+        };
 
         await step('first run: the wizard opens (nothing configured)', async () => {
             await u.until(() => u.top() && u.top().id === 'wizard', 10000, 'wizard');
@@ -312,15 +382,66 @@ async function main() {
                 assert.strictEqual(fi.status, 'frame', 'MGVF frame from the real player');
                 assert.ok(fi.meanY > 16, 'not a black picture');
                 ev.mgvf = fi;
-                // sound: a finished file on the EMULATED MediaPlayer, together with the picture
-                await u.until(() => u.a.soundStats.snapshot().state === 'playing', 10000, 'sound playing');
-                await wait(1500);
-                const st = await (await u.a.player.ensure()).status(), car = u.a.mediaAudio.emu, h = car.heard(), f = car.car.opened[car.car.opened.length - 1];
-                assert.ok(h && f.size === fs.statSync(f.path).size, 'the opened sound file is finished');
-                ev.sound = { opens: car.car.opened.length, lenMs: Math.round(f.lenMs), clock: st.clock, lines: u.a.soundStats.summaryLines() };
-                assert.ok(u.a.soundStats.snapshot().stats.clock.ok > 0, 'the player takes the clock: ' + JSON.stringify(ev.sound));
+            }
+            if (await pcmPlayer()) {
+                // sound (0.1.7): one PCM stream on media_sink, the silent card on the EMULATED MediaPlayer
+                ev.sound = await soundUp('play', 'media_sink');
+                await u.until(() => car().car.opened.some(f => /\/card-\d+\.aac$/.test(f.path)), 15000, 'the card opened on the MediaPlayer');
+                const f = car().car.opened.filter(x => /\/card-\d+\.aac$/.test(x.path)).pop();
+                await u.until(() => u.a.soundStats.snapshot().card === 'shown', 8000, 'card shown');
+                assert.ok(f.lenMs >= 60000 && f.size === fs.statSync(f.path).size, 'a finished card of a minute or more: ' + JSON.stringify(f));
+                ev.sound.card = { file: path.basename(f.path), lenMs: Math.round(f.lenMs) };
+                ev.sound.lines = u.a.soundStats.summaryLines();
+                assert.ok(/^pcm: dev=media_sink state=playing tries=media_sink:ok /.test(ev.sound.lines[0]), ev.sound.lines[0]);
+                if (stack.fakeAsound) ev.sound.device = await pcmSteady('play');
             }
             return ev;
+        });
+        await step('sound (REAL player, FAKE device): +10 s lands near the target; position and sound go on without a gap', async () => {
+            if (!stack.fakeAsound) return { skipped: 'needs the REAL player with --fake-asound' };
+            const before = pl.model.posMs, s0 = await pcmStatus();
+            // what the device consumed is measured from the press on: the seek's own flush, then everything after it
+            const rPress = rawFrames(raw());
+            u.press('pl:fwd');
+            await u.until(() => pl.model.state === 'Playing' && pl.model.posMs >= before + 8000, 15000, 'Playing after +10 s');
+            const landed = pl.model.posMs, rLand = rawFrames(raw()), tLand = Date.now();
+            assert.ok(landed <= before + 13000, '+10 s from ' + before + ' landed at ' + landed);
+            await u.until(() => u.a.soundStats.snapshot().state === 'playing', 8000, 'sound playing after +10 s');
+            // position: monotonic, about real time, for 3 s; the heard position against the clock the picture follows
+            // (status.pcm.driftMs = heard - clock) on every second sample
+            const pts = [], drift = [];
+            for (let i = 0; i < 12; i++) {
+                await wait(250); await u.settle(1); pts.push([Date.now(), pl.model.posMs]);
+                if (i % 2 === 1) { const sp = await pcmStatus(); drift.push(sp ? sp.driftMs : null); }
+            }
+            for (let i = 1; i < pts.length; i++) assert.ok(pts[i][1] >= pts[i - 1][1], 'position never goes back: ' + JSON.stringify(pts.map(x => x[1])));
+            const adv = pts[pts.length - 1][1] - pts[0][1], real = pts[pts.length - 1][0] - pts[0][0];
+            assert.ok(Math.abs(adv - real) <= 400, 'position advanced ' + adv + ' ms in ' + real + ' ms');
+            assert.ok(drift.every(d => typeof d === 'number' && Math.abs(d) <= 150), 'heard sound within 150 ms of the picture clock after +10 s: driftMs ' + JSON.stringify(drift));
+            // sound from the press on: the device was fed at real time since the landing (silence or nothing would not
+            // pass), a short gap for the seek's flush up to 1 s after the landing (at most 25 blocks = 500 ms), and
+            // after that the tone in every 20 ms block
+            const rEnd = rawFrames(raw()), tEnd = Date.now();
+            const fed = (rEnd - rLand) * 1000 / Math.max(1, tEnd - tLand);
+            assert.ok(fed >= 48000 * 0.9, 'the device consumed ' + Math.round(fed) + ' frames/s from the landing on (' + (rEnd - rLand) + ' in ' + (tEnd - tLand) + ' ms)');
+            const sk = rawLevel(raw(), rPress, rEnd);
+            const settleBlock = Math.ceil((rLand - rPress + 48000) / 960);
+            const early = sk.quietAt.filter(k => k < settleBlock), late = sk.quietAt.filter(k => k >= settleBlock);
+            assert.ok(early.length <= 25, 'the seek gap is at most 500 ms: ' + early.length + ' near-silent 20 ms blocks up to 1 s after the landing');
+            assert.strictEqual(late.length, 0, 'no near-silent 20 ms block from 1 s after the landing on: ' + late.length + ' of ' + (sk.blocks - settleBlock) + ' (blocks ' + JSON.stringify(late.slice(0, 20)) + ')');
+            const seek = { framesFromPress: sk.frames, landAfterFrames: rLand - rPress, fedPerS: Math.round(fed), quietUpTo1sAfterLanding: early.length + '/' + Math.min(sk.blocks, settleBlock),
+                quietAfter: late.length + '/' + Math.max(0, sk.blocks - settleBlock), rms: sk.rms, driftMs: drift };
+            // then steady play as in step 9 over the next 4 s
+            const st = await pcmSteady('+10 s');
+            assert.ok(st.quietBlocks.split('/')[0] <= 2, 'no gap in the sound after +10 s: quiet blocks ' + st.quietBlocks);
+            const s1 = await pcmStatus();
+            assert.strictEqual(s1.opens, s0.opens, 'the device stayed open through the seek: opens ' + s0.opens + ' -> ' + s1.opens);
+            // back by 10 s: the later steps need the 60 s clip's time (+30 s must stay short of its end)
+            const at = pl.model.posMs;
+            u.press('pl:rew');
+            await u.until(() => pl.model.state === 'Playing' && pl.model.posMs < at - 5000, 15000, 'Playing after -10 s');
+            await u.until(() => u.a.soundStats.snapshot().state === 'playing', 8000, 'sound playing after -10 s');
+            return { before: before, landed: landed, advanced: adv, inMs: real, seek: seek, device: st, opens: s1.opens, back: pl.model.posMs };
         });
         let pausedAt = 0;
         await step('pause: «Пауза» on the OSD pauses the player; position stops', async () => {
@@ -329,8 +450,42 @@ async function main() {
             pausedAt = pl.model.posMs;
             await wait(1200); await u.settle();
             assert.ok(Math.abs(pl.model.posMs - pausedAt) < 300, 'position held: ' + pausedAt + ' -> ' + pl.model.posMs);
-            if (u.a.mediaAudio) assert.strictEqual(u.a.mediaAudio.emu.heard(), null, 'no sound while paused');
-            return { state: pl.model.state, posMs: pl.model.posMs };
+            const ev = { state: pl.model.state, posMs: pl.model.posMs };
+            if (await pcmPlayer()) {
+                // the player drops and keeps the device: nothing written; the route and the card stay
+                const a = await pcmStatus();
+                await wait(800);
+                const b = await pcmStatus();
+                assert.ok(b && b.on === true && b.writtenFrames === a.writtenFrames, 'nothing written while paused: ' + JSON.stringify([a && a.writtenFrames, b]));
+                assert.deepStrictEqual(routes(), ['901->1024'], 'the route stays');
+                assert.ok(car().heard() && /card-/.test(car().heard().path), 'the card stays');
+                ev.pcm = { state: b.state, written: b.writtenFrames };
+            }
+            return ev;
+        });
+        await step('a call (the car holds the sound): audioOut off at once, the film pauses with the toast; «Пуск» after it plays with sound', async () => {
+            if (!(await pcmPlayer())) return { skipped: 'player without pcm_out' };
+            u.press('pl:toggle');
+            await u.until(() => pl.model.state === 'Playing', 8000, 'Playing again');
+            await soundUp('before the call', 'media_sink');
+            const t0 = Date.now();
+            u.a.pcmRoute.emu.takeRoute('car_holds_sound', true);
+            let offMs = null;
+            await u.until(() => { if (offMs === null && u.a.soundStats.snapshot().on === false) offMs = Date.now() - t0; return pl.model.state === 'Paused'; }, 8000, 'paused by the call');
+            const st = await pcmStatus();
+            assert.ok(offMs !== null && offMs < 1500, 'audioOut off within the route watch: ' + offMs + ' ms');
+            assert.ok(!st || st.on === false, 'the device is off: ' + JSON.stringify(st));
+            assert.strictEqual(u.host._toast && u.host._toast.text, 'Пауза', 'the toast');
+            assert.strictEqual(pl.model.routePaused, true);
+            u.a.pcmRoute.emu.giveBack();
+            await wait(1500); await u.settle();
+            assert.strictEqual(pl.model.state, 'Paused', 'nothing comes back by itself after the call');
+            u.press('pl:toggle');
+            await u.until(() => pl.model.state === 'Playing', 8000, 'Playing after «Пуск»');
+            const s2 = await soundUp('after the call', 'media_sink');
+            u.press('pl:toggle');
+            await u.until(() => pl.model.state === 'Paused', 8000, 'Paused');
+            return { offMs: offMs, toast: 'Пауза', after: s2 };
         });
         await step('park gate: resume, then the car «moves» in mode «Пауза»: op 19 gone, paused, message', async () => {
             u.press('pl:toggle');
@@ -356,7 +511,12 @@ async function main() {
             assert.strictEqual(r.found, true, 'progress found');
             assert.ok(r.posMs > 1000, 'posMs ' + r.posMs);
             savedPos = r.posMs;
-            return { posMs: r.posMs, durationMs: r.durationMs, top: u.top().id };
+            const ev = { posMs: r.posMs, durationMs: r.durationMs, top: u.top().id };
+            if (await pcmPlayer()) {
+                await u.until(() => routes().length === 0, 8000, 'the route is gone after leaving the player');
+                ev.routes = routes();
+            }
+            return ev;
         });
         await step('durability: Core restarted (SIGTERM, new process): «Продолжить» row and button still there', async () => {
             const code = await stack.stopCore();
@@ -446,6 +606,63 @@ async function main() {
                 ev.status = { version: st.version, decoder: st.decoder, flags: st.flags, degradedReason: st.degradedReason, hw: st.hw };
             }
             return ev;
+        });
+        /** S01E01 from the details through the sources; resolves with the player screen once it plays. */
+        const playEpisode = async () => {
+            while (u.host.nav.depth > 1) u.host.nav.pop();
+            u.a.open('details', { tmdbType: 'tv', tmdbId: 800001 });
+            await u.until(() => u.find('det:ep1'), 15000, 'episodes');
+            u.press('det:ep1');
+            await u.until(() => ['player', 'sources', 'files'].indexOf(u.top().id) >= 0, 20000, 'sources/player');
+            if (u.top().id !== 'player') { await u.until(() => u.top().id !== 'sources' || u.keys(/^src:\d+$/).length > 0 || u.find('src:consent'), 20000, 'sources'); await playFromSources(u); }
+            const p = u.top();
+            await u.until(() => p.model.state === 'Playing', 30000, 'Playing');
+            return p;
+        };
+        const statusText = () => { const n = u.find('pl:status'); return n && n.props.visible !== false ? String(n.props.text || '').trim() : ''; };
+        await step('sound: media_sink refused (device_open -2): carlife plays, 287 marked available, restored on leave', async () => {
+            if (stack.kind === 'real' && !stack.fakeAsound) return { skipped: 'REAL player without --fake-asound' };
+            setFaults('media_sink=device_open:-2', 'FAKE_ASOUND_OPEN_MEDIASINK=fail:-2');
+            const p = await playEpisode();
+            const ev = await soundUp('carlife', 'carlife');
+            assert.deepStrictEqual(car().car.hooks.map(h => h.availability), ['A_AVAILABLE'], 'the spoof');
+            const lines = u.a.soundStats.summaryLines();
+            assert.ok(lines.indexOf('pcm try: media_sink device_open/-2') >= 0 && lines.indexOf('carlife spoof=on') >= 0, lines.join(' | '));
+            assert.strictEqual(statusText(), '', 'no notice: the film has sound');
+            assert.strictEqual(p.model.state, 'Playing');
+            if (stack.fakeAsound) {
+                const st = await pcmStatus();
+                assert.ok(st && /CarLifeMedia/.test(st.device) && st.lock && ['made', 'ok'].indexOf(st.lock.state) >= 0, 'the carlife device and its lock: ' + JSON.stringify(st));
+                ev.device = await pcmSteady('carlife');
+            }
+            u.host.back('e2e'); await u.settle(4);
+            await u.until(() => routes().length === 0 && car().car.hooks.length === 2, 8000, 'released and restored');
+            assert.deepStrictEqual(car().car.hooks.map(h => h.availability), ['A_AVAILABLE', 'A_UNAVAILABLE']);
+            setFaults('', '');
+            return Object.assign(ev, { hooks: car().car.hooks.map(h => h.availability), lines: lines });
+        });
+        await step('sound: both devices fail: the notice names the reason, the film plays; «Сообщить разработчику» only for an unknown code', async () => {
+            if (stack.kind === 'real' && !stack.fakeAsound) return { skipped: 'REAL player without --fake-asound' };
+            const out = {};
+            // [FAKE player faults, FAKE libasound knobs (null: a reason the real player never gives), notice, report button]
+            const cases = [['media_sink=device_open:-2,carlife=device_open:-2', 'FAKE_ASOUND_OPEN_MEDIASINK=fail:-2\nFAKE_ASOUND_OPEN_CARLIFE=fail:-2', 'Нет звука: звуковой выход не найден', false],
+                ['weird_fake_reason', null, 'Нет звука: ошибка weird_fake_reason', true]].filter(k => !stack.fakeAsound || k[1] !== null);
+            try {
+                for (const c of cases) {
+                    const k = [c[0], c[2], c[3]];
+                    setFaults(c[0], c[1]);
+                    const p = await playEpisode();
+                    await u.until(() => statusText() === k[1] || (p.osd.hidden() && u.a.soundStats.snapshot().state === 'failed'), 20000, 'the notice ' + k[1]);
+                    p.osd.show(); await u.settle();
+                    assert.strictEqual(statusText(), k[1]);
+                    assert.strictEqual(p.model.state, 'Playing', 'the film goes on');
+                    assert.strictEqual(!!u.find('pl:soundReport'), k[2], 'the report button only for an unknown code');
+                    assert.deepStrictEqual(routes(), [], 'no route kept');
+                    out[k[2] ? 'unknown' : 'known'] = { text: statusText(), report: !!u.find('pl:soundReport'), lines: u.a.soundStats.summaryLines() };
+                    u.host.back('e2e'); await u.settle(4);
+                }
+            } finally { setFaults('', ''); }
+            return out;
         });
         await step('settings: driving mode «Только звук» saved; mode 3 needs the consent page', async () => {
             while (u.host.nav.depth > 1) u.host.nav.pop();

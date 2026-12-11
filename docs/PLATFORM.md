@@ -130,6 +130,32 @@ Lock rules (clean-room re-implementation of RideTube's documented behaviour; no 
 
 ## 5. Car audio (ADR-0004)
 
+### 5.0 PCM route (0.1.7, ADR-0004 revision 5): `createPcmRoute()`
+
+`platform.createPcmRoute()` gives `pcm_route_mgu.js` on the car and `pcm_route_emu.js` in the emulator (the same
+route over the EMULATED AudioManager and MediaPlayer of `emu_media_player.js`: our source 901 and CarLifeMedia 287,
+sink 1024, CarLife availability, calls; test knobs `simulateRouteLost`, `simulateSuspend`, `failConnect`). The samples
+never pass the adapter: the player writes them into SmartX. The route only connects the AudioManager side of one
+device and plays the silent card:
+
+- `connect('media_sink' | 'carlife')`: our `OAPGenericMedia` source → MediaSink_Front, or source 287 `CarLifeMedia`
+  (name checked) → sink 1024 with the availability «spoof» (287 marked `A_AVAILABLE`, restored when no 287 connection
+  is left). Takeover of our own stale connections, retries 500/1000/2000 ms, `CS_CONNECTED` within 8 s; a
+  `CS_SUSPENDED` held 750 ms → `car_holds_sound`. Rejects only with `err.code` (`audio_unavailable no_source no_sink
+  takeover_refused availability_refused connect_refused connect_timeout aborted car_holds_sound`).
+- Watch every 250 ms while the sound is on (else 1 s): `routeState {state: suspended | gone | connected | am_restart}`
+  at once on each change, `routeLost {reason}` (held 750 ms, gone, AudioManager restart); any loss starts `release()`.
+- `card.play(path)` / `card.stop()` (`media_sink` only): `playFile` of the player's silent `card-<n>.aac`, `shown` when
+  its time advances within 3.5 s; no `setTime`, no mirroring of the film's play/pause.
+- `release()` never rejects; `shutdown()` sends PAUSE, disconnect and the CarLife restore back to back in one tick.
+- The app's `cinedrive_app.js` keys its SIGTERM delay (150 ms) and MainApp `shutdown` on `app.pcmRoute`.
+
+`pcm_bridge.js` joins it to the player client: PLAYER_CLIENT §2.3. **Unverified on car: all of it.**
+
+### 5.1 MediaPlayer cuts (0.1.4-0.1.6; kept, unused since 0.1.7): `createMediaAudio()`
+
+`createMediaAudio` stays in the adapter and keeps its tests; the 0.1.7 app no longer calls it.
+
 Interfaces (VERIFIED as names/shapes used by media-client and RideTube on cars, PLAYER_RESEARCH §2.1-2.2;
 **U-A1: not verified from our app uid on 23w24**):
 - AudioManager `org.genivi.am.commandinterface.CommandControl` instance `1`: `getListMainSources`,
@@ -157,7 +183,7 @@ Interfaces (VERIFIED as names/shapes used by media-client and RideTube on cars, 
   ours; a MediaPlayer restart drops the proxy.
 - Errors reject with `audio_*` codes; nothing throws into the UI loop; logs carry the file basename only.
 
-`media_audio_bridge.js` joins it to the player client: PLAYER_CLIENT §2.3, ADR-0004 revision 2.
+`media_audio_bridge.js` joins it to the player client: PLAYER_CLIENT §2.4, ADR-0004 revision 2 (kept, unused since 0.1.7; the PCM bridge is PLAYER_CLIENT §2.3).
 
 **Unverified on car:** U-A1 (names/permissions from a non-root app on 23w24), U-A2 (tick cadence,
 latency: the A/V offset setting covers it), U-A3 (codecs), that a new

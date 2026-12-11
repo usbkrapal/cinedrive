@@ -12,9 +12,13 @@
 //      player reports any), next episode. Without a picture (audio only while moving, or not yet armed): the podcast view.
 //   4. Progress: library.progress.save every 10 s while playing ({durable: false}, ADR-0034) and on pause,
 //      stop, end and leaving (durable).
-//   5. Car audio: bindAudioToPlayer plays finished cuts of the film's sound on the car's MediaPlayer (ADR-0004).
-//      The picture never waits for it: trouble is one line («Восстанавливаем звук…», «Без звука: …»), shown when
-//      no error, wait or driving text is. Its facts stay in app.soundStats for a report.
+//   5. Film sound (0.1.7, ADR-0004 rev 5): the player writes one PCM stream into the car's sound system; the session is
+//      opened with audioRoute 'pcm' (hello cap pcm_out) and bindPcmToPlayer (packages/platform/pcm_bridge.js) gets the
+//      car's route (app.pcmRoute, one per UI process) and switches the player's output on and off. No MediaPlayer cuts,
+//      no fallback, no setting: when PCM cannot work the film plays silent and one line names why («Нет звука: …», the
+//      table in player_schemas.PCM_FAILURES), shown when no error, wait or driving text is; an unknown reason also offers
+//      «Сообщить разработчику» (pl:soundReport) while parked. A per-route A/V offset (PCM_OFFSET_MS, 0 until a car report)
+//      is sent after the route succeeds. Its facts stay in app.soundStats for a report (the `pcm:` line).
 //   6. Waiting is never silent: the status names the stage and its seconds, ticking once a second
 //      («Подключение к TorrServer… 25 с», «Переподключение (попытка 3)… 4 с», «Буферизация 40% · 6 с»),
 //      from the player's `progress` event when it sends one (docs/PLAYER.md §7), else from its states.
@@ -37,7 +41,8 @@ const { createSeek, END_MS } = require('./player_seek');
 const T = require('./audio_tracks');
 const { firstFocus } = require('./player_tracks');
 const { createCancelSource } = require('../../packages/networking/cancel_token');
-const { bindAudioToPlayer } = require('../../packages/platform/media_audio_bridge');
+const { bindPcmToPlayer } = require('../../packages/platform/pcm_bridge');
+const P = require('../../packages/player_client/player_schemas');
 
 const SAVE_EVERY_MS = 10000;
 const STALL_MS = 45000;          // no media this long: the «TorrServer не отдаёт данные» notice
@@ -60,11 +65,14 @@ const PASSING = ['Resolving', 'Connecting', 'Buffering', 'Ready', 'Seeking', 'Re
 const OPENING = ['Resolving', 'Connecting'];
 // A seek from the end leads through these: the film goes on in the same session
 const LEFT_END = ['Seeking', 'Buffering', 'Playing', 'Paused'];
+// The A/V offset of each PCM route, sent after it succeeds (protocol `offset`). 0 until the owner's car report says more.
+const PCM_OFFSET_MS = { media_sink: 0, carlife: 0 };
 const SUB_STATES = { Buffering: 'player.buffering', Connecting: 'player.connecting', Resolving: 'player.connecting', Reconnecting: 'player.reconnecting', Seeking: 'player.buffering' };
 
 function playerScreen(app, args) {
     const m = {
         sound: 'off',        // onSound state of the bridge
+        soundInfo: null,     // ... with its reason when failed: {code, err?, detail?}; soundAt: when
         errorAt: 0,          // when m.error was set (ms): the report's error time
         phase: 'connecting', state: 'Idle', posMs: args.startMs || 0, durationMs: (args.durationMs || null), info: null, videoPath: null,
         error: null, routePaused: false /* a call or another source took the car's sound: paused until «Пуск» */, audioTrack: null /* info.audio[].index */, audioPos: null /* its place in info.audio: what open takes */, subsOn: false, lastSaveAt: 0, lastSavedPos: -1,
@@ -98,11 +106,7 @@ function playerScreen(app, args) {
     scr.osd = osd;
     // -10 / +10, the progress line by touch and knob (player_seek.js); the line works where those buttons are shown
     const seeker = createSeek({ app: app, screen: scr, model: m, canSeek: () => alive && m.durationMs > 0 && !trouble(), ready: () => !oldSession() && OPENING.indexOf(m.state) < 0, cmd: (n, a) => cmd(n, a), update: () => updateTime() });
-    scr.onInput = ev => {
-        // ADR-0020: in motion the knob's way to the off switch stays one tilt, also from the audio list
-        if (m.list && ev.tilt === 'up' && app.drive.moving() && app.host.focus.focus('pl:vimOff', 'move')) return true;
-        return seeker.onInput(ev) || osd.onInput(ev);
-    };
+    scr.onInput = ev => seeker.onInput(ev) || osd.onInput(ev);
     scr.onBack = source => {
         if (m.list && source !== 'next' && source !== 'expired' && source !== 'sources') { closeList(); return true; }
         return seeker.onBack(source);
@@ -145,6 +149,8 @@ function playerScreen(app, args) {
             const langs = audioPos == null ? T.openLangs(c, wantedLang()) : null;
             m.byPlayer = !!langs;
             if (langs) a.audioLangs = langs; else if (audioPos != null) a.audioTrack = audioPos;
+            // 0.1.7: the film's sound is the player's PCM stream (a player without it plays silent, the notice says why)
+            if (P.hasCap(c.hello, 'pcm_out')) a.audioRoute = 'pcm';
             return c.open(a).then(() => {
                 op.replied = true;
                 if (!alive) return;
@@ -215,21 +221,24 @@ function playerScreen(app, args) {
             if (m.wait && m.wait.kind === 'reconnecting') { setWaitFromState(m.state, true); rebuild(); }
         });
         on('close', () => { if (!alive) return; setError({ code: 'player_down' }); m.phase = 'error'; detach(); client = null; rebuild(); });
-        if (app.platform && app.platform.createMediaAudio) {
+        if (app.platform && app.platform.createPcmRoute) {
             try {
-                if (!app.mediaAudio) app.mediaAudio = app.platform.createMediaAudio();
-                audioBind = bindAudioToPlayer(app.mediaAudio, client, {
+                if (!app.pcmRoute) app.pcmRoute = app.platform.createPcmRoute();
+                if (!app.pcm) app.pcm = { device: null, cardConflict: false };       // per UI process: the last good device, no more cards
+                audioBind = bindPcmToPlayer(app.pcmRoute, client, {
                     log: app.log, previous: app.soundStats ? app.soundStats.sessionLines() : [],
+                    proc: app.pcm, preferred: app.pcm.device, offsets: PCM_OFFSET_MS,
+                    onDevice: d => { app.pcmDevice = d; },
                     onError: e => app.log.warn('car audio: ' + e.code),
-                    onSound: s => { m.sound = s.state; rebuild(); },
+                    onSound: s => { m.sound = s.state; m.soundInfo = s.state === 'failed' ? s : null; m.soundAt = Date.now(); rebuild(); },
                     wishes: () => m.wantPlay,
                     // as driving in «Пауза»: no sound until the player is paused, then until «Пуск»; a session being prepared too
-                    onRouteLost: () => {
+                    onRouteLost: reason => {
                         m.routePaused = m.pausing = true;
                         m.wantPlay = false;
                         holdSound();
                         repeatPause();
-                        app.toast(app.t('player.pause'));
+                        app.toast(app.t(reason === 'sound_stalled' ? 'player.soundStalled' : 'player.pause'));
                         rebuild();
                     }
                 });
@@ -246,7 +255,12 @@ function playerScreen(app, args) {
     function fail(e) {
         if (!alive) return;
         m.phase = 'error';
-        setError({ code: e && e.code || 'internal' });
+        // code, detail and cause (safe fields; never the exception message): «upstream torrserver:x HTTP 500» is
+        // KNOWN, «not_configured torrserver» names TorrServer, and the report carries the detail
+        const err = { code: (e && typeof e.code === 'string' && e.code) || 'internal' };
+        if (e && e.detail) err.detail = String(e.detail).slice(0, 200);
+        if (e && typeof e.cause === 'string') err.cause = e.cause;
+        setError(err);
         applyGate(false);                                // driving may have begun while the open was under way
         outage.failed();
         rebuild();
@@ -255,7 +269,7 @@ function playerScreen(app, args) {
         if (!client) return Promise.resolve(null);
         let p;
         try { p = a === undefined ? client[name]() : client[name](a); } catch (e) { p = Promise.reject(e); }
-        return app.track(Promise.resolve(p).catch(e => { app.toast(kit.errorText(app, e)); return null; }));
+        return app.track(Promise.resolve(p).catch(e => { kit.toastError(app, e, 'player.' + name); return null; }));
     }
 
     /* ---------- waiting: stage, seconds, the stall notice ---------- */
@@ -301,7 +315,26 @@ function playerScreen(app, args) {
     /** The sound's own trouble; never an error: the film goes on. */
     function soundText() {
         if (m.error || m.reopening || m.phase !== 'open') return '';
-        return m.sound === 'recovering' ? app.t('player.soundRestoring') : m.sound === 'failed' ? app.t('player.soundOff') : '';
+        return m.sound === 'recovering' ? app.t('player.soundRestoring') : m.sound === 'failed' ? soundFailure().text : '';
+    }
+    /** Why there is no sound (player_schemas.PCM_FAILURES): {text, code, report: an unknown reason, the report button}. */
+    function soundFailure() {
+        const i = m.soundInfo || {}, code = typeof i.code === 'string' && /^[a-z0-9_]{1,32}$/.test(i.code) ? i.code : 'internal';
+        let key = null;
+        if (code === 'old_player') key = 'soundOldPlayer';
+        else if (/^audio_/.test(code) || code === 'car_holds_sound') key = 'soundRouteRefused';
+        else if (Object.prototype.hasOwnProperty.call(P.PCM_FAILURES, code)) key = P.pcmFailure(code, i.err).key;
+        if (key === 'soundRestoring') key = null;                    // write failures that did not stop: a fault of its own
+        return key ? { text: app.t('player.' + key), code: code, report: false } : { text: app.t('player.soundError', { code: code }), code: code, report: true };
+    }
+    /** An unknown sound failure is the line on screen, parked: «Сообщить разработчику» (pl:soundReport) beside it,
+     *  the normal controls stay (player_osd build(): v.report). */
+    function soundReport() {
+        return m.sound === 'failed' && !trouble() && m.phase === 'open' && !m.error && soundFailure().report && kit.canReport(app) && statusText() === soundText();
+    }
+    function soundReportArgs() {
+        const f = soundFailure(), i = m.soundInfo || {};
+        return { kind: 'error', origin: 'player', error: { code: 'player.sound:' + f.code, op: 'player.sound', screen: 'player', at: m.soundAt || Date.now(), title: (args.title || '') + (args.item && args.item.episode !== undefined ? ' · S' + args.item.season + 'E' + args.item.episode : ''), message: f.text, detail: i.err !== undefined ? 'err ' + i.err : i.detail } };
     }
     /** The next tick on the next whole second of the wait on screen (a one-shot timer, re-armed by tick()). */
     function startTick() {
@@ -416,12 +449,8 @@ function playerScreen(app, args) {
         const p = m.state === 'Paused' ? { settled: false, paused: false } : null;
         m.playCmd = p;
         // a refusal leaves the film paused; without an answer the player may still carry it out
-        try { app.track(Promise.resolve(client ? client.play() : null).then(() => { if (p) p.settled = true; }, e => { if (p) p.settled = true; if (p && m.playCmd === p && !m.pausing && e && e.code !== 'ETIMEDOUT') m.playCmd = null; app.toast(kit.errorText(app, e)); })); } catch (e) { m.playCmd = null; app.toast(kit.errorText(app, e)); }
+        try { app.track(Promise.resolve(client ? client.play() : null).then(() => { if (p) p.settled = true; }, e => { if (p) p.settled = true; if (p && m.playCmd === p && !m.pausing && e && e.code !== 'ETIMEDOUT') m.playCmd = null; kit.toastError(app, e, 'player.play'); })); } catch (e) { m.playCmd = null; kit.toastError(app, e, 'player.play'); }
     }
-    /** ADR-0020: switching «Видео в движении» off works at once, also while moving (Settings are locked then)
-     *  and without Core (app.driveOff locks here first, saves later). */
-    function vimOff() { app.driveOff({ 'playback.drivingMode': 'pause' }).then(() => rebuild()); }
-    scr.vimOff = vimOff;
     /** Another audio track (info.audio[].index) or a retry (null): a new session for the same file from the current
      *  position. auto: the language setting asked for it; when it fails the film goes on as it is. play: see open(). */
     function reopen(audioTrack, auto, play) {
@@ -486,7 +515,7 @@ function playerScreen(app, args) {
             app.toast(app.t('player.searchAgain'), 4000);
         } catch (e) {
             app.log.error('sources after expired: ' + (e && e.stack || e));
-            app.toast(kit.errorText(app, { code: 'ui_build' }), 4000);
+            kit.toastError(app, { code: 'ui_build', detail: String(e && e.message || e).slice(0, 200) }, 'app.open:sources', null, 4000);
         }
     }
     scr.reopen = reopen;
@@ -634,8 +663,10 @@ function playerScreen(app, args) {
             const code = m.error.code, codec = code === 'unsupported_audio_codec' ? refusedCodec() : '';
             if (codec) return app.t('player.error', { msg: app.t('player.errorCode.unsupported_audio_codec.named', { codec: codec }) });
             const named = app.t('player.errorCode.' + code);
-            const msg = named !== 'player.errorCode.' + code ? named : kit.errorText(app, { code: code });
-            return app.t('player.error', { msg: msg });
+            const msg = named !== 'player.errorCode.' + code ? named : kit.errorText(app, m.error);
+            // an UNKNOWN error whose report button cannot be offered now (moving, Core down): why, never a silent gap
+            const why = !kit.errorInfo(app, m.error).known && !kit.canReport(app) ? ' · ' + kit.reportWhyText(app, kit.reportBlocker(app)) : '';
+            return app.t('player.error', { msg: msg }) + why;
         }
         if (!d.video) {
             if (d.reason === 'moving_pause') return app.t('player.pausedMoving');
@@ -675,8 +706,9 @@ function playerScreen(app, args) {
             if (used + width({ props: { label: label } }) <= W - 4 * t.space(4) - (pictureAllowed() ? 0 : t.space(13))) b(key, label, fn);
         };
         b('pl:retry', app.t('common.retry'), retry, 'primary', { disabled: !!m.reopening, autofocus: true });
-        // ADR-0028: the error state is persistent UI; the button only while parked (kit.canReport)
-        if (m.error && !m.reopening && kit.canReport(app)) b('pl:report', app.t('report.button'), () => app.openReport(reportArgs()));
+        // ADR-0028 + the error rule: the error state is persistent UI; «Сообщить разработчику» for an UNKNOWN
+        // error only (a known one is named in the status line), and only while parked (kit.canReport)
+        if (m.error && !m.reopening && !kit.errorInfo(app, m.error).known && kit.canReport(app)) b('pl:report', app.t('report.button'), () => app.openReport(reportArgs()));
         if (!m.error) b('pl:toggle', app.t(m.wantPlay ? 'player.pause' : 'player.play'), toggle);
         // another track or episode may be the way out
         if (tracks().length && !m.reopening) add('pl:audio', app.t('player.audio', { name: audioLabel(tracks()) }), () => openList());
@@ -711,15 +743,15 @@ function playerScreen(app, args) {
                 ui.Text({ key: 'pl:podcast:status', text: podcastText() || ' ', style: t.type.secondary, color: t.colors.warning, visible: !!podcastText(), width: W - pw - t.space(20) })));
             st.add(pc);
         }
-        const bad = trouble(), moving = app.drive.moving() || (hidden && osd.holding()), error = !!m.error && !m.reopening;
+        const bad = trouble(), error = !!m.error && !m.reopening;
         scr.initialFocus = bad ? 'pl:retry' : 'pl:toggle';
         st.add(playerOsd.build(ctx, W, {
             hidden: hidden, picture: picture, model: m, back: () => app.host.back('button'),
             title: args.title || '', episode: args.item && args.item.episode !== undefined ? 'S' + args.item.season + 'E' + args.item.episode : '',
             status: { text: statusText(), color: error ? t.colors.danger : t.colors.warning, error: error, quiet: statusQuiet() },
-            // mode 3 (ADR-0020): while moving its off switch stays on screen also when the panels are hidden
-            off: app.settings && app.settings['playback.drivingMode'] === 'videoForPassengers' ? { label: app.t(moving ? 'player.vimOffNow' : 'player.vimOff'), press: vimOff, moving: moving } : null,
             row: bad ? troubleRow(ctx, W) : null, actions: actions(),
+            // an unknown sound failure: the film plays on with its controls; the report sits beside the sound line
+            report: !bad && soundReport() ? { label: app.t('report.button'), press: () => app.openReport(soundReportArgs()) } : null,
             list: m.list ? { tracks: tracks(), current: currentTrack(), message: m.error && !m.reopening && m.error.code !== 'unsupported_audio_codec' ? statusText() : m.list.message || (bad ? statusText() : ''), pick: pickTrack, find: args.item ? findOther : null, findLocked: app.drive.restricted(), close: closeList } : null
         }));
         const root = kit.frame(ctx, null, st);
@@ -732,4 +764,4 @@ function playerScreen(app, args) {
     return scr;
 }
 
-module.exports = { playerScreen: playerScreen, SAVE_EVERY_MS: SAVE_EVERY_MS, STALL_MS: STALL_MS };
+module.exports = { playerScreen: playerScreen, SAVE_EVERY_MS: SAVE_EVERY_MS, STALL_MS: STALL_MS, PCM_OFFSET_MS: PCM_OFFSET_MS };

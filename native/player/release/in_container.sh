@@ -24,7 +24,7 @@ CFLAGS="-std=c11 -D_GNU_SOURCE -O2 -g -fPIE -Wall -Wextra -Wno-unused-parameter 
 -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fdebug-prefix-map=/src=. -Isrc -Ithird_party/mfx -I$FF/include"
 LDFLAGS="-pie -Wl,-z,relro,-z,now -Wl,-z,noexecstack -Wl,--as-needed -Wl,--build-id=sha1 -Wl,--dynamic-linker=$LOADER"
 LIBS="$FF/lib/libavformat.a $FF/lib/libavcodec.a $FF/lib/libswresample.a $FF/lib/libswscale.a $FF/lib/libavutil.a -lm -lpthread -ldl"
-SRCS="state json adts mgvf http dns source log tracks id3tag vdec msdk atrans player main"
+SRCS="state json adts mgvf http dns source log tracks id3tag quiet aring card pcm vdec msdk atrans player main"
 
 echo "== toolchain"; cat /etc/cinedrive-release.versions
 echo "== compile"
@@ -39,15 +39,31 @@ echo "== link"
 $CC $LDFLAGS -o obj/cinedrive-playerd obj/*.o $LIBS
 
 echo "== unit tests (gcc 7.5 / glibc 2.27)"
-for t in state json adts tracks id3tag mgvf http_url dns net_timeouts; do
+CORE="obj/state.o obj/json.o obj/adts.o obj/mgvf.o obj/http.o obj/dns.o obj/source.o obj/log.o obj/tracks.o obj/id3tag.o obj/quiet.o obj/aring.o obj/card.o obj/pcm.o"
+for t in state json adts tracks id3tag quiet mgvf http_url dns net_timeouts aring; do
     # shellcheck disable=SC2086
-    $CC $CFLAGS -o "obj/test_$t" "test/test_$t.c" obj/state.o obj/json.o obj/adts.o obj/mgvf.o obj/http.o obj/dns.o obj/source.o obj/log.o obj/tracks.o obj/id3tag.o -lm -lpthread
+    $CC $CFLAGS -o "obj/test_$t" "test/test_$t.c" $CORE -lm -lpthread -ldl
     "obj/test_$t"
 done
-# the audio transcoder against the release FFmpeg itself (PCM in, AAC out, decoded again by the AAC decoder)
+# the audio transcoder against the release FFmpeg itself (PCM in, AAC out, decoded again by the AAC decoder;
+# 0.1.7 PCM mode) and the car card with our silent frame from the release AAC encoder
 # shellcheck disable=SC2086
-$CC $CFLAGS -o obj/test_atrans test/test_atrans.c obj/atrans.o obj/adts.o $LIBS
+$CC $CFLAGS -o obj/test_atrans test/test_atrans.c obj/atrans.o $CORE $LIBS
 obj/test_atrans
+# shellcheck disable=SC2086
+$CC $CFLAGS -o obj/test_card test/test_card.c obj/atrans.o $CORE $LIBS
+obj/test_card
+# 0.1.7 PCM: the test-only FAKE libasound.so.2 (and one without snd_pcm_delay) built with this toolchain (glibc
+# 2.27), for test_pcm here and for test_release.sh's Ubuntu 18.04 run; never part of the release files.
+mkdir -p "$OUT/test-fakes/fake_asound" "$OUT/test-fakes/fake_asound_nosym"
+FAKE_CFLAGS="-std=c11 -D_GNU_SOURCE -O2 -fPIC -shared -Wall -Wextra -Wno-unused-parameter -Werror"
+# shellcheck disable=SC2086
+$CC $FAKE_CFLAGS -Wl,-soname,libasound.so.2 -o "$OUT/test-fakes/fake_asound/libasound.so.2" test/fake_asound.c -lm
+# shellcheck disable=SC2086
+$CC $FAKE_CFLAGS -DFAKE_ASOUND_NO_DELAY -Wl,-soname,libasound.so.2 -o "$OUT/test-fakes/fake_asound_nosym/libasound.so.2" test/fake_asound.c -lm
+# shellcheck disable=SC2086
+$CC $CFLAGS -o obj/test_pcm test/test_pcm.c $CORE -lm -lpthread -ldl
+obj/test_pcm "$OUT/test-fakes/fake_asound/libasound.so.2" "$OUT/test-fakes/fake_asound_nosym/libasound.so.2"
 
 echo "== audit (unstripped)"
 # (not `| tee`: the pipeline's status would be tee's and a failed audit would pass)

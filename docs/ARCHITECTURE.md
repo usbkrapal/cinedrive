@@ -16,7 +16,7 @@ Anything not labelled is a design decision, not a fact.
 | C5 | The head unit has no internet route of its own; mgu-uplink lets out only uids registered by tools via `component.json` `internet`/`uids`, never root, and it provides no DNS resolver: names are resolved through the lease `dns` servers (ADR-0027) | VERIFIED (uplink) / INFERRED (resolver), MGU_COMPATIBILITY §10.4 |
 | C6 | glibc 2.27, x86-64, loader `/lib/ld-linux-x86-64.so.2`; native code targets glibc ≤ 2.27 or is fully static | VERIFIED, MGU_COMPATIBILITY §1 |
 | C7 | Hardware H.264/VP9 decode via the unit's Intel MSDK is car-proven; HEVC is UNKNOWN | MGU_COMPATIBILITY §9, PLAYER_RESEARCH §1 |
-| C8 | The only car-proven audio path is BMW MediaPlayer `playFile` on a local file | PLAYER_RESEARCH §2.1-2.2 |
+| C8 | The only car-proven audio path for our app is BMW MediaPlayer `playFile` on a local file. Direct PCM into SmartX (`smartx:MediaSink_…`, `plug:smartx:CarLifeMedia_…`) is REPORTED audible by two references and UNKNOWN for us; 0.1.7 uses only PCM for the film's sound (ADR-0004 revision 5) and MediaPlayer only for the silent cluster card | PLAYER_RESEARCH §2.1-2.4, MGU_COMPATIBILITY §8 |
 | C9 | No preset sources, keys or credentials; no Lampa code; MIT licence | FEATURE_PARITY §1, API_COMPATIBILITY §8, LICENSE_AUDIT §4 |
 | C10 | Video only while parked, fail closed | MGU_COMPATIBILITY §7; PLAYER_RESEARCH D8 |
 
@@ -25,10 +25,10 @@ Anything not labelled is a design decision, not a fact.
 | Module | Responsibility | Runtime | Process | Language |
 |---|---|---|---|---|
 | **UI** | screens, focus engine, input (touch, rotary, tilt, press), layout, retained scene, renderer client, poster upload, i18n, OSD, on-screen keyboard | MainApp Node 8 | `cinedrive` OAP app | JS (Node 8 syntax) |
-| **Platform Adapter** | one interface with two implementations (`mgu`, `emu`): renderer socket path, vehicle signals (speed, gear), car audio (AudioManager + MediaPlayer SOME/IP), lifecycle (visible/focus/shutdown), filesystem roots, uid discovery | Node 8 | inside UI and Service | JS |
+| **Platform Adapter** | one interface with two implementations (`mgu`, `emu`): renderer socket path, vehicle signals (speed, gear), car audio (AudioManager connect of our PCM route `createPcmRoute`, MediaPlayer for the cluster card; the 0.1.6 cut route `createMediaAudio` kept, unused), lifecycle (visible/focus/shutdown), filesystem roots, uid discovery | Node 8 | inside UI and Service | JS |
 | **Core** | settings and secrets, storage (library, history, timecodes), TMDB client and cache, image fetch + JPEG decode + resize, TorrServer control client, playback session broker, request scheduling, rate limiting | system `/usr/bin/node` (Node 8) | `cinedrive-core` | JS (Node 8 syntax) + `jpeg_frame.node`, `peer_uid.node` (N-API 3, from ML, MIT) |
 | **Providers** | `ParserProvider` interface with `JackettJsonAdapter` (Jackett + JacRed), `ProwlarrAdapter`, optional `TorrServerSearchAdapter`; normalization to `SourceResult`; title heuristics; merge/sort | Node 8 | library inside Core | JS |
-| **Player** | HTTP Range client, RAM ring, demux, HW/SW video decode, A/V pacing, MGVF writer, ADTS audio files, state machine | native | `cinedrive-playerd` | C11, static LGPL FFmpeg subset, `dlopen` of unit `libmfxhw64.so`/`libva*.so.1` |
+| **Player** | HTTP Range client, RAM ring, demux, HW/SW video decode, A/V pacing, MGVF writer, film sound as PCM into SmartX (0.1.7; ADTS cuts kept, unused), the silent cluster card, state machine | native | `cinedrive-playerd` | C11, static LGPL FFmpeg subset, `dlopen` of unit `libmfxhw64.so`/`libva*.so.1`/`libasound.so.2` |
 | **Service** | root supervisor: prepares dirs, sockets, tmpfs and the MGVF file; discovers the app uid; drops privileges; starts and restarts Core and Player; health/status file | system Node 8 (root part) + C launcher | `cinedrive-d.service` | JS + C (privilege-drop launcher derived from `ML/native/backend_launch.c`, MIT) |
 
 Rules:
@@ -53,7 +53,7 @@ Rules:
 | HTTP/JSON to TMDB, parsers, TorrServer control API | Node 8 (Core) | Small JSON payloads; TLS via Node's `https` (OpenSSL version UNKNOWN, U-P2) |
 | JPEG decode and resize | Core: C in an N-API addon (`ML/native/jpeg_frame.c`) | No image library on the car for apps (VERIFIED, MGU_COMPATIBILITY §4.4); keeps CPU off the UI process |
 | Storage (JSON-lines) | Node 8 (Core) | ADR-0005 |
-| Media byte stream, demux, decode, scaling, MGVF, ADTS | C (Player) | CPU and memory bound; MSDK is a C API |
+| Media byte stream, demux, decode, scaling, MGVF, sound decode and PCM writing (ALSA by `dlopen`), the card file | C (Player) | CPU and memory bound, real time; MSDK and alsa-lib are C APIs |
 | Privilege drop, `setgroups`, `prctl` | C (launcher) | Node 8 cannot `setgroups` safely before exec; ML pattern |
 
 ## 3. Processes, uids and files on the head unit
@@ -70,9 +70,12 @@ Rules:
  systemd: cinedrive-d.service  (root supervisor, /usr/bin/node .../service/launch.js)
    ├─ cinedrive-core    [uid C "cinedrive", internet uid]           state: /var/opt/cinedrive-d/state (0700)
    │       └──▶ /run/cinedrive/player-ctl.sock (C only) ──▶ cinedrive-playerd
-   └─ cinedrive-playerd [uid P "cinedrive-player", internet uid, supplementary group video]
+   └─ cinedrive-playerd [uid P "cinedrive-player", internet uid, groups P, video, mgu_alsa (primary when present)]
            writes /dev/shm/mgu-video-cinedrive (owner A, group P, 0660)  ──▶ mgu-render reads (op 19)
-           writes /run/cinedrive-media/<session>/a-<n>.aac (tmpfs 64m)  ──▶ BMW MediaPlayer reads
+           writes PCM S16/48 kHz through libasound (dlopen) ──▶ SmartX smartx:MediaSink_… or plug:smartx:CarLifeMedia_…
+                  (lock files /run/smartx/smartx_<device>_p.lock; UI connects the AudioManager route)
+           writes /run/cinedrive-media/<session>/card-<n>.aac (tmpfs 64m) ──▶ BMW MediaPlayer reads (silent card:
+                  title and poster on the cluster; the 0.1.6 a-<n>.aac cuts are kept in the code, unused)
 ```
 
 | Item | Owner:group, mode | Created by | Notes |
@@ -85,7 +88,7 @@ Rules:
 | `/run/cinedrive/player.sock` | P:A 0660 + `SO_PEERCRED` uid == A | Player | PLAYER_RESEARCH D10 proposed `<app uid>:root 0600`; we keep the socket owned by its server and gate by peer uid |
 | `/run/cinedrive/player-ctl.sock` | P:C 0660 + `SO_PEERCRED` uid == C | Player | session open with URL + credentials (§5.3) |
 | `/run/cinedrive/img/` | C:A 0750, files 0640 | Core | decoded premultiplied RGBA posters for the UI to upload (§6.4) |
-| `/run/cinedrive-media/` | tmpfs `size=64m`, P:P 0711, files 0644 | supervisor `ExecStartPre` | ADTS files readable by MediaPlayer (PLAYER_RESEARCH §5.5; RT uses 0711) |
+| `/run/cinedrive-media/` | tmpfs `size=64m`, P:P 0711, files 0644 (group: the player's primary group, `mgu_alsa` when present) | supervisor `ExecStartPre` | 0.1.7: only the silent card (≤ 60 min, about 2.2 MB with its tag), one per session, truncated and removed at stop; the 0.1.6 cuts are unused (PLAYER_RESEARCH §5.5; RT uses 0711) |
 | `/dev/shm/mgu-video-cinedrive` | A:P 0660 | supervisor (root) before Player start | renderer owner rule (C4); acceptance of 0660 + group writer is **UNKNOWN** (U-V4); fallback in §7.6 |
 
 - App uid discovery: the supervisor reads MainApp's `uids.txt` (`<uid>=<appId>` lines), as ML does
@@ -299,7 +302,8 @@ Normative spec: PLAYER_RESEARCH §5-7. Summary and the deltas we decide here:
 
 `ctl` (two sockets, state machine), `net` (HTTP/1.1 Range client, keep-alive, RAM ring 64 MiB),
 `demux` (libavformat over a custom `AVIOContext`), `vdec` (MSDK or libavcodec), `vout` (pacing +
-MGVF write), `audio` (ADTS remux, or PCM when D6 is on). Queues are bounded by time and bytes
+MGVF write), `audio` (0.1.7: decode to S16/48 kHz into a 3 s ring; the 0.1.6 ADTS remux/AAC making for cuts is kept,
+unused), `cd-pcm` (0.1.7: the writer into SmartX, one per session). Queues are bounded by time and bytes
 (PLAYER_RESEARCH §5.4).
 
 ### 7.2 Decode path (ADR-0003)
@@ -315,7 +319,14 @@ Write order: fill slot `(slot+1) % nslot`, store `slot`, then `seq+1` (VERIFIED,
 
 ### 7.4 Audio (ADR-0004)
 
-AAC tracks are remuxed to finished ADTS files in `/run/cinedrive-media`, cut on request; the UI drives MediaPlayer.
+**0.1.7 (ADR-0004 revision 5, PLAYER.md §4.3b):** the film's sound goes only as one continuous S16 / 48 kHz PCM
+stream from the player into SmartX. The UI connects the AudioManager route (`media_sink` first, then `carlife`) and
+sends `audioOut {on, route}`; the player maps the route to a compiled-in device, checks the SmartX lock and writes.
+While the device consumes, the film clock follows the heard position (audio master); otherwise the free monotonic
+clock runs and the picture never waits. Failure = a silent film with the reason on screen; no fallback. The UI plays
+the player's silent `carCard` on MediaPlayer for the cluster's title and poster (`media_sink` only). Unverified on car.
+
+**0.1.0-0.1.6 (kept in the code, unused by the 0.1.7 UI):** AAC tracks are remuxed to finished ADTS files in `/run/cinedrive-media`, cut on request; the UI drives MediaPlayer.
 The player's own clock is the master; `clock` lines from the UI correct it within limits (ADR-0004 revision 2). Non-AAC tracks (AC-3, E-AC-3, DTS,
 TrueHD, MP3, MP2, Opus, Vorbis, FLAC, PCM) are decoded, mixed to stereo and encoded as AAC-LC by the player since 0.1.6
 (ADR-0004 revision 3, PLAYER.md §4.3a); other codecs: `unsupported_audio_codec`.
@@ -381,7 +392,7 @@ Decision ADR-0005: a JSON-lines append log with snapshots and migrations, in Cor
 |---|---|---|---|
 | UI | A (MainApp) | renderer, declared signals, AudioManager/MediaPlayer, `core.sock`, `player.sock`, read `/run/cinedrive/img` | network (no uid registration), read secrets |
 | Core | C | network egress, state/cache dirs, `player-ctl.sock` | renderer, `/dev/dri`, video file |
-| Player | P (+ group `video`) | network egress, `/dev/dri/renderD128`, MGVF file (group write), media tmpfs | state dir, secrets at rest |
+| Player | P (+ groups `video`, `mgu_alsa`; ADR-0024) | network egress, `/dev/dri/renderD128`, MGVF file (group write), media tmpfs, SmartX PCM devices and their lock files (`--smartx-gid`; only compiled-in devices, a foreign lock is never changed) | state dir, secrets at rest |
 | Supervisor | root | create dirs/sockets/tmpfs/MGVF file, read `uids.txt`, spawn | runs no network code and parses no remote data |
 
 ### 9.2 Secrets
@@ -435,7 +446,7 @@ Core's log and shown as an error screen; the UI holds no state worth losing. The
 |---|---|---|
 | UI | MainApp Node 8 | kit emulator `kit/tools/emu.js` runs the app under host Node with `hu-stub.js` (VERIFIED, `CD/cauliflowermossgrape_idrive7-apps/docs/emulator.md`); our dev launcher modelled on `ML/dev/emu.js` |
 | Renderer | mgu-render | kit emulator page: `gfx.c` in WebAssembly + WebGL 2 (GPL-3.0, run as a separate dev tool, not shipped) |
-| Platform Adapter | `mgu` (oap-sdk signals, AudioManager/MediaPlayer) | `emu`: signals from the emulator panel; car audio simulated (logs calls, plays the ADTS file with a host player if present, generates `currentItemTime` from wall clock) |
+| Platform Adapter | `mgu` (oap-sdk signals, AudioManager PCM route `pcm_route_mgu.js`, MediaPlayer card) | `emu`: signals from the emulator panel; car audio simulated (`pcm_route_emu.js` over the EMULATED AudioManager/MediaPlayer: sources 901/287, sink 1024, CarLife availability, calls); the player's PCM goes into nothing audible (FAKE player counters, or the test-only FAKE libasound in the desk e2e) |
 | Core | `/usr/bin/node` as uid C | host Node, state dir under `.dev/state`, same code |
 | Providers' servers | user's servers | local fake HTTP server serving synthetic fixtures (API_COMPATIBILITY §7) |
 | Player | glibc 2.27 build, MSDK + SW | host build, SW decode only; MGVF written to `$CINEDRIVE_SHM_DIR` (macOS has no `/dev/shm`) |

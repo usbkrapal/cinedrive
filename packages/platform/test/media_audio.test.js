@@ -179,6 +179,9 @@ describe('media audio mgu: MediaPlayer', () => {
             await rejectsWith(r.settle(r.a.playFile(p, {})), 'audio_bad_path');
         }
         assert.ok(M.safeMediaPath(FILE));
+        assert.ok(!M.safeMediaPath(DIR.replace(/\/$/, '-x/a.aac')));
+        assert.ok(!M.safeMediaPath('/run/m-x/a.aac', '/run/m'));
+        assert.ok(M.safeMediaPath('/run/m/a.aac', '/run/m'));
         assert.ok(!r.sig.car.calls.some(c => /^playFile/.test(c)));
     });
     it('started after two advancing readings; the clock is the raw file time, stamped when it was true; never setTime', async () => {

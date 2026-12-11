@@ -25,10 +25,11 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale libswresample)
 
 # Pure parts, no FFmpeg: unit-testable on their own.
-add_library(cdcore STATIC src/state.c src/json.c src/adts.c src/mgvf.c src/http.c src/dns.c src/source.c src/log.c src/tracks.c src/id3tag.c)
+add_library(cdcore STATIC src/state.c src/json.c src/adts.c src/mgvf.c src/http.c src/dns.c src/source.c src/log.c src/tracks.c src/id3tag.c src/quiet.c
+            src/aring.c src/card.c src/pcm.c)
 target_include_directories(cdcore PUBLIC src)
 find_package(Threads REQUIRED)
-target_link_libraries(cdcore PUBLIC Threads::Threads)
+target_link_libraries(cdcore PUBLIC Threads::Threads m ${CMAKE_DL_LIBS})
 
 add_executable(cinedrive-playerd src/main.c src/player.c src/vdec.c src/msdk.c src/atrans.c)
 target_include_directories(cinedrive-playerd PRIVATE third_party/mfx)
@@ -36,7 +37,7 @@ target_compile_definitions(cinedrive-playerd PRIVATE CD_VERSION="0.1.0-dev")
 target_link_libraries(cinedrive-playerd PRIVATE cdcore PkgConfig::FFMPEG Threads::Threads m ${CMAKE_DL_LIBS})
 
 enable_testing()
-foreach(t state json adts tracks id3tag mgvf http_url dns net_timeouts)
+foreach(t state json adts tracks id3tag quiet mgvf http_url dns net_timeouts aring)
   add_executable(test_${t} test/test_${t}.c)
   target_link_libraries(test_${t} PRIVATE cdcore m)
   add_test(NAME ${t} COMMAND test_${t})
@@ -49,6 +50,24 @@ target_link_libraries(test_atrans PRIVATE cdcore PkgConfig::FFMPEG m)
 add_test(NAME atrans COMMAND test_atrans)
 add_executable(atrans_tool test/atrans_tool.c src/atrans.c)
 target_link_libraries(atrans_tool PRIVATE cdcore PkgConfig::FFMPEG m)
+# The car card (src/card.c) with our silent ADTS frame (atrans.c): its test also emits the frame (--emit-frame).
+add_executable(test_card test/test_card.c src/atrans.c)
+target_link_libraries(test_card PRIVATE cdcore PkgConfig::FFMPEG m)
+add_test(NAME card COMMAND test_card)
+
+# Test-only FAKE libasound.so.2 (never shipped; docs/PLAYER.md §4.3b): a real-time playback device with per-route
+# faults, in its own directory so --pcm-lib names a file called libasound.so.2. The second one lacks snd_pcm_delay.
+foreach(v fake_asound fake_asound_nosym)
+  add_library(${v} SHARED test/fake_asound.c)
+  set_target_properties(${v} PROPERTIES OUTPUT_NAME asound SOVERSION 2 LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/${v})
+  set_property(TARGET ${v} PROPERTY COMPILE_OPTIONS -Wall -Wextra -Wno-unused-parameter)  # never sanitized
+  set_property(TARGET ${v} PROPERTY LINK_OPTIONS "")
+  target_link_libraries(${v} PRIVATE m)
+endforeach()
+target_compile_definitions(fake_asound_nosym PRIVATE FAKE_ASOUND_NO_DELAY)
+add_executable(test_pcm test/test_pcm.c)
+target_link_libraries(test_pcm PRIVATE cdcore)
+add_test(NAME pcm COMMAND test_pcm $<TARGET_FILE:fake_asound> $<TARGET_FILE:fake_asound_nosym>)
 
 # Test-only LD_PRELOAD shim (never shipped): getaddrinfo that hangs for *.fixture-slow-dns.invalid,
 # used by the integration test that checks a stuck DNS lookup cannot block the control socket.

@@ -32,12 +32,40 @@ describe('supervisor setup: parsing', () => {
         assert.strictEqual(setup.uplinkConflict({ 'cinedrive-d': '3941\n' }, 3941, 'cinedrive-d'), null);
         assert.strictEqual(setup.groupGid('audio:x:29:\nvideo:x:44:fixture\n', 'video'), 44);
         assert.strictEqual(setup.groupGid('video:x:abc:\n', 'video'), null);
+        assert.strictEqual(setup.groupGid('video:x:44\n', 'video'), null, 'four fields, as the launcher reads it');
+        assert.strictEqual(setup.groupGid('video:x:044:\n', 'video'), null, 'no leading zeros, as the launcher reads it');
+        assert.strictEqual(setup.groupGid('video:x:0:\n', 'video'), null);
+        assert.strictEqual(setup.groupGid('video:x:65536:\n', 'video'), null);
+        assert.strictEqual(setup.groupGid('video:x:44:\nvideo:x:45:\n', 'video'), null, 'duplicated line');
+    });
+    it('the one group rule for the player audio group (same as the launcher)', () => {
+        const id = identity.load(), rule = (text, app) => setup.audioGroupRule(text, id, app === undefined ? APP : app);
+        assert.strictEqual(id.audio.group, 'mgu_alsa');
+        assert.deepStrictEqual(id.audio.forbiddenGroups, ['ent_alsa']);
+        assert.deepStrictEqual(rule('video:x:44:\nmgu_alsa:x:2023:\nent_alsa:x:2024:\n'), { gid: 2023, reason: null });
+        assert.deepStrictEqual(rule('mgu_alsa:x:2023:fixture\n'), { gid: 2023, reason: null }, 'no ent_alsa line is fine');
+        assert.deepStrictEqual(rule('mgu_alsa:x:2023:\nent_alsa:x:2023:\n'), { gid: null, reason: 'forbidden_gid' });
+        assert.deepStrictEqual(rule('mgu_alsa:x:2023:\nmgu_alsa:x:2025:\n'), { gid: null, reason: 'duplicate' });
+        assert.deepStrictEqual(rule('mgu_alsa:x:2023:\nmgu_alsa:x:2023:\n'), { gid: null, reason: 'duplicate' });
+        assert.deepStrictEqual(rule('mgu_alsa:x:2023:\nent_alsa:x:2024:\nent_alsa:x:2025:\n'), { gid: null, reason: 'forbidden_duplicate' });
+        assert.deepStrictEqual(rule('video:x:44:\n'), { gid: null, reason: 'missing' });
+        assert.deepStrictEqual(rule('mgu_alsa:x:0:\n'), { gid: null, reason: 'missing' });
+        assert.deepStrictEqual(rule('xmgu_alsa:x:2023:\nmgu_alsax:x:2024:\n'), { gid: null, reason: 'missing' }, 'exact name only');
+        assert.deepStrictEqual(rule('mgu_alsa\nmgu_alsa:x:2023:\n'), { gid: 2023, reason: null }, 'a bare name without ":" is not a line for the group (launcher)');
+        assert.deepStrictEqual(rule('mgu_alsa:x:2023:\nent_alsa\n'), { gid: 2023, reason: null }, 'nor for the forbidden group');
+        assert.deepStrictEqual(rule('mgu_alsa:broken\nmgu_alsa:x:2023:\n'), { gid: null, reason: 'duplicate' }, 'a malformed second "mgu_alsa:" line still counts, as in the launcher');
+        [id.coreUid, id.playerUid, APP].forEach(g => assert.deepStrictEqual(rule('mgu_alsa:x:' + g + ':\n'), { gid: null, reason: 'uid_clash' }, String(g)));
+        assert.deepStrictEqual(rule('mgu_alsa:x:12345:\n', null), { gid: 12345, reason: null }, 'app uid not known: not compared');
     });
     it('identity.json is valid and refuses unsafe values', () => {
         const id = identity.load();
         assert.strictEqual(id.root, '/var/opt/' + id.toolId);
         const bad = [{ root: '/var/opt/other' }, { coreUid: 0 }, { playerUid: id.coreUid }, { coreSock: '/run/cinedrive/core.sock' },
-            { mgvfFile: '/tmp/x' }, { stateDir: '/var/lib/x' }, { coreMain: '../x.js' }, { runDir: '/run/../etc' }, { statusFile: '/run/other/status.json' }];
+            { mgvfFile: '/tmp/x' }, { stateDir: '/var/lib/x' }, { coreMain: '../x.js' }, { runDir: '/run/../etc' }, { statusFile: '/run/other/status.json' },
+            { audio: undefined }, { audio: { group: 'mgu_alsa' } }, { audio: { group: 'Bad Group', forbiddenGroups: ['ent_alsa'] } },
+            { audio: { group: 'mgu_alsa', forbiddenGroups: [] } }, { audio: { group: 'mgu_alsa', forbiddenGroups: ['ent_alsa', 'other'] } },
+            { audio: { group: 'mgu_alsa', forbiddenGroups: ['mgu_alsa'] } }, { audio: { group: 'mgu_alsa', forbiddenGroups: ['ent_alsa'], plugin: '/x' } },
+            { audio: { group: 'mgu_alsa', forbiddenGroups: ['ent:alsa'] } }];
         bad.forEach(b => assert.throws(() => identity.validate(Object.assign({}, id, b)), JSON.stringify(b)));
     });
 });
@@ -72,6 +100,32 @@ describe('supervisor setup: prepare', () => {
         assert.strictEqual(fs.readlinkSync(r.map(r.id.playerSockLink)), 'player/player.sock');
         assert.strictEqual(fs.readlinkSync(r.map(r.id.playerCtlSockLink)), 'player-ctl/player-ctl.sock');
         assert.deepStrictEqual(r.mounts, [{ dir: r.map(r.id.mediaDir), options: 'size=64m,mode=0711,uid=3942,gid=3942,nodev,nosuid,noexec' }]);
+    });
+    it('audio group: recorded for status.json, a missing group or plugin is no error', () => {
+        let r = root({ app: APP });
+        assert.deepStrictEqual(setup.prepare(r.ctx).audio, { group: 'mgu_alsa', gid: null, smartxPlugin: false, reason: 'missing' }, 'no /etc/group at all');
+        r = root({ app: APP, group: 'root:x:0:\nvideo:x:44:\nmgu_alsa:x:2023:\nent_alsa:x:2024:\n' });
+        assert.deepStrictEqual(setup.prepare(r.ctx).audio, { group: 'mgu_alsa', gid: 2023, smartxPlugin: false });
+        const plugin = r.map(setup.SMARTX_PLUGINS[1]);
+        require('../../../test/lib/tmp').mkdirp(require('path').dirname(plugin));
+        fs.writeFileSync(plugin, 'FIXTURE plugin', { mode: 0o644 });
+        assert.deepStrictEqual(setup.audioIdentity(r.ctx, APP), { group: 'mgu_alsa', gid: 2023, smartxPlugin: true });
+        r.fs.fake.set(plugin, { perm: 0o666 });
+        assert.strictEqual(setup.audioIdentity(r.ctx, APP).smartxPlugin, false, 'a writable plugin file does not count');
+        r.fs.fake.set(plugin, { perm: 0o644, uid: 1000 });
+        assert.strictEqual(setup.audioIdentity(r.ctx, APP).smartxPlugin, false, 'nor one not owned by root');
+        r.fs.fake.set(r.map('/etc/group'), { perm: 0o666 });
+        assert.deepStrictEqual(setup.audioIdentity(r.ctx, APP), { group: 'mgu_alsa', gid: null, smartxPlugin: false, reason: 'unreadable' }, 'unsafe /etc/group');
+        r = root({ app: APP, group: 'mgu_alsa:x:2023:\nent_alsa:x:2023:\n' });
+        assert.deepStrictEqual(setup.prepare(r.ctx).audio, { group: 'mgu_alsa', gid: null, smartxPlugin: false, reason: 'forbidden_gid' });
+        // The launcher's trust check exactly (root_safe): a hard-linked /etc/group is still read.
+        r = root({ app: APP, group: 'mgu_alsa:x:2023:\n' });
+        fs.linkSync(r.map('/etc/group'), r.map('/etc/group.fixture-link'));
+        assert.deepStrictEqual(setup.audioIdentity(r.ctx, APP), { group: 'mgu_alsa', gid: 2023, smartxPlugin: false }, 'nlink 2 is accepted, as by the launcher');
+        r.fs.fake.set(r.map('/etc/group'), { uid: 1000 });
+        assert.strictEqual(setup.audioIdentity(r.ctx, APP).reason, 'unreadable', 'not owned by root');
+        r.fs.fake.set(r.map('/etc/group'), { uid: process.getuid(), perm: 0o664 });
+        assert.strictEqual(setup.audioIdentity(r.ctx, APP).reason, 'unreadable', 'group-writable');
     });
     it('is idempotent and keeps a correct MGVF file', () => {
         const r = root({ app: APP });

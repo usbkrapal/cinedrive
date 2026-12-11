@@ -99,11 +99,28 @@ ADR-0021 + [CORE_API.md](CORE_API.md) (Core contract), [PLAYER_CLIENT.md](PLAYER
   saved every 10 s, on pause, end and leaving. Error state: «Повторить» and «Сообщить разработчику» (while
   parked). In the error and stall states a card in the middle has the message and a short row: «Повторить»
   (focused), the report button or play/pause, then another track and the next episode while they fit; no seek buttons. While «Повторить» prepares a
-  new session the status counts («Открываем снова… N с») and the button is disabled; leaving cancels it. In
-  mode 3 the off button sits at the top right, so no set of buttons pushes it off the layer.
-  `player_trouble.test.js` checks every control against the 1790 px layer. Trouble with the car's sound is one
-  status line, not an error: «Восстанавливаем звук…», then «Без звука: плеер автомобиля не отвечает»; shown only
-  without an error, waiting or driving text, and in the podcast view. The film goes on (ADR-0004 revision 2).
+  new session the status counts («Открываем снова… N с») and the button is disabled; leaving cancels it.
+  `player_trouble.test.js` checks every control against the 1790 px layer. Trouble with the film's sound is one
+  status line, never an error (0.1.7, ADR-0004 revision 5, PLAYER_CLIENT §2.3); shown only without an error, waiting
+  or driving text, and in the podcast view. The film goes on:
+
+  | Sound state / code | Line |
+  |---|---|
+  | `recovering` (`alsa_write`) | «Восстанавливаем звук…» |
+  | `alsa_load`, `alsa_symbols`, `env`; a player whose `hello.pcm.ok` is false | «Нет звука: в системе нет звуковой библиотеки» |
+  | `smartx_lock` | «Нет звука: нет доступа к звуковому выходу» |
+  | `device_open` −16 | «Нет звука: звуковой выход занят» |
+  | `device_open` (other), `params` | «Нет звука: звуковой выход не найден» |
+  | `open_timeout`, `alsa_stuck` | «Нет звука: вывод завис, перезапустите фильм» |
+  | route errors `audio_*` | «Нет звука: автомобиль не дал звуковой канал» |
+  | `old_player` (no `pcm` in hello) | «Нет звука: обновите сервис CINEDRIVE до 0.1.7» |
+  | anything else | «Нет звука: ошибка <code>» and, while parked (`kit.canReport`), «Сообщить разработчику» (`pl:soundReport`) |
+
+  The sound line never takes the error / stall card: the seek buttons, the progress line and the subtitles stay, and
+  `pl:soundReport` is a button beside the line (in the message over the film, or in the top bar of the podcast view).
+
+  A call or the car taking the sound pauses the film with the «Пауза» toast; `lost stalled` too. `player.soundOff`
+  («Без звука: плеер автомобиля не отвечает», the 0.1.6 route) stays in the strings, unused.
   `app.soundStats` keeps the facts of this and the previous session; a report carries them as its last UI lines
   (`player_sound.test.js`).
   Full screen (`full_screen.js`, ADR-0030): with the controls hidden the film covers the whole display, with them
@@ -125,8 +142,7 @@ ADR-0021 + [CORE_API.md](CORE_API.md) (Core contract), [PLAYER_CLIENT.md](PLAYER
   («пока не поддерживается») and a press says so («Звук WMA пока не поддерживается»). A file refused for its sound names
   the codec on the error card («Ошибка воспроизведения: плеер не умеет воспроизводить звук WMA»). Choosing one re-opens the file at the same position. Back, a long press, a tilt to
   the left, the cross and a tap outside close it. It is a focus trap: the panels do not hide, the next episode waits. In
-  motion it works where the audio button did; in mode 3 the off switch is inside the trap, above the panel, acts on the
-  first touch and is one tilt up. «Найти другую озвучку» stands under the list, always in sight; a list that scrolls ends
+  motion it works where the audio button did. «Найти другую озвучку» stands under the list, always in sight; a list that scrolls ends
   inside a row. It goes back to the film's sources, the next pick goes on from here (after the end: from the start); in motion only when `drive.restricted()` is false (looking for sources counts as a search).
   A 0.1.5 player (cap `audio_langs`) gets the language of «Язык озвучки» with `open` and picks the track itself, so the file
   is opened once. It never takes a commentary by itself: if nothing else can be played, the list opens and says so.
@@ -153,10 +169,8 @@ ADR-0021 + [CORE_API.md](CORE_API.md) (Core contract), [PLAYER_CLIENT.md](PLAYER
   s. So does coming back to the app or from another screen; off the screen no time runs. A finger or the knob held
   down keeps them. The input that finds them hidden (touch, turn, tilt, short press) only shows them, focus on
   play/pause; the next one acts. HMI Back and the long press leave at once. A tap on the empty picture hides them.
-  Hidden panels draw nothing, take no hits and no focus, and time updates do not touch them. Mode 3 **while moving**:
-  «Выключить видео» stays on screen when the rest is hidden and acts on the first touch; with the knob tilt up shows
-  the panels with focus on it. A finger may slip inside it (`holdTap`), and the tap also counts when the car starts or
-  stops under the finger; sliding off it shows the panels. Parked it hides too («Не показывать в пути»). The offline
+  Hidden panels draw nothing, take no hits and no focus, and time updates do not touch them, also in mode 3 while
+  moving: the player has no off button (ADR-0020 revision 6, 0.1.7). The offline
   banner is not shown over the picture. Play/pause shows the wish (`wantPlay`), so a seek or a re-open does not flip
   it; a seek back from the end goes on playing (the next episode is not started); a buffering message appears after 1
   s.
@@ -170,11 +184,12 @@ ADR-0021 + [CORE_API.md](CORE_API.md) (Core contract), [PLAYER_CLIENT.md](PLAYER
   mode (blue bubble, a hint in place of the buttons); turning moves the target 10 s per step, and 30 s, 1, 2, 5 min when
   turned quickly or for long (never more than 1/24 of the film; a pause of 0.5 s or the other direction starts at 10 s
   again); a press goes there. Back, a long press, a tilt, a touch or 8 s without input give up. No known duration, an
-  error or a stall: the line takes no input. In motion it works where the −10 / +10 buttons do. In mode 3 while moving a
-  tilt up from the buttons goes past the line straight to «Выключить видео».
+  error or a stall: the line takes no input. In motion it works where the −10 / +10 buttons do.
 - **Settings** (two columns): profile/language, TMDB (built-in key note, «Проверить», «Другой DNS для TMDB»; no key or address entry, ADR-0026, ADR-0031), parsers
   (list, add/edit/delete, enable, priority, test), TorrServers (list, primary, test), player (resume,
-  auto-next, seek step, «Язык озвучки» (Русский / Любой / Оригинал; English interface: English first), max resolution, HEVC, **«Воспроизведение в движении»**), network,
+  auto-next, seek step, «Язык озвучки» (Русский / Любой / Оригинал; English interface: English first), max resolution, HEVC,
+  «Видео на весь экран», **«Воспроизведение в движении»**; no item for the car's media display: since 0.1.7 the title and
+  poster are always sent, `player.carInfo` is a legacy key Core ignores), network,
   cache (clear), diagnostics, about (versions, TMDB notice in RU and EN, no-content notice).
 - **Consent page** (ADR-0020): opens only while parked, closes when the car moves; «Принимаю» only
   after scrolling to the end; saves `playback.vimConsent {version}` and the mode in one `settings.set`.
@@ -199,10 +214,46 @@ ADR-0021 + [CORE_API.md](CORE_API.md) (Core contract), [PLAYER_CLIENT.md](PLAYER
   Core's first net.state can arrive before the link listens. Rows that failed name a network reason.
 - **Editors** (parser / TorrServer): focus starts on the first field; «← Назад», the title and Сохранить /
   Удалить / Отмена share the title row so nothing is under the 638 px edge.
+- **Errors: the error rule** (owner, 0.1.6 car report; ADR-0028 revision 2; `screen_kit.js`). Every error the
+  UI shows in a window, panel or note is KNOWN or UNKNOWN, decided by one helper, `kit.errorInfo(app, e)` →
+  `{code, known, text}`, over one table (the `err.*` strings of `cd_strings.js`, RU and EN):
+  - KNOWN (a mapped code: `not_configured` with its detail, `auth`, `unreachable`, `timeout`, `tls`, `dns`,
+    `rate_limited`, `not_found`, `expired`, `no_video`, `busy`, `bad_session`, `source_refused`,
+    `ECLOSED`, `ETIMEDOUT`, the player's `network` / `source_gone` / `bad_media` / `unsupported_*_codec`;
+    `upstream` only when the detail has the remote HTTP status, e.g. `parser:<id> HTTP 502`): the message, with
+    what to do where obvious. No report button.
+  - UNKNOWN (`internal`, `player_down` (CINEDRIVE's own player gone or crashed), `bad_args`, `bad_state`, `unknown_cmd`, `too_large`, `read_only`, `too_long`,
+    `ECONFIG`, `ui_build`, `player_timeout`, the player's `bad_url` / `decoder_init` / `out_of_memory` /
+    `bad_json` / `bad_request` / `not_implemented` / `hello_required` / `short_audio` / `no_audio`;
+    `upstream` without an HTTP status: Core's catch-all for an exception in its own client code or an answer it
+    could not read, even when it names the service (`tmdb`, `torrserver:<id>`, `parser:<id>`, `relay`); any code without a string, a
+    missing or malformed code): «Неизвестная ошибка: <code>» plus «Сообщить разработчику», which opens the
+    report preview (`kit.errorReport` builds its arguments: kind `error`, the origin the contract has for the
+    screen, else `diagnostics` with the screen in `error.screen`, code `<screen>.error:<code>`, the operation,
+    the text shown, the detail). When the button cannot be offered (moving or the park gate unknown, Core not
+    up, a Core without `report`) a short dim line says why (`kit.reportControl`, key `<key>:why`) and the
+    reason goes to the UI log once; the button is never just missing.
+  - Where: whole-screen load failures (Home, Browse, Filter, Search, Library, Details, Person:
+    `kit.errorBox`), failed rows (`kit.cardRow`, beside «Повторить»; the Home hero), the episode list, the
+    Sources status and failure note (`src:report`), the player error state (`pl:report`, parked only; no dim
+    line there: the status line names the error and, when the button cannot be offered, why), a failed «Проверить» in Settings, the host's error frame of a
+    screen whose build threw (beside «Назад», `host.errorExtra`; no raw exception text on screen, the message
+    goes to the log and to the report's detail, which Core redacts). Provider chips in Sources name the
+    provider's error instead of a bare «ошибка»; an UNKNOWN one adds `src:report` (`sources.providerFailed:<code>`).
+  - Toasts stay short. An UNKNOWN error that only a toast shows (a failed save, cache clear, bookmark, history
+    removal, a pager page, a player command; `kit.toastError`) adds «· сообщить: Настройки → Диагностика» and
+    is kept as `app.lastError` for 30 minutes (`kit.lastError`): Diagnostics shows it with its age («Последняя
+    неизвестная ошибка … (N мин назад)») and its «Отправить отчёт» carries it; a sent or queued report drops it.
+    A toast too long for the screen wraps to two lines inside the safe area.
+  - Diagnostics: «Отправить отчёт» is ALWAYS in the header row (fits the 1790x638 layer with about 47 px to
+    spare). When the report cannot be sent now its press shows the reason in a toast (no preview) and the dim
+    line below the header says it («Отчёт можно отправить только на стоянке: <the gate's reason in words>»,
+    «служба CINEDRIVE не отвечает», «Эта версия службы не принимает отчёты»); Core's 'up' rebuilds the screen. UNVERIFIED ON CAR: why the button was missing on the owner's 0.1.6 car (most likely
+    the park gate read not parked; not proven).
 - **Отчёт разработчику** (`screen_report.js`, ADR-0028, docs/CORE_API.md §9.2): «Сообщить разработчику» on
-  persistent UI only (the Sources failure note, the player error state, a failed «Проверить» in Settings under
-  its result, «Отправить отчёт» in Diagnostics; never on a toast). Offered only when Core announces `report`
-  (API 1.2), Core is up and the car is parked (`kit.canReport`); `app.openReport` refuses while moving.
+  persistent UI only, for UNKNOWN errors (the error rule above), and «Отправить отчёт» in Diagnostics; never on
+  a toast. Offered only when Core announces `report` (API 1.2), Core is up and the car is parked
+  (`kit.canReport`); `app.openReport` refuses while moving.
   The screen calls `report.preview` (kind error|manual, origin, the failure: code such as
   `sources.playFailed:<core code>` / `player.error:<code>` / `settings.test:<status>`, cause, operation,
   time, the item's title, the text the user saw; app version, screen, park state, driving mode; the last ≤ 80
@@ -278,8 +329,11 @@ ADR-0021 + [CORE_API.md](CORE_API.md) (Core contract), [PLAYER_CLIENT.md](PLAYER
 
 Rules while moving (all tested by pressing the real buttons, `test/drive_moving.test.js`):
 
-- **Off works at once, also while moving.** In mode 3 the player shows «Выключить видео»
-  (`pl:vimOff`; always on screen while moving, parked «Не показывать в пути» with the panels): the UI switches to «Пауза» itself at once (`app.driveOff`, also without Core), op 19 goes
+- **Off works at once, also while moving.** The player has **no off button** (ADR-0020 revision 6, 0.1.7: the owner
+  removed «Выключить видео» / «Не показывать в пути», as RideTube has none). While moving the ways to stop the film are
+  «Пауза» in the player and, in Settings → «Воспроизведение в движении» (open in motion in armed mode 3, revision 4),
+  «Пауза» or «Отозвать согласие». Either of these Settings rows switches the UI to «Пауза» itself at once (`app.driveOff`,
+  also without Core), op 19 goes
   in the next frame and the sound pauses; `playback.drivingMode = pause` is saved then, and again when Core is
   back if that failed (toast «Выключено. Сохранится, когда сервис ответит»). Mode 3 in Core's old values counts
   as «Пауза» until the user accepts the agreement again. The off survives a UI restart: the app's data keeps whether mode 3 is allowed (`driveVideo`, ADR-0020 rev 4); without it (wiped data)

@@ -14,8 +14,19 @@ const api = require('../../../packages/core_api/schemas');
 
 const wait = ms => new Promise(r => setTimeout(r, ms));
 
-/** Opens a movie's sources with the FAKE Core and no player: playback.prepare fails (player_down). */
-async function failedPlay(h) {
+/**
+ * Opens a movie's sources with the FAKE Core and no player and starts the first source. playback.prepare
+ * fails with an UNKNOWN error (upstream 'relay': a fault of CINEDRIVE itself, the error rule) unless
+ * known === true: then the FAKE Core's own player_down (no player socket) stays.
+ */
+async function failedPlay(h, known) {
+    if (known !== true) {
+        const call = h.app.core.call.bind(h.app.core);
+        h.app.core.call = function (name) {
+            if (name === 'playback.prepare') return Promise.reject(Object.assign(new Error('FIXTURE relay'), { code: 'upstream', detail: 'relay' }));
+            return call.apply(null, arguments);
+        };
+    }
     h.app.open('sources', { item: { tmdbType: 'movie', tmdbId: 900002 }, title: 'FIXTURE movie', autoplay: false, resume: false });
     await h.settle(); await wait(30); await h.settle();
     const s = h.top();
@@ -119,7 +130,7 @@ describe('«Сообщить разработчику» flows (FAKE Core)', () =
             assert.strictEqual(calls['report.send'] || 0, 0, 'nothing sent by opening the preview');
             const body = JSON.parse(r.model.preview.text);
             assert.strictEqual(body.origin, 'sources');
-            assert.strictEqual(body.error.code, 'sources.playFailed:player_down');
+            assert.strictEqual(body.error.code, 'sources.playFailed:upstream');
             assert.strictEqual(body.error.title, 'FIXTURE movie');
             assert.strictEqual(body.drive.park, 'parked');
             assert.strictEqual(body.drive.screen, 'sources');
@@ -127,7 +138,7 @@ describe('«Сообщить разработчику» flows (FAKE Core)', () =
             assert.strictEqual(h.host.focus.currentKey, 'rep:b0', 'focus on the content, not on «Отправить»');
             // the body on screen: every line of the readable form is drawn somewhere in the blocks
             const texts = []; h.find('rep:body').walk(n => { if (n.kind === 'text') texts.push(n.props.text); });
-            assert.ok(texts.indexOf('code: sources.playFailed:player_down') >= 0, 'error code shown');
+            assert.ok(texts.indexOf('code: sources.playFailed:upstream') >= 0, 'error code shown');
             assert.ok(texts.length >= r.model.lines.length);
             h.press('rep:send'); await h.settle();
             assert.strictEqual(calls['report.send'], 1);
@@ -244,6 +255,7 @@ describe('«Сообщить разработчику» flows (FAKE Core)', () =
             h.gate.set(false); await h.settle();
             assert.strictEqual(h.top(), s);
             assert.ok(!h.find('src:report'), 'not offered while driving');
+            assert.ok(/только на стоянке/.test(h.find('src:report:why').props.text), 'a dim line says why');
             assert.strictEqual(h.app.openReport({}), null);
             assert.strictEqual(h.top().id, 'sources');
             h.gate.set(true); await h.settle();
@@ -258,29 +270,42 @@ describe('«Сообщить разработчику» flows (FAKE Core)', () =
             assert.ok(h.find('rep:send') && h.find('rep:body'), 'back at a stop: the preview again');
         } finally { await h.stop(); }
     });
-    it('a Core without the report command (API 1.1): no buttons', async () => {
+    it('a Core without the report command (API 1.1): no error buttons; Diagnostics keeps its button, which says why', async () => {
         const h = await startHarness();
         try {
             h.app.core.hello.caps = h.app.core.hello.caps.filter(c => c !== 'report' && c !== 'api/1.2');
             await failedPlay(h);
             assert.ok(h.top().model.note && !h.find('src:report'));
+            assert.strictEqual(h.find('src:report:why').props.text, 'Эта версия службы CINEDRIVE не принимает отчёты');
             h.app.open('diag'); await h.settle();
-            assert.ok(!h.find('diag:report'));
+            assert.ok(h.find('diag:report'), 'Diagnostics: the button is always there');
+            assert.strictEqual(h.find('diag:report:why').props.text, 'Эта версия службы CINEDRIVE не принимает отчёты');
+            h.press('diag:report'); await h.settle();
+            assert.strictEqual(h.top().id, 'diag', 'no preview');
+            assert.strictEqual(h.find('toast:label').props.text, 'Эта версия службы CINEDRIVE не принимает отчёты');
         } finally { await h.stop(); }
     });
-    it('Settings: a failed «Проверить» offers the button under its result; origin settings', async () => {
+    it('Settings: a KNOWN failed «Проверить» (DNS) is its result alone; an UNKNOWN one offers the button under its result; origin settings', async () => {
         const h = await startHarness({ netFault: 'dns' });
         try {
             h.app.open('settings', { cat: 'parsers' }); await h.settle();
             const btn = h.top().model && h.find('set:testbtn:parser:' + h.fake.settings.parsers[0].entryId);
             h.press(btn.key); await h.settle();
             const k = 'parser:' + h.fake.settings.parsers[0].entryId;
+            assert.ok(/DNS/.test(h.find('set:testres:' + k).props.text), h.find('set:testres:' + k).props.text);
+            assert.ok(!h.find('set:report:' + k) && !h.find('set:report:' + k + ':why'), 'a known error: no button');
+            const call = h.app.core.call.bind(h.app.core);
+            h.app.core.call = function (name) {
+                if (name === 'settings.test') return Promise.reject(Object.assign(new Error('FIXTURE'), { code: 'internal' }));
+                return call.apply(null, arguments);
+            };
+            h.press(btn.key); await h.settle();
+            assert.strictEqual(h.find('set:testres:' + k).props.text, 'Проверка: Неизвестная ошибка: internal');
             assert.ok(h.find('set:report:' + k), 'button under the failed result');
             h.press('set:report:' + k); await h.settle();
             const body = JSON.parse(h.top().model.preview.text);
             assert.strictEqual(body.origin, 'settings');
-            assert.strictEqual(body.error.code, 'settings.test:dns');
-            assert.strictEqual(body.error.cause, 'ENOTFOUND');
+            assert.strictEqual(body.error.code, 'settings.test:internal');
             assert.strictEqual(body.error.operation, 'settings.test:parser');
         } finally { await h.stop(); }
     });
@@ -302,6 +327,14 @@ describe('«Сообщить разработчику» flows (FAKE Core)', () =
             await h.settle(); await wait(30); await h.settle();
             const p = h.top();
             assert.ok(p.model.error, 'no player: error state');
+            // no player socket (player_down): CINEDRIVE's own player is not there, an UNKNOWN error (the error rule)
+            assert.strictEqual(p.model.error.code, 'player_down');
+            assert.ok(h.find('pl:retry') && h.find('pl:report'));
+            // a KNOWN one: named in the status line, no report button
+            p.model.error = Object.assign({}, p.model.error, { code: 'source_gone' }); h.host.refresh(p); await h.settle();
+            assert.ok(h.find('pl:retry') && !h.find('pl:report'));
+            // an UNKNOWN one (the error rule): «Сообщить разработчику» beside «Повторить»
+            p.model.error = Object.assign({}, p.model.error, { code: 'decoder_init' }); h.host.refresh(p); await h.settle();
             assert.ok(h.find('pl:retry') && h.find('pl:report'));
             assert.ok(!h.find('pl:rew2') && !h.find('pl:fwd2'), 'room for the error buttons');
             const ctl = h.find('pl:ctl').frame, safe = h.host.view.safe;
@@ -313,7 +346,7 @@ describe('«Сообщить разработчику» flows (FAKE Core)', () =
             assert.strictEqual(a.origin, 'player');
             assert.strictEqual(a.error.at, errAt, 'the report carries the error time, not the time of the press');
             assert.ok(Date.now() - a.error.at >= 30);
-            assert.ok(/^player\.error:/.test(a.error.code), a.error.code);
+            assert.strictEqual(a.error.code, 'player.error:decoder_init');
             h.gate.set(false); await h.settle();
             assert.ok(!h.find('pl:report'));
         } finally { await h.stop(); }

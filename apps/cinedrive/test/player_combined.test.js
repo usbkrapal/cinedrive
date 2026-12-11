@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 'use strict';
-// The player's panels, full screen and seeking together with the film's sound: the real player screen, sound bridge
-// and car adapter (media_audio_mgu.js) on the EMULATED MediaPlayer, a FAKE film player with the native state rules
-// (no seek while a session opens, `pause` during a seek is kept), FAKE Core, renderer link, gate and clock. Desk only.
+// The player's panels, full screen and seeking together with the film's sound (0.1.7 PCM): the real player screen, PCM
+// bridge (pcm_bridge.js) and car route (pcm_route_mgu.js) on the EMULATED AudioManager + MediaPlayer, a FAKE film player
+// with the native state rules (no seek while a session opens, `pause` during a seek is kept) that speaks the frozen PCM
+// contract (audioOut, carCard), FAKE Core, renderer link, gate and clock. Desk only.
+// The film is HEARD when the FAKE player writes PCM (its device open, Playing) and our AudioManager route is connected.
 const assert = require('assert'), EventEmitter = require('events');
 const { describe, it } = require('../../../test/run');
 const { startHarness, fakeKitCtx, fakeGate } = require('./harness');
@@ -12,8 +14,7 @@ const { FakeLink, fakeClock } = require('../../../packages/ui/test/fake_link');
 const ui = require('../../../packages/ui');
 const SM = require('../settings_model');
 const { HIDE_MS } = require('../player_osd');
-const { createMguMediaAudio } = require('../../../packages/platform/media_audio_mgu');
-const { createEmuMediaPlayer } = require('../../../packages/platform/emu_media_player');
+const { createEmuPcmRoute } = require('../../../packages/platform/pcm_route_emu');
 const { createFakeFilmPlayer, perr } = require('../../../packages/platform/test/fake_film_player');
 
 const SAFE = { x: 108, y: 82, w: 1790, h: 638 }, FULL = { x: 84, y: 0, w: 1836, h: 720 };
@@ -22,11 +23,11 @@ const S = 1000, MIN = 60000, DUR = 7200000, STEP = 50;
 const MOVIE = { tmdbType: 'movie', tmdbId: 900002 }, EPISODE = { tmdbType: 'tv', tmdbId: 950001, season: 1, episode: 1 };
 const AUDIO = [{ index: 1, lang: 'rus', codec: 'aac', selected: true }, { index: 2, lang: 'eng', codec: 'aac' }];
 const RUN1 = '1'.repeat(16), RUN2 = '2'.repeat(16);
-const RESTORING = 'Восстанавливаем звук…', NO_SOUND = 'Без звука: плеер автомобиля не отвечает';
+const RESTORING = 'Восстанавливаем звук…', NO_SOUND = 'Нет звука: вывод завис, перезапустите фильм';
 
 /** FAKE native player for the player screen. hold: 'seek' / 'open' stays in Seeking / Connecting until go(). */
 function filmPlayer(clock, timers, o) {
-    const p = createFakeFilmPlayer(clock, Object.assign({ duration: DUR }, o)), set = p.set, start = p.start, seek = p.seek;
+    const p = createFakeFilmPlayer(clock, Object.assign({ duration: DUR, timers: timers }, o)), set = p.set, start = p.start, seek = p.seek;
     let want = true, finishing = false, go = null, opening = false;
     p.seeks = []; p.opens = []; p.cmds = []; p.hold = null;
     p.set = (state, why) => {
@@ -73,21 +74,24 @@ async function film(o, fn) {
     try {
         if (o.mode === 'videoForPassengers') assert.ok(await h.app.driveOn({ 'playback.vimConsent': { version: SM.CONSENT_VERSION }, 'playback.drivingMode': o.mode }));
         else if (o.mode) assert.ok(await h.app.driveOn({ 'playback.drivingMode': o.mode }));
-        const T = h.clk.timers, c = filmPlayer({ now: h.clk.now }, T, o.film), flat = Object.assign({ now: h.clk.now, lengthOf: c.lengthOf }, T);
-        const car = createEmuMediaPlayer(flat), audio = createMguMediaAudio(Object.assign({ signals: car, monoMs: h.clk.now }, T));
-        h.app.platform.createMediaAudio = () => audio;
+        const T = h.clk.timers, c = filmPlayer({ now: h.clk.now }, T, o.film);
+        const route = createEmuPcmRoute(Object.assign({ monoMs: h.clk.now, now: h.clk.now, emu: { lengthOf: () => 3600000, idleRouteMs: 0 } }, T)), car = route.emu;
+        // idleRouteMs 0: the HMI's 10 s rule (a media route without playback goes) is off here; pcm_route / pcm_bridge tests have it
+        h.app.platform.createPcmRoute = () => route;
         h.app.player.ensure = () => Promise.resolve(c);
         const call = h.app.call;
         h.app.call = (name, a, x) => (name === 'diag.status' && o.relay ? Promise.resolve({ runId: t.coreRun }) : name === 'playback.prepare' ? new Promise(res => { t.ready = () => res({ status: 'ready', session: 'c'.repeat(32), startMs: a.startMs, relayRun: o.relay ? t.coreRun : undefined }); }) : call(name, a, x));
         const t = {
-            h: h, c: c, car: car, audio: audio, coreRun: RUN1,
+            h: h, c: c, car: car, route: route, coreRun: RUN1,
             flush: async () => { for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r)); },
             /** Film time in small steps; each(): checked after every step. */
             run: async (ms, each) => { for (let i = 0; i < ms; i += STEP) { h.clk.advance(STEP); await t.flush(); if (each) each(); } },
             until: async (cond, ms, what) => { for (let i = 0; i < ms; i += STEP) { if (cond()) return i; await t.run(STEP); } return assert.fail('not within ' + ms + ' ms: ' + what); },
-            /** The place in the film that is heard now, or null. */
-            heard: () => { const x = car.heard(); return x ? c.files[Number(/a-(\d+)/.exec(x.path)[1])].startMs + x.ms : null; },
-            inSync: what => { const a = t.heard(); assert.ok(a !== null && Math.abs(a - c.pos()) < 400, what + ': heard ' + a + ', picture ' + c.pos()); },
+            /** The place in the film that is heard now (the player's PCM follows its own clock), or null. */
+            heard: () => (c.pcmWriting() && car.mineNow().some(x => !x.connectionState || x.connectionState === 'CS_CONNECTED') ? c.pos() : null),
+            inSync: what => assert.ok(t.heard() !== null, what + ': heard'),
+            /** audioOut commands so far */
+            outs: () => c.pcm.cmds.slice(),
             sounds: what => t.until(() => t.heard() !== null, 5000, what).then(() => t.run(500)).then(() => t.inSync(what)),
             hidden: () => h.top().osd.hidden(),
             hide: async () => { await t.until(t.hidden, HIDE_MS + 2000, 'panels hidden'); await t.run(100); t.covered('hidden'); },
@@ -110,98 +114,78 @@ async function film(o, fn) {
 const test = (name, o, fn) => it(name, done => { done.timeout(60000); return film(o, fn); });
 
 describe('sound notices and the full-screen film', () => {
-    test('file changes alone never bring the panels back', { film: { lead: 20000 } }, async t => {
+    test('the card and the sound events alone never bring the panels back', {}, async t => {
         await t.hide();
-        const n = t.car.car.opened.length;
         await t.run(60000, () => assert.ok(t.hidden()));
-        assert.ok(t.car.car.opened.length >= n + 3, 'files were changed');
-        t.covered('all the time'); t.inSync('after the changes');
+        assert.ok(t.car.car.opened.length >= 1 && /card-1\.aac$/.test(t.car.car.opened[0].path), 'the silent card plays');
+        assert.deepStrictEqual(t.outs(), ['on:media_sink'], 'one PCM stream all along');
+        t.covered('all the time'); t.inSync('after a minute');
     });
-    [null, 'videoForPassengers'].forEach(mode => test('trouble with the sound shows its line and the strip for 4 s each, then full screen again' + (mode ? ', moving' : ''), { mode: mode, film: { lead: 20000 } }, async t => {
+    [null, 'videoForPassengers'].forEach(mode => test('trouble with the sound shows its line and the strip for 4 s each, then full screen again' + (mode ? ', moving' : ''), { mode: mode }, async t => {
         if (mode) { t.h.gate.set(false); await t.run(100); }
         await t.hide();
-        t.car.car.sw.neverStarts = true;
-        await t.until(() => t.status() === RESTORING, 30000, RESTORING);
+        await t.run(9000);              // a failure within 5 s of the card's start is taken for a conflict with it (pcm_bridge.js)
+        t.c.pcmEvent({ state: 'failed', reason: 'alsa_write', err: -5 });
+        await t.until(() => t.status() === RESTORING, 3000, RESTORING);
         await t.run(100); t.strip(RESTORING, true);
         await t.until(t.hidden, HIDE_MS + 500, 'hidden again'); await t.run(100); t.covered('still restoring');
-        await t.until(() => t.status() === NO_SOUND, 40000, NO_SOUND);
+        t.c.pcmEvent({ state: 'failed', reason: 'alsa_stuck' });
+        await t.until(() => t.status() === NO_SOUND, 3000, NO_SOUND);
         await t.run(100); t.strip(NO_SOUND, true);
+        assert.ok(!t.h.find('pl:soundReport'), 'a known reason: no report button');
         await t.hide();
         await t.run(30000, () => assert.ok(t.hidden(), 'told once'));
         assert.deepStrictEqual([t.c.state, t.c.cmds], ['Playing', []], 'the film goes on');
     }));
-    test('a notice under a finger on «Выключить видео»: the tap still counts', { mode: 'videoForPassengers', film: { lead: 20000 } }, async t => {
-        t.h.gate.set(false); await t.run(100);
-        await t.hide();
-        const f = t.h.find('pl:vimOff').frame, p = [f.x + f.w / 2, f.y + f.h / 2];
-        t.touch(1, p);
-        t.car.car.connections = []; t.car.car.connectReply = { amError: 'E_NOT_POSSIBLE' };
-        t.audio.emit('stalled', { fileId: t.audio.file.fileId, start: false });
-        await t.until(() => t.status() === RESTORING, 2000, 'the notice');
-        t.touch(3, p); await t.run(100);
-        t.strip('off', false);
-        assert.strictEqual(t.c.state, 'Paused');
-    });
-    test('a notice during a drag and in the seek mode keeps the chosen place', { film: { lead: 20000 } }, async t => {
+    test('a notice during a drag and in the seek mode keeps the chosen place', {}, async t => {
+        await t.run(9000);
+        t.h.top().osd.show(); t.h.clk.advance(1);
         for (const by of ['touch', 'knob']) {
             t.c.seeks.length = 0;
             if (by === 'touch') { t.touch(1, t.at(20 * MIN)); t.touch(2, t.at(60 * MIN)); } else t.seekMode(3);
             const ms = t.m().scrub.ms;
-            t.audio.emit('stalled', { fileId: t.audio.file.fileId, start: false });
+            t.c.pcmEvent({ state: 'failed', reason: 'alsa_write', err: -5 });
             await t.flush(); t.h.clk.advance(1);
             assert.strictEqual(t.status(), RESTORING);
             assert.deepStrictEqual(t.m().scrub, { by: by, ms: ms });
             if (by === 'touch') t.touch(3, t.at(60 * MIN)); else t.knob({ press: 'short' });
             assert.deepStrictEqual(t.c.seeks, [ms]);
+            t.c.pcmEvent({ state: 'playing' });
             await t.run(400); await t.sounds('after the seek');
             assert.ok(t.heard() > ms - 400);
         }
     });
 });
 
-describe('seeking while a sound file change is running', () => {
-    /** The change is asked; the player's answer waits for t.answer(). */
-    async function changing(t) {
-        const cut = t.c.audioCut;
-        t.c.audioCut = a => { t.c.audioCut = cut; return new Promise((res, rej) => { const r = cut(a); t.answer = () => r.then(res, rej); }); };
-        t.answer = null;
-        await t.until(() => t.answer, 30000, 'a file change');
-        t.files = t.car.car.opened.length;
-        t.h.top().osd.show(); t.h.clk.advance(1);
-    }
+describe('seeking with PCM sound: the device stays open, the sound follows the picture', () => {
     const far = { '+10': t => t.h.press('pl:fwd'), 'a far tap on the line': t => { t.touch(1, t.at(90 * MIN)); t.touch(3, t.at(90 * MIN)); }, 'a far tap back': t => { t.touch(1, t.at(MIN)); t.touch(3, t.at(MIN)); } };
-    Object.keys(far).forEach(name => test(name + ': the old place is never opened, the sound follows the picture', { film: { lead: 20000 } }, async t => {
-        await changing(t);
+    Object.keys(far).forEach(name => test(name + ': silent while seeking, heard at the new place, no new audioOut', {}, async t => {
+        t.c.hold = 'seek';
         far[name](t);
         assert.strictEqual(t.c.seeks.length, 1);
-        await t.flush();
+        await t.run(100);
         assert.strictEqual(t.heard(), null, 'silent while seeking');
-        t.answer(); await t.run(200);
-        assert.strictEqual(t.car.car.opened.length, t.files, 'the late file of the old place is not played');
+        t.c.hold = null; t.c.go();
         await t.run(300); await t.sounds('the new place');
         assert.ok(Math.abs(t.c.pos() - t.c.seeks[0]) < 5000);
+        assert.deepStrictEqual(t.outs(), ['on:media_sink']);
     }));
-    ['drag', 'knob'].forEach(by => test('a cancelled ' + by + ': no seek, the change goes on without a gap', { film: { lead: 20000 } }, async t => {
-        await changing(t);
+    ['drag', 'knob'].forEach(by => test('a cancelled ' + by + ': no seek, no gap in the sound', {}, async t => {
         if (by === 'drag') { const p = t.at(90 * MIN); t.touch(1, p); t.touch(2, [p[0], p[1] - 200]); t.touch(3, [p[0], p[1] - 200]); } else { t.seekMode(5); t.knob({ press: 'long' }); }
         assert.strictEqual(t.m().scrub, null);
-        t.answer();
         let gap = 0;
         await t.run(5000, () => { if (t.heard() === null) gap += STEP; });
-        assert.ok(gap <= 200, 'without sound for ' + gap + ' ms');
-        assert.strictEqual(t.car.car.opened.length, t.files + 1);
+        assert.strictEqual(gap, 0, 'without sound for ' + gap + ' ms');
         assert.deepStrictEqual(t.c.seeks, []);
-        t.inSync('the next file');
     }));
-    test('quick presses during a change end in one start at the last place', { film: { lead: 20000 } }, async t => {
-        await changing(t);
-        const n = t.car.car.opened.length;
+    test('quick presses end at the last place with the same open device', {}, async t => {
         for (let i = 0; i < 6; i++) { t.h.press('pl:fwd2'); await t.run(100); }
-        t.answer(); await t.run(400); await t.sounds('the last place');
+        await t.run(400); await t.sounds('the last place');
         assert.strictEqual(t.c.seeks.length, 6);
         assert.strictEqual(t.c.seeks[5] - t.c.seeks[0], 150 * S);
         assert.ok(t.c.pos() >= t.c.seeks[5] && t.c.pos() < t.c.seeks[5] + 5000);
-        assert.strictEqual(t.car.car.opened.length, n + 1);
+        assert.deepStrictEqual(t.outs(), ['on:media_sink']);
+        assert.deepStrictEqual(t.car.mineNow().map(c => c.sourceID), [901], 'one route all along');
     });
 });
 
@@ -235,11 +219,11 @@ describe('a call or another source takes the sound during a full-screen film', (
         if (popup) { await t.run(1000); t.h.host.setVisible(true); }
         await t.run(100);
         t.strip(why, true);
-        assert.ok(t.h.find('pl:toggle').isShown() && t.h.find('pl:vimOff').isShown());
-        const n = t.car.car.opened.length;
+        assert.ok(t.h.find('pl:toggle').isShown() && !t.h.find('pl:vimOff'), 'controls, no off button (ADR-0020 rev 6)');
+        const n = t.outs().length;
         t.touch(1, t.at(60 * MIN)); t.touch(3, t.at(60 * MIN));          // a seek does not take the sound back
         await t.run(10000);
-        assert.deepStrictEqual([t.c.state, t.heard(), t.car.car.opened.length], ['Paused', null, n]);
+        assert.deepStrictEqual([t.c.state, t.heard(), t.outs().length], ['Paused', null, n]);
         t.strip('still paused', true);
         assert.ok(t.h.find('pl:statusBox').isShown());
         assert.strictEqual(t.h.find('pl:status').props.text, 'Нажмите «Пуск», чтобы продолжить');
@@ -265,7 +249,7 @@ describe('the car starts moving during a film with sound (ADR-0020): picture, so
         'a drag': { begin: t => { t.touch(1, t.at(20 * MIN)); t.touch(2, t.at(60 * MIN)); }, end: t => t.touch(3, t.at(60 * MIN)), seek: true },
         'the seek mode': { begin: t => t.seekMode(3), end: t => t.knob({ press: 'short' }), seek: true },
         'a running seek': { begin: async t => { t.c.hold = 'seek'; t.h.press('pl:fwd2'); await t.run(100); }, end: t => { t.c.hold = null; t.c.go(); }, seek: true, silent: true },
-        'a sound start': { begin: async t => { t.car.car.sw.connectDelay = 600; t.h.press('pl:fwd2'); await t.until(() => t.c.state === 'Playing', 1000, 'playing'); await t.run(100); }, end: () => {}, seek: true, silent: true }
+        'a sound start': { begin: async t => { t.c.opts.pcmOpenMs = 600; t.h.press('pl:audio'); t.h.press('pl:track1'); await t.flush(); t.ready(); await t.until(() => t.c.state === 'Playing', 1000, 'playing'); await t.run(100); }, end: () => {}, silent: true }
     };
     [null, 'audioOnly', 'videoForPassengers'].forEach(mode => Object.keys(WHEN).forEach(name => test((mode || 'pause') + ', ' + name, { mode: mode }, async t => {
         const w = WHEN[name], picture = mode === 'videoForPassengers';
@@ -280,7 +264,7 @@ describe('the car starts moving during a film with sound (ADR-0020): picture, so
         }
         await t.flush();
         if (!w.silent) assert.strictEqual(t.heard() === null, mode === null, 'sound at once');
-        if (picture) assert.ok(t.h.find('pl:vimOff').isShown());
+        assert.ok(!t.h.find('pl:vimOff'), 'no off button (ADR-0020 rev 6)');
         let heard = 0, shown = 0;
         const watch = () => { if (t.heard() !== null) heard += STEP; if (t.picture()) shown += STEP; if (!picture) assert.strictEqual(t.h.host.covering, false); };
         await t.run(500, watch);
@@ -355,7 +339,7 @@ describe('driving starts in «Пауза»: the car is silenced without the play
         t.h.gate.set(false);
         assert.strictEqual(await heard(t, 20000), 0);
         assert.ok(t.c.state === 'Playing' && asked >= 3 && asked <= 6, asked + ' pauses');
-        assert.strictEqual(t.car.car.connections.length, 1, 'a good car keeps the route');
+        assert.strictEqual(t.car.mineNow().length, 1, 'a good car keeps the route');
         t.h.gate.set(true);
         assert.strictEqual(await heard(t, 3000), 0, 'parked, the player still hangs');
         t.c.pause = pause;
@@ -509,7 +493,7 @@ describe('a call that begins while the film has no sound of its own yet (ADR-000
         playing: async () => null,
         buffering: async t => { t.c.set('Buffering'); await t.run(100); t.later = () => t.c.set('Playing'); },
         seeking: async t => { t.c.hold = 'seek'; t.h.press('pl:fwd2'); await t.run(100); t.later = () => { t.c.hold = null; t.c.go(); }; },
-        'a sound start': async t => { t.car.car.sw.connectDelay = 300; t.h.press('pl:fwd2'); await t.until(() => t.c.state === 'Playing', 1000, 'playing'); await t.run(100); t.car.car.sw.connectDelay = 0; }
+        'a sound start': async t => { t.c.opts.pcmOpenMs = 300; t.h.press('pl:audio'); t.h.press('pl:track1'); await t.flush(); t.ready(); await t.until(() => t.c.state === 'Playing', 1000, 'playing'); await t.run(100); t.c.opts.pcmOpenMs = 50; }
     };
     Object.keys(WHEN).forEach(name => [2, 12, 60].forEach(s => test(name + ', a call of ' + s + ' s: paused, silent after it, «Пуск» plays', {}, async t => {
         await WHEN[name](t);
@@ -585,23 +569,27 @@ describe('«Пуск», then the car starts and stops before a slow player has c
 });
 
 describe('the app ends', () => {
-    ['shutdown', 'SIGTERM'].forEach(how => it(how + ' while a film sounds: PAUSE and disconnect leave at once' + (how === 'SIGTERM' ? ', then the signal goes on' : ''), () => {
+    ['shutdown', 'SIGTERM'].forEach(how => ['media_sink', 'carlife'].forEach(dev => it(how + ' while a film sounds on ' + dev + ': the card PAUSE, disconnect and the CarLife restore leave at once' + (how === 'SIGTERM' ? ', then the signal goes on' : ''), () => {
         const clk = fakeClock(), kit = fakeKitCtx(), proc = new EventEmitter(), done = [];
         kit.ctx.app = new EventEmitter();
         proc.pid = 1; proc.kill = (pid, sig) => done.push(sig);
         const r = cinedrive.start(kit.ctx, { process: proc }, { link: new FakeLink({}), timers: clk.timers, now: clk.now, env: {}, gate: fakeGate(true), connectCore: () => new Promise(() => {}), platform: { createDriveLock: lo => driveLock.create(lo) } });
-        const sig = createEmuMediaPlayer(Object.assign({ now: clk.now, lengthOf: () => 60000, pauseIgnored: true }, clk.timers));
-        const a = r.app.mediaAudio = createMguMediaAudio(Object.assign({ signals: sig, monoMs: clk.now }, clk.timers));
-        return a.reconnect().then(() => a.playFile('/run/cinedrive-media/s1/a-1.aac', { fileId: 1, lenMs: 60000 })).then(async () => {
-            for (let i = 0; i < 40; i++) { clk.advance(STEP); await new Promise(res => setImmediate(res)); }
-            assert.ok(sig.heard());
+        const route = r.app.pcmRoute = createEmuPcmRoute(Object.assign({ monoMs: clk.now, now: clk.now, emu: { lengthOf: () => 60000, pauseIgnored: true } }, clk.timers));
+        const sig = route.emu;
+        const run = async n => { for (let i = 0; i < n; i++) { clk.advance(STEP); await new Promise(res => setImmediate(res)); await new Promise(res => setImmediate(res)); } };
+        let ok = false;
+        route.connect(dev).then(() => { ok = true; });
+        return run(40).then(async () => {
+            assert.ok(ok, 'connected');
+            if (dev === 'media_sink') { route.card.play('/run/cinedrive-media/s1/card-1.aac'); await run(40); assert.ok(sig.heard(), 'the card plays'); }
+            const n = sig.car.calls.length;
             (how === 'shutdown' ? kit.ctx.app : proc).emit(how);
-            for (let i = 0; i < 4; i++) await new Promise(res => setImmediate(res));
-            assert.ok(sig.car.calls.indexOf('sendButtonEvent:PAUSE/PRESS') >= 0);
-            assert.deepStrictEqual([sig.heard(), sig.car.connections, done], [null, [], []]);
+            assert.deepStrictEqual(sig.car.calls.slice(n), dev === 'media_sink' ? ['sendButtonEvent:PAUSE/PRESS', 'sendButtonEvent:PAUSE/RELEASE', 'disconnect:50'] : ['disconnect:50', 'hookSourceAvailablityStatusChange'], 'in this very tick');
+            assert.deepStrictEqual(sig.mineNow(), []);
+            if (dev === 'carlife') assert.deepStrictEqual(sig.car.hooks.map(x => x.availability), ['A_AVAILABLE', 'A_UNAVAILABLE']);
             clk.advance(200);
             assert.deepStrictEqual(done, how === 'SIGTERM' ? ['SIGTERM'] : []);
             r.host.detach();
         });
-    }));
+    })));
 });

@@ -386,6 +386,25 @@ both speed and selector `_optional` in app.json so that install never fails.
   (`ML/README.md`). `libasound.so.2` exists on the unit (`MC/tools/airplay/prebuilt/mgu-airplay`
   imports it). VERIFIED (exists) / UNKNOWN (works for us).
 - Which codecs MediaPlayer accepts (AC-3, E-AC-3, DTS are common in torrents): **UNKNOWN**.
+- PCM into the MediaSink: media-client's receiver opens `smartx:MediaSink_AudioOut_Front_CF_48_COMBINED_STEREO_MULTICHANNEL`
+  through `dlopen` of libasound (`mmc-ro/receiver.c`, the default device; GPL-3.0, read for facts only, nothing
+  copied). REPORTED by its author as heard in a car; **UNKNOWN** for us.
+- 0.1.7 uses both PCM devices (ADR-0004 revision 5, docs/PLAYER.md §4.3b). Its open questions, all **UNKNOWN** until
+  a human runs CAR_TEST_PLAN "0.1.7 звук PCM":
+  - whether either device is audible from our player uid; which one the car takes first;
+  - the MediaSink lock name `/run/smartx/smartx_MediaSink_AudioOut_Front_CF_48_COMBINED_STEREO_MULTICHANNEL_p.lock`
+    (**INFERRED** from the CarLife lock name), whether it exists before an open and who owns it;
+  - whether the `mgu_alsa` group exists on 23w24, its gid, and that a writer with it as primary group passes SmartX;
+  - whether BMW's MediaPlayer playing our silent card on the same MediaSink conflicts with our PCM (detected:
+    `device_open -16` or `alsa_write` within 5 s of the card → the card is turned off);
+  - whether copying L/R into all 8 MediaSink channels is right (bass, centre) and the cabin latency behind SmartX
+    (the compiled-in offset is 0);
+  - whether the AudioManager connect of CarLifeMedia 287 needs HMI focus, and the spoofed availability's side effects.
+- What the logs will prove: the player's `pcm: open route=.. device=.. ch=.. buffer_ms=.. period_ms=.. lock=.. gid=..`
+  line (the device opened, the lock state and gid), `pcm: stats written= … xruns= starves= stalls= snaps= delay_ms=
+  drift_ms=` every 10 s (the device consumes in real time), `audioOut failed <reason>` events (why not), the launcher's
+  `smartxGid` in `--check` / status.json, and the report's `pcm:` / `pcm try:` / `carlife spoof=` lines. None of these
+  says the sound was **audible**: only a human in the car can.
 
 ## 9. Hardware video decode (for the player)
 
@@ -583,6 +602,7 @@ measurement.
 | Gear / selector signals | | MC `parkgate.js` | yes |
 | BMW MediaPlayer `playFile` audio | yes: RT (log reports from cars) | MC | codecs (AC-3/DTS) |
 | PCM via SmartX / CarLifeMedia | | MB/ML audio bridge | yes: speakers unverified |
+| PCM via SmartX / MediaSink (8 ch) | | MC receiver (reported heard by its author) | yes: everything for our app (0.1.7) |
 | Store schema-1 build and schema-2 Releases catalog | yes: RT, ML installed from Store | | |
 | Tool with own uid + `internet`/`uids` via mgu-uplink | yes: RT fetch uid; ML/MB backend uid | | behaviour with App Privacy 1.7.2 |
 | recmgr: reboot needed after first tool install | yes: ML/MB Store reboot request | | |

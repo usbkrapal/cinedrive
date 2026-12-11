@@ -2,7 +2,7 @@
   "id": "cinedrive",
   "title": "CINEDRIVE",
   "description": "Ранняя версия в разработке. Нативный видеоплеер для центрального экрана iDrive 7: каталог, поиск источников и просмотр только на стоянке. Контент не входит в приложение: источники и серверы не установлены, их указывает сам пользователь (свой парсер, свой TorrServer). Ключ TMDB для каталога встроен в сервис, вводить его не нужно.",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "vendor": "custom",
   "loggingId": "OACD",
   "iconGlyph": "CD",
@@ -30,14 +30,19 @@
     "org.genivi.am.commandinterface.CommandControl": {
       "_instances": "1",
       "_methods": ["connect", "disconnect", "getListMainSources", "getListMainSinks", "getListMainConnections"],
-      "_optional": "звук: источник приложения на динамиках автомобиля; без него фильм идёт без звука"
+      "_optional": "звук фильма: канал автомобиля для звука плеера (MediaSink или CarLifeMedia); без него фильм идёт без звука и экран называет причину"
     },
     "de.bmw.infotainment.entertainment.mediaplayer.MediaPlayer": {
       "_instances": "OapGenericMedia",
       "playerState": "rs",
       "currentItemTime": "rs",
       "_methods": ["playFile", "sendButtonEvent", "setTime"],
-      "_optional": "звук: медиаплеер BMW; без него фильм идёт без звука"
+      "_optional": "название и постер фильма на приборной панели (тихая карточка), она же держит канал MediaSink; без него звук фильма идёт через CarLifeMedia, если MediaSink без карточки отберут, панель их не показывает"
+    },
+    "org.genivi.am.routinginterface.RoutingControlObserver": {
+      "_instances": "1",
+      "_methods": ["hookSourceAvailablityStatusChange"],
+      "_optional": "звук через CarLifeMedia: без него этот выход не пробуется"
     }
   },
   "screens": [

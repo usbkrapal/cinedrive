@@ -75,6 +75,10 @@ about an hour. `CINEDRIVE_RC_ROOT` tests the code and `dist/` player of another 
 
 REAL: TorrServer MatriX.152 over https, the torrent (1 MiB pieces), Core with its relay, UI, audio bridge and adapter,
 player. FAKE: the car's AudioManager and MediaPlayer (audio rig, variant `normal`). The app's clock runs in real time.
+**0.1.7: MediaPlayer rig, kept.** The app's film sound is the player's PCM now (ADR-0004 rev 5); `car_film.js` gives the
+app the PCM route on the FAKE car, but this rig has no PCM sink, so the film plays silent with the «Нет звука» notice:
+the picture, stall and message measurements hold, the sound columns stay empty and the sound limits fail. The 0.1.7 sound
+is measured with fake_asound by `tests/e2e/e2e_stack.js`.
 TorrServer's cache is emptied before each case, so every jump goes to a part that is not downloaded.
 
 - Link: the seeder and TorrServer -> car both send at 20, 6 or 2.5 Mbit/s (`tc netem`); the round trip car <-> TorrServer

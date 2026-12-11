@@ -96,7 +96,28 @@ PROTOCOL.md); whether it accepts group-writable 0660 written by another uid is *
 - [ ] App keeps the 1 message/s liveness rule while video runs (no 3 s hide).
 - [ ] Video memory limits: one 1280x720 video counts 2.6 MiB of the 12 MiB per app.
 
-## 4. Audio through BMW MediaPlayer (ADR-0004)
+## 4.0 Film sound as PCM into SmartX (0.1.7, ADR-0004 revision 5)
+
+Only a human in the car can say whether anything is **audible**; the lines below say what the player did.
+
+- [ ] Player log `pcm: open route=<media_sink|carlife> device=<…> ch=<8|2> buffer_ms=.. period_ms=.. lock=<missing|ok|made|foreign> gid=..`
+      once per open; note the route the car took, the lock state and the gid.
+- [ ] Player log `pcm: stats written= silence= late= xruns= starves= stalls= snaps= delay_ms= drift_ms=` every 10 s
+      while the film plays: `written` grows by about 480000 per 10 s; xruns/starves/stalls stay 0 in steady play; note
+      `delay_ms` (the device delay) and `drift_ms`.
+- [ ] On pause, seek and the end: the device is dropped (no `written` growth while paused) and kept open (no new
+      `pcm: open` after a resume).
+- [ ] Any `audioOut failed <reason> err=<n> lock=<…>` event / `pcm try: <dev> <reason>/<err|detail>` report line: the
+      reason, for each route tried.
+- [ ] Launcher: `cinedrive-launch --check` `smartxGid` / `smartxWhy`; status.json `audio {group, gid, smartxPlugin}`;
+      `id` of the running player (`/proc/<pid>/status` `Gid:` and `Groups:`): primary gid = `mgu_alsa` when present.
+- [ ] `ls -ln /run/smartx` before and after the first film: which lock files exist, their owner, group and mode
+      (`smartx_MediaSink_AudioOut_Front_CF_48_COMBINED_STEREO_MULTICHANNEL_p.lock` is an INFERRED name).
+- [ ] The card: `card-<n>.aac` in `/run/cinedrive-media/<session>/` while playing on `media_sink`; gone after stop.
+- [ ] CarLife spoof (`carlife` only): report `carlife spoof=on`; after leaving the player the source 287 availability
+      is back to what it was (the car's CarLife menu unchanged).
+
+## 4. Audio through BMW MediaPlayer (ADR-0004; 0.1.4-0.1.6, kept in the code, unused by the 0.1.7 UI)
 
 - [ ] From the CINEDRIVE app (non-root): AudioManager `CommandControl` lists `OAPGenericMedia` and
       `MediaSink_Front`; `connect` succeeds; MediaPlayer `OapGenericMedia` exists on this firmware.

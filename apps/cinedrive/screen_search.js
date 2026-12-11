@@ -83,7 +83,7 @@ function searchScreen(app) {
         } else if (m.status === 'loading') {
             pg.add(kit.cardRow(ctx, 'search:loading', app.t('common.loading'), { status: 'loading' }, null, {}));
         } else if (m.status === 'error') {
-            pg.add(kit.messageBox(ctx, 'search:msg', app.t('home.rowError'), kit.errorText(app, m.error), [{ key: 'search:retry', label: app.t('common.retry'), onPress: guard(() => run(1)) }]));
+            pg.add(kit.errorBox(ctx, 'search:msg', app.t('home.rowError'), m.error, [{ key: 'search:retry', label: app.t('common.retry'), onPress: guard(() => run(1)) }], null, { op: 'catalog.search' }));
         } else if (m.status === 'ok' && !m.items.length) {
             pg.add(kit.para(ctx, 'search:none', app.t('search.none', { q: m.query })));
         } else if (m.status === 'ok') {

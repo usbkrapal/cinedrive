@@ -14,9 +14,9 @@ TorrServer (http или https) во встроенном плеере, «Про�
 движения, отправка отчёта об ошибке разработчику («Сообщить разработчику»: сначала предпросмотр, отправка
 только после вашего «Отправить»).
 
-### Статус: экспериментальная версия 0.1.6
+### Статус: экспериментальная версия 0.1.7
 
-> **Версии 0.1.5 и 0.1.6 на автомобиле не проверены.** По сообщению владельца, на 0.1.3 в машине фильм с https
+> **Версии 0.1.5, 0.1.6 и 0.1.7 на автомобиле не проверены.** По сообщению владельца, на 0.1.3 в машине фильм с https
 > TorrServer открывается и появляется картинка, но она стоит на месте, время скачет на секунду туда и
 > обратно, звука фильма нет. В 0.1.5 путь звука сделан заново; проверено это только на компьютере
 > (0.1.4 не выпускалась, её изменения вошли в 0.1.5).
@@ -30,7 +30,7 @@ TorrServer (http или https) во встроенном плеере, «Про�
 
 Известные ограничения и изменения: [CHANGELOG.md](CHANGELOG.md), текущее состояние: [STATUS.md](STATUS.md).
 Что проверить владельцу автомобиля: [docs/CAR_TEST_PLAN.md](docs/CAR_TEST_PLAN.md). На ноутбуке весь путь
-от мастера до просмотра с настоящим плеером проходит (21 шаг в Docker); на автомобиле не проверено
+от мастера до просмотра с настоящим плеером проходит (25 шагов в Docker); на автомобиле не проверено
 ничего, в том числе картинка на дисплее, звук в динамиках, аппаратное декодирование и датчик стоянки.
 
 ### Что нужно
@@ -111,9 +111,12 @@ dubbing of each source), playback through your TorrServer (http or https) in the
 bookmarks, history, settings, a driving mode, and error reports to the developer (preview first; sent only
 after you press «Отправить»).
 
-### Status: experimental 0.1.6
+### Status: experimental 0.1.7
 
-> **0.1.5 and 0.1.6 have not been run on a car.** The owner reported that with 0.1.3 a film from an https TorrServer
+> **0.1.7 has not been run on a car, and neither has 0.1.5.** The owner ran 0.1.6 on the car (human report, recorded in
+> CHANGELOG.md "0.1.7"): film sound in sync for every codec but about half a second of silence at every change of the
+> sound file, some catalogue tiles stayed empty, «Отправить отчёт» was missing in Diagnostics; 0.1.7 is the answer to
+> that report and has not been on a car. The owner reported that with 0.1.3 a film from an https TorrServer
 > opens on the car and a picture appears, but it stands still, the shown time jumps back and forth by a
 > second and there is no film sound. 0.1.5 has a new sound path, tested only on a laptop (0.1.4 was
 > never published; its changes are part of 0.1.5). The 0.1.2
@@ -126,7 +129,7 @@ after you press «Отправить»).
 
 Changes and known limitations: [CHANGELOG.md](CHANGELOG.md); current state: [STATUS.md](STATUS.md).
 What a car owner should check: [docs/CAR_TEST_PLAN.md](docs/CAR_TEST_PLAN.md) (Russian). On a laptop the
-whole path from the wizard to playback with the real player passes (21 steps in Docker); nothing is
+whole path from the wizard to playback with the real player passes (25 steps in Docker); nothing is
 verified on a car, including the picture on the display, speaker audio, hardware decode and the park
 gate.
 

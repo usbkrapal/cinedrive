@@ -10,14 +10,14 @@
 //   build()      how they look («Float»): icons and digits straight on the film, one white round play/pause button, a
 //                thin progress line, a message in the middle. The film is dimmed only a little (SHADE); what keeps
 //                things readable is a dark edge of their own (TEXT_EDGE, EDGES).
-// ADR-0020: in mode 3 the off button is its own layer. While moving it stays on screen and takes a touch at
-// once, whatever the panels do; a finger on it keeps it there (holdTap: a slip or a label change keeps the tap).
+// ADR-0020 revision 6: there is no off button over the film (the owner removed it in 0.1.7, as in RideTube); mode 3
+// is switched off with Pause here or in Settings → «Воспроизведение в движении».
 const ui = require('../../packages/ui');
 const { Icon } = require('./player_icons');
 const { trackList } = require('./player_tracks');
 
 const HIDE_MS = 4000;
-// What the eye sees (icons, texts, the off pill) starts EDGE px from the layer's sides; hit boxes reach further out,
+// What the eye sees (icons, texts) starts EDGE px from the layer's sides; hit boxes reach further out,
 // to SIDE.
 const EDGE = 40, SIDE = 16;
 // The title row, the px above the controls where their shade runs out, the line with the times, the gap under it, the
@@ -25,7 +25,7 @@ const EDGE = 40, SIDE = 16;
 const TOP_H = 104, FADE = 36, LINE_H = 36, GAP = 30, MAIN = 104, PAD_BOTTOM = 32;
 // How dark the film gets at the very top and bottom (black, so that it does not show on the bars beside the film).
 const SHADE = { top: 0.2, bottom: 0.4 };
-const BOX = '#000000DB';                                   // a message or the off pill: text on a box of its own
+const BOX = '#000000DB';                                   // a message: text on a box of its own
 // The dark edge under everything that stands on the film: [px, colour], from a soft outer step to a dense inner one.
 // Texts get eight copies of their glyphs per step, three of which meet along a straight side (player_osd.test.js).
 const TEXT_EDGE = [[4, '#0000001C'], [2, '#00000066']], EDGES = [[4.5, '#00000024'], [3, '#0000004D'], [1.5, '#00000080']];
@@ -88,24 +88,16 @@ function createOsd(o) {
         if (ev.press === 'long' || trapped()) { lastInput = app.now(); return false; }
         if (!hidden) {
             lastInput = app.now();
-            // in motion the knob's way from the buttons up to the off switch stays one tilt: past the progress line
-            const at = ev.tilt === 'up' && app.drive.moving() && host().scene.find('pl:seek') && host().focus.current();
-            if (at && at.key !== 'pl:seek' && at.key !== 'pl:vimOff' && host().focus.focus('pl:vimOff', 'move')) return true;
             if (ev.touch === 'up' && ev.tap && ev.empty && !onPanels(ev.y) && mayHide()) hide();
             return false;
         }
-        if (ev.missed) { show(); return false; }                 // the finger slid off the off button
-        if (ev.touch === 'up' || (ev.touch && ev.node && ev.node.key === 'pl:vimOff')) return false;   // the off button acts at once
+        if (ev.touch === 'up') return false;
         show();
-        // knob: tilting up goes straight to the off button, the next press switches the picture off
-        if (ev.tilt === 'up' && app.drive.moving() && host().scene.find('pl:vimOff')) host().focus.focus('pl:vimOff', 'move');
         return true;
     }
-    /** A finger is on the off button: it stays as it is until the finger is gone. */
-    const holding = () => { const f = host().finger; return !!(f && f.hold && f.node && f.node.key === 'pl:vimOff'); };
     /** A dialog came up over hidden panels. */
     const onRefreshed = () => { if (hidden && trapped()) show(); };
-    return { hidden: () => hidden, holding: holding, onRefreshed: onRefreshed, sync: sync, onInput: onInput, show: show, stop: stop };
+    return { hidden: () => hidden, onRefreshed: onRefreshed, sync: sync, onInput: onInput, show: show, stop: stop };
 }
 
 /* ---------------- look ---------------- */
@@ -207,32 +199,24 @@ function updateProgress(app, m) {
     s.find('pl:prog:buf').set({ width: p.buf, visible: p.buf > 0 });
 }
 
-/** Mode 3's off switch, a 56 px pill inside an 88 px target: outlined while it stands alone over the film in motion
- *  (strong), parked a quiet icon and text like the other controls. Focused: the same blue pill and ring as the rest. */
-const OFF_ICON = 36, OFF_GAP = 12, OFF_PAD = [20, 24];
-function offButton(ctx, label, onPress, focusable, strong, ink) {
-    const t = ctx.theme, i = strong ? Object.assign({}, ink, { text: Object.assign({}, ink.text, { edge: undefined }), icon: Object.assign({}, ink.icon, { edge: undefined }) }) : ink;
-    const b = ui.Button({ key: 'pl:vimOff', variant: 'card', ringKey: 'pl:vimOff:pill', ringGrow: RING, focusable: focusable, holdTap: true, onPress: onPress, padding: [0, strong ? EDGE - SIDE : 0, 0, 0] }, t);
-    return b.add(ui.Row({ key: 'pl:vimOff:pill', litWith: true, height: 56, padding: [0, OFF_PAD[1], 0, OFF_PAD[0]], gap: OFF_GAP, align: 'center', radius: t.radius.pill, background: strong ? BOX : undefined, focusBackground: t.colors.accentHi, focusHalo: PLATE, border: strong ? { width: 2, color: t.colors.textDim } : undefined }).add(
-        Icon(Object.assign({ key: 'pl:vimOff:icon', name: 'screenOff' }, i.icon, { width: OFF_ICON, height: OFF_ICON })),
-        ui.Text(Object.assign({ key: 'pl:vimOff:label', text: label, style: t.type.secondaryStrong }, i.text))));
-}
-
 /**
- * The layers over the picture (or over the podcast view), in paint and knob order: title, off switch, message, controls.
- * v: {hidden, picture, title, episode, status: {text, color, quiet, error}, off: {label, press, moving} | null, row:
- *   the error / stall buttons | null, back, actions (controls), model, list: the open audio list (player_tracks.js) | null}
+ * The layers over the picture (or over the podcast view), in paint and knob order: title, message, controls.
+ * v: {hidden, picture, title, episode, status: {text, color, quiet, error}, row:
+ *   the error / stall buttons | null, back, actions (controls), model, list: the open audio list (player_tracks.js) | null,
+ *   report: {label, press} | null: a button beside the status line (an unknown sound failure: the film plays on, so
+ *   the controls stay and there is no card)}
  */
 function build(ctx, W, v) {
     const t = ctx.theme, c = t.colors, pad = t.space(4), shown = !v.hidden, out = [], ink = inks(t, v.picture), st = v.status;
-    const off = v.off ? offButton(ctx, v.off.label, v.off.press, shown, v.off.moving, ink) : null;
-    const offW = off ? Math.ceil(ctx.text.measure(v.off.label, t.type.secondaryStrong)) + OFF_ICON + OFF_GAP + OFF_PAD[0] + OFF_PAD[1] + t.space(3) : 0;
-    const textW = W - 2 * EDGE - offW;
+    const textW = W - 2 * EDGE;
     const status = (style, width, extra) => ui.Text(Object.assign({ key: 'pl:status', text: st.text || ' ', style: style, color: st.color, visible: !!st.text, width: width }, extra || {}));
+    // «Сообщить разработчику» beside the line, never with the error / stall card (that has its own)
+    const rep = v.report && !v.row ? v.report : null, repW = rep ? Math.ceil(ctx.text.measure(rep.label, t.type.bodyStrong)) + 2 * t.space(3) + t.space(2) : 0;
+    const report = () => ui.Button({ key: 'pl:soundReport', label: rep.label, variant: 'primary', minHeight: t.touch.minTarget, padding: [0, t.space(3)], onPress: rep.press }, t);
 
     const top = ui.Row({ key: 'pl:top', alignY: 'start', width: W, height: TOP_H, visible: shown, padding: [0, EDGE], gap: t.space(3), align: 'center', gradient: v.picture ? shade(TOP_H, SHADE.top, true) : undefined });
     // the podcast view has the title in large type itself: the bar tells why there is no picture
-    if (!v.picture) top.add(status(t.type.body, textW));
+    if (!v.picture) { top.add(status(t.type.body, textW - repW)); if (rep) top.add(report()); }
     else {
         // a long title is cut, the episode never; 3 px down: both on one baseline
         const ep = v.episode ? Math.ceil(ctx.text.measure(v.episode, t.type.bodyStrong)) + t.space(3) : 0;
@@ -240,8 +224,6 @@ function build(ctx, W, v) {
         if (ep) top.add(ui.Row({ key: 'pl:episodeBox', padding: [6, 0, 0, 0] }).add(ui.Text({ key: 'pl:episode', text: v.episode, style: t.type.bodyStrong, color: c.text, edge: TEXT_EDGE })));
     }
     out.push(top);
-    const offLayer = off && ui.Row({ key: 'pl:offLayer', alignX: 'end', alignY: 'start', visible: shown || v.off.moving, padding: [t.space(1), SIDE, 0, 0] }).add(off);
-    if (off && !v.list) out.push(offLayer);
 
     if (v.picture) {
         // the message in the middle of the picture; an error or a stall is a card like a dialog, with its buttons
@@ -249,7 +231,8 @@ function build(ctx, W, v) {
         const line = ui.Row({ key: 'pl:statusLine', gap: t.space(2), align: 'center' });
         if (v.row) line.add(Icon({ key: 'pl:statusIcon', name: 'alert', width: 44, height: 44, color: st.error ? c.danger : c.warning }));
         const s = { color: c.text, maxLines: 2, textAlign: 'center' }, style = v.row ? t.type.bodyStrong : t.type.body;
-        line.add(status(style, statusWidth(ctx.text, st.text, style, W, st.error ? 1 : 48), s));
+        line.add(status(style, Math.min(statusWidth(ctx.text, st.text, style, W, st.error ? 1 : 48), W - 300 - repW), s));
+        if (rep) line.add(report());
         out.push(box.add(line, v.row));
     }
     // an error or a stall: no seek buttons. Over the picture its buttons are in the card, and the line moves down beside
@@ -270,8 +253,8 @@ function build(ctx, W, v) {
     }
     out.push(bottom);
     if (line) out.push(bubble(ctx, W, v.model, shown));
-    // the list of audio tracks: a focus trap that takes the off switch in (player_tracks.js)
-    if (v.list) out.push(trackList(ctx, Object.assign({ off: offLayer }, v.list)));
+    // the list of audio tracks: a focus trap (player_tracks.js)
+    if (v.list) out.push(trackList(ctx, v.list));
     return out;
 }
 /** Room for the message; a ticking one in 48 px steps, so the box does not twitch with every new digit. */
@@ -280,7 +263,9 @@ function statusWidth(text, s, style, W, step) { return Math.min(W - 300, Math.ce
 function updateStatus(host, text, quiet, hasRow) {
     const scene = host.scene;
     const n = scene.find('pl:status'), box = scene.find('pl:statusBox');
-    if (n && box) n.set({ width: statusWidth(host.text, text, n.props.style, host.view.safe.w, 48) });
+    // the report button beside the line keeps its room (build())
+    const r = scene.find('pl:soundReport'), repW = r && r.frame ? r.frame.w + 16 : 0;
+    if (n && box) n.set({ width: Math.min(statusWidth(host.text, text, n.props.style, host.view.safe.w, 48), host.view.safe.w - 300 - repW) });
     if (box) box.set({ visible: hasRow ? !scene.find('pl:list') : !!text && !quiet });
 }
 

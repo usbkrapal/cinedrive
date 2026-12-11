@@ -32,7 +32,7 @@ function browseScreen(app, sectionId) {
         if (ids.length) a.genreIds = ids;
         return a;
     }
-    const pager = P.createPager({ app: app, maxPages: kit.MAX_GRID_PAGES, fetch: page => app.call('catalog.discover', args(page)), changed: grown, failed: e => { app.toast(kit.errorText(app, e)); U.refreshSoon(app, scr); } });
+    const pager = P.createPager({ app: app, maxPages: kit.MAX_GRID_PAGES, fetch: page => app.call('catalog.discover', args(page)), changed: grown, failed: e => { kit.toastError(app, e, 'catalog.discover'); U.refreshSoon(app, scr); } });
     function sync() { m.items = pager.items; m.page = pager.page; m.totalPages = pager.totalPages; m.status = 'ok'; }
     /** More cards: into the grid on screen, or with the next build. */
     function grown(from) {
@@ -95,7 +95,7 @@ function browseScreen(app, sectionId) {
         if (m.status === 'loading' || m.status === 'idle') {
             pg.add(kit.cardRow(ctx, 'browse:loading', app.t('common.loading'), { status: 'loading' }, null, { size: size }));
         } else if (m.status === 'error') {
-            pg.add(kit.messageBox(ctx, 'browse:msg', app.t('home.rowError'), kit.errorText(app, m.error), [{ key: 'browse:retry', label: app.t('common.retry'), onPress: () => load() }]));
+            pg.add(kit.errorBox(ctx, 'browse:msg', app.t('home.rowError'), m.error, [{ key: 'browse:retry', label: app.t('common.retry'), onPress: () => load() }], null, { op: 'catalog.discover' }));
         } else if (!m.items.length) {
             pg.add(kit.para(ctx, 'browse:empty', app.t('browse.empty')));
         } else {

@@ -301,7 +301,7 @@ const METHODS = {
             fileIndex: opt({ type: 'int', min: 1, max: 100000 }),
             item: T.ITEM,                                 // what is being played (progress/history key)
             title: opt(T.text(512)),                      // for the player's display/logs (no URL)
-            posterPath: opt(T.IMAGE_PATH),                // 0.1.6: the car's media display (player.carInfo), additive
+            posterPath: opt(T.IMAGE_PATH),                // 0.1.6: the car's media display, additive
             startMs: opt(T.MS),                           // absent = Core's stored progress if player.resume
             consentKeyedLink: { type: 'bool', default: false },
             release: opt(T.RELEASE)                       // 0.1.5: from an earlier reply; with fileIndex it stands in for a sourceId Core no longer knows

@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 /* Unit tests of src/atrans.c (docs/PLAYER.md §4.3a) with synthetic PCM: packet times, the encoder's
  * priming, gaps, overlaps, jumps, reset, the downmix (no clipping, no LFE) and resampling. The AAC it
- * makes is decoded again with FFmpeg's AAC decoder to find where a tone burst is heard. */
+ * makes is decoded again with FFmpeg's AAC decoder to find where a tone burst is heard.
+ * 0.1.7 PCM mode (§4.3b): the same cases on the S16 blocks themselves (no priming, no encoder), and the
+ * silent ADTS frame of the car card. */
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -246,6 +248,227 @@ static void vorbis_damage(void)
     cd_at_free(&t);
 }
 
+/* ---- PCM mode ---- */
+#define PMAX_BLK 4000
+static struct { int64_t us; int frames; size_t off; } pblk[PMAX_BLK];
+static int npblk;
+static int16_t *psmp;               /* all blocks' stereo samples, in order */
+static size_t npsmp;                /* frames in psmp */
+
+static void pcm_collect(cd_atrans *t)
+{
+    int n;
+    int64_t us;
+    while (npblk < PMAX_BLK && npsmp + CD_AT_FRAME <= 48000 * 40
+           && (n = cd_at_receive_pcm(t, psmp + npsmp * 2, CD_AT_FRAME, &us)) > 0) {
+        pblk[npblk].us = us;
+        pblk[npblk].frames = n;
+        pblk[npblk].off = npsmp;
+        npblk++;
+        npsmp += (size_t)n;
+    }
+}
+
+static void send_pcm_p(cd_atrans *t, const src_t *s, double t0, int n, int64_t pts)
+{
+    AVPacket *pk = av_packet_alloc();
+    int bytes = s->id == AV_CODEC_ID_PCM_F32LE ? 4 : 2, i, c;
+    av_new_packet(pk, n * s->ch * bytes);
+    for (i = 0; i < n; i++)
+        for (c = 0; c < s->ch; c++) {
+            double v = s->gen ? s->gen(c, t0 + (double)i / s->rate) : signal_at(t0 + (double)i / s->rate);
+            uint8_t *d = pk->data + (size_t)(i * s->ch + c) * (size_t)bytes;
+            if (bytes == 4) { float f = (float)v; memcpy(d, &f, 4); }
+            else { int16_t x = (int16_t)lrint(v * 32767); memcpy(d, &x, 2); }
+        }
+    pk->pts = pk->dts = pts;
+    pk->duration = n;
+    CHECK_EQ_INT(cd_at_send(t, pk, 0), 0);
+    av_packet_free(&pk);
+    pcm_collect(t);
+}
+
+static cd_atrans *open_pcm(const src_t *s)
+{
+    const char *why = NULL;
+    AVCodecParameters *par = params(s);
+    cd_atrans *t = cd_at_open2(par, (AVRational){ 1, s->rate }, CD_AT_OUT_PCM, &why);
+    avcodec_parameters_free(&par);
+    CHECK(t != NULL);
+    if (!t) fprintf(stderr, "cd_at_open2: %s\n", why ? why : "?");
+    npblk = 0;
+    npsmp = 0;
+    return t;
+}
+
+/* Film time (s) of the first left sample that is not digital silence, in blocks from..to, after `after` s (the
+ * burst's first sample is 0, its second is not: 1/48 ms after the burst's start). */
+static double pcm_onset(int from, int to, double after)
+{
+    int k, i;
+    for (k = from; k < to; k++)
+        for (i = 0; i < pblk[k].frames; i++) {
+            double ti = (double)pblk[k].us / 1e6 + (double)i / CD_AT_RATE;
+            int v = psmp[(pblk[k].off + (size_t)i) * 2];
+            if (ti >= after && v != 0) return ti;
+        }
+    return -1;
+}
+
+static int pcm_contiguous_until(int from, int to)
+{
+    int k;
+    for (k = from + 1; k < to; k++)
+        if (llabs(pblk[k].us - (pblk[k - 1].us + av_rescale(pblk[k - 1].frames, 1000000, CD_AT_RATE))) > 1) return k;
+    return to;
+}
+
+static int pcm_peak(void)
+{
+    size_t i;
+    int m = 0;
+    for (i = 0; i < npsmp * 2; i++) m = abs(psmp[i]) > m ? abs(psmp[i]) : m;
+    return m;
+}
+
+static double six_ch(int c, double t);
+static double lfe_only(int c, double t);
+
+static void pcm_mode(void)
+{
+    src_t st = { AV_CODEC_ID_PCM_S16LE, 48000, 2, NULL };
+    cd_atrans *t;
+    cd_at_stats ss;
+    int i, k;
+    psmp = malloc((size_t)48000 * 40 * 2 * sizeof *psmp);
+
+    /* 1. plain: the first block at 0 (no priming), blocks join, the burst at its time within 0.1 ms */
+    nbursts = 1; bursts[0] = 2.0;
+    t = open_pcm(&st);
+    for (i = 0; i < 6 * 48; i++) send_pcm_p(t, &st, i * 1000 / 48000.0, 1000, i * 1000);
+    CHECK_EQ_INT(cd_at_send(t, NULL, 0), 0);
+    pcm_collect(t);
+    CHECK_EQ_INT(pblk[0].us, 0);
+    CHECK_EQ_INT(pblk[0].frames, CD_AT_FRAME);
+    CHECK_EQ_INT(pcm_contiguous_until(0, npblk), npblk);
+    CHECK_EQ_INT((int64_t)npsmp, 6 * 48 * 1000);                /* every sample, the last block short */
+    CHECK(pblk[npblk - 1].frames < CD_AT_FRAME);
+    near(pcm_onset(0, npblk, 0), 2.0, 0.0001, "pcm: burst at 2.000 s");
+    near(pcm_onset(40, npblk, 0), 2.0, 0.0001, "pcm: from block 40");
+    cd_at_free(&t);
+
+    /* 2. a hole of 500 ms: silence, one chain, the burst at 4 s on time */
+    bursts[0] = 4.0;
+    t = open_pcm(&st);
+    for (i = 0; i < 6 * 48; i++)
+        if (i < 144 || i >= 168) send_pcm_p(t, &st, i * 1000 / 48000.0, 1000, i * 1000);
+    cd_at_send(t, NULL, 0);
+    pcm_collect(t);
+    cd_at_stats_get(t, &ss);
+    CHECK_EQ_INT(ss.gaps, 1);
+    CHECK_EQ_INT(pcm_contiguous_until(0, npblk), npblk);
+    near(pcm_onset(0, npblk, 0), 4.0, 0.0001, "pcm: hole of 500 ms filled");
+
+    /* 3. overlap and jitter: no shift */
+    cd_at_free(&t);
+    t = open_pcm(&st);
+    for (i = 0; i < 6 * 48; i++) {
+        if (i == 150) send_pcm_p(t, &st, (i - 5) * 1000 / 48000.0, 1000, (i - 5) * 1000);
+        send_pcm_p(t, &st, i * 1000 / 48000.0, 1000, i * 1000 + (i ? ((i * 7) % 21 - 10) * 48 : 0));
+    }
+    cd_at_send(t, NULL, 0);
+    pcm_collect(t);
+    cd_at_stats_get(t, &ss);
+    CHECK_EQ_INT(ss.overlaps, 1);
+    CHECK_EQ_INT(pcm_contiguous_until(0, npblk), npblk);
+    near(pcm_onset(0, npblk, 0), 4.0, 0.0001, "pcm: overlap cut, jitter ignored");
+    cd_at_free(&t);
+
+    /* 4. a jump of +20 s: a new chain exactly at the new time */
+    nbursts = 2; bursts[0] = 2.0; bursts[1] = 24.0;
+    t = open_pcm(&st);
+    for (i = 0; i < 3 * 48; i++) send_pcm_p(t, &st, i * 1000 / 48000.0, 1000, i * 1000);
+    for (i = 0; i < 6 * 48; i++) send_pcm_p(t, &st, 23.0 + i * 1000 / 48000.0, 1000, 23 * 48000 + i * 1000);
+    cd_at_send(t, NULL, 0);
+    pcm_collect(t);
+    cd_at_stats_get(t, &ss);
+    CHECK_EQ_INT(ss.restarts, 1);
+    k = pcm_contiguous_until(0, npblk);
+    CHECK(k < npblk && pblk[k].us == 23000000);
+    near(pcm_onset(0, k, 0), 2.0, 0.0001, "pcm: before the jump");
+    near(pcm_onset(k, npblk, 0), 24.0, 0.0001, "pcm: after the jump");
+    cd_at_free(&t);
+
+    /* 5. reset (a seek): nothing from before, the new chain at the new time */
+    bursts[0] = 11.0; nbursts = 1;
+    t = open_pcm(&st);
+    for (i = 0; i < 2 * 48; i++) send_pcm_p(t, &st, i * 1000 / 48000.0, 1000, i * 1000);
+    cd_at_reset(t);
+    npblk = 0; npsmp = 0;
+    for (i = 0; i < 3 * 48; i++) send_pcm_p(t, &st, 10.0 + i * 1000 / 48000.0, 1000, 480000 + i * 1000);
+    cd_at_send(t, NULL, 0);
+    pcm_collect(t);
+    CHECK_EQ_INT(pblk[0].us, 10000000);
+    CHECK_EQ_INT(pcm_contiguous_until(0, npblk), npblk);
+    near(pcm_onset(0, npblk, 0), 11.0, 0.0001, "pcm: after a reset");
+    cd_at_free(&t);
+
+    /* 6. 5.1 levels: in phase at 0.9 never clips; LFE alone is not heard */
+    {
+        src_t s6 = { AV_CODEC_ID_PCM_F32LE, 48000, 6, six_ch };
+        int m;
+        t = open_pcm(&s6);
+        for (i = 0; i < 2 * 48; i++) send_pcm_p(t, &s6, i * 1000 / 48000.0, 1000, i * 1000);
+        cd_at_send(t, NULL, 0);
+        pcm_collect(t);
+        m = pcm_peak();
+        printf("  pcm: 5.1 at 0.9 in every channel: stereo peak %d\n", m);
+        CHECK(m <= 32767 && m > 16384);
+        cd_at_free(&t);
+        s6.gen = lfe_only;
+        t = open_pcm(&s6);
+        for (i = 0; i < 2 * 48; i++) send_pcm_p(t, &s6, i * 1000 / 48000.0, 1000, i * 1000);
+        cd_at_send(t, NULL, 0);
+        pcm_collect(t);
+        m = pcm_peak();
+        printf("  pcm: LFE alone: stereo peak %d\n", m);
+        CHECK(m < 330);
+        cd_at_free(&t);
+    }
+
+    /* 7. 44.1 kHz mono: resampled to 48 kHz stereo, the burst on time (the resampler's delay is compensated) */
+    {
+        src_t sm = { AV_CODEC_ID_PCM_S16LE, 44100, 1, NULL };
+        bursts[0] = 2.0;
+        t = open_pcm(&sm);
+        for (i = 0; i < 4 * 44; i++) send_pcm_p(t, &sm, i * 1000 / 44100.0, 1000, i * 1000);
+        cd_at_send(t, NULL, 0);
+        pcm_collect(t);
+        CHECK_EQ_INT(pcm_contiguous_until(0, npblk), npblk);
+        near(pcm_onset(0, npblk, 0), 2.0, 0.002, "pcm: 44.1 kHz mono resampled");
+        CHECK(psmp[(size_t)96500 * 2] == psmp[(size_t)96500 * 2 + 1]);  /* mono on both sides */
+        cd_at_free(&t);
+    }
+
+    /* 8. the silent ADTS frame of the car card: small, LC stereo 48 kHz, decodes to digital silence */
+    {
+        uint8_t fr[CD_AT_SILENT_MAX], fr2[CD_AT_SILENT_MAX];
+        int n = cd_at_silent_adts(fr, sizeof fr);
+        printf("  silent ADTS frame: %d bytes\n", n);
+        CHECK(n > CD_ADTS_HDR && n <= CD_AT_SILENT_MAX);
+        CHECK_EQ_INT(cd_at_silent_adts(fr2, sizeof fr2), n);   /* cached: the same bytes */
+        CHECK(n > 0 && memcmp(fr, fr2, (size_t)n) == 0);
+        CHECK_EQ_INT(cd_at_silent_adts(fr2, 4), -1);
+        if (n > 0) {
+            CHECK(cd_adts_is_framed(fr, (size_t)n) && (fr[2] >> 2 & 15) == 3 && ((fr[2] & 1) << 2 | fr[3] >> 6) == 2);
+            nouts = 0;
+            for (i = 0; i < 8; i++) { memcpy(outs[nouts].data, fr, (size_t)n); outs[nouts].len = n; outs[nouts].us = i * 21333; nouts++; }
+            CHECK(peak(0, nouts) == 0.0f);
+        }
+    }
+    free(psmp);
+}
+
 static double six_ch(int c, double t) { return 0.9 * sin(2 * M_PI * 440 * t); }
 static double lfe_only(int c, double t) { return c == 3 ? 0.9 * sin(2 * M_PI * 60 * t) : 0; }
 
@@ -453,6 +676,9 @@ int main(void)
     /* 12. Vorbis: a damaged packet whose first byte is 1 (an identification header to the decoder) made
      * it drop its setup and refuse everything after it; now the sound comes back */
     vorbis_damage();
+
+    /* 13. the 0.1.7 PCM mode */
+    pcm_mode();
     free(outs);
     DONE("test_atrans");
 }

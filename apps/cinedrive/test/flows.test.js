@@ -198,7 +198,8 @@ describe('playback and the park gate (ADR-0020)', () => {
             assert.ok(!h.find('src:prep'), 'dialog closed');
             const toastNode = h.host.scene.find('toast');
             assert.ok(toastNode && toastNode.props.visible, 'toast visible after the redraw (0.1.2 lost it)');
-            assert.ok(/Плеер/.test(h.host.scene.find('toast:label').props.text));
+            // player_down is a fault of CINEDRIVE itself (an UNKNOWN error, the error rule): its code is named
+            assert.ok(/player_down/.test(h.host.scene.find('toast:label').props.text), h.host.scene.find('toast:label').props.text);
             assert.ok(/Не удалось запустить/.test(h.find('src:status').props.text), h.find('src:status').props.text);
         } finally { await h.stop(); }
     });

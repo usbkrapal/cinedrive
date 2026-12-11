@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 'use strict';
-// The car's media display tag (car_media_tag.js, setting player.carInfo, off by default): the ID3v2.3 layout the
-// player checks (native/player/src/id3tag.c), the poster rules, and that session.open carries it only when the
-// setting is on and the player has the cap. FAKE image transport and FAKE player-ctl, FIXTURE data only.
+// The car's media display tag (car_media_tag.js, always on since 0.1.7): the ID3v2.3 layout the player checks
+// (native/player/src/id3tag.c), the poster rules, and that session.open carries it whenever the player has the cap,
+// whatever the legacy setting player.carInfo says. FAKE image transport and FAKE player-ctl, FIXTURE data only.
 const assert = require('assert'), path = require('path');
 const { describe, it, before, after } = require('../../../test/run');
 const tmp = require('../../../test/lib/tmp');
@@ -121,21 +121,40 @@ describe('car media tag: session.open', () => {
         assert.strictEqual(opened.length, 1);
         return { so: opened[0], asked: asked };
     }
-    it('off (the default): no tag is made and none is sent', async function () {
+    // 0.1.7: always on; player.carInfo is a legacy key Core ignores (unset, false or true: the same)
+    [['unset', undefined], ['legacy false', false], ['legacy true', true]].forEach(c => it('always on (player.carInfo ' + c[0] + '): the title and the poster path go to the tag, the tag to session.open', async function () {
         this.timeout(10000);
-        const x = await prepare('off', undefined, ['sw', 'audio_tag'], true);
-        assert.strictEqual(x.asked.length, 0);
-        assert.ok(!('audioTag' in x.so));
-    });
-    it('on: the title and the poster path go to the tag, the tag to session.open', async function () {
-        this.timeout(10000);
-        const x = await prepare('on', true, ['sw', 'audio_tag'], true);
+        const x = await prepare(c[0].replace(' ', '-'), c[1], ['sw', 'audio_tag'], true);
         assert.deepStrictEqual(x.asked.map(i => [i.title, i.posterPath]), [['FIXTURE Фильм', '/FIXTURE.jpg']]);
         assert.strictEqual(utf16(parse(Buffer.from(x.so.audioTag, 'base64')).TIT2), 'FIXTURE Фильм');
-    });
-    it('on, but an older player (no audio_tag cap) or no tag: session.open as before', async function () {
+    }));
+    it('an older player (no audio_tag cap) or no tag: session.open as before', async function () {
         this.timeout(10000);
-        assert.ok(!('audioTag' in (await prepare('old', true, ['sw'], true)).so));
-        assert.ok(!('audioTag' in (await prepare('none', true, ['sw', 'audio_tag'], false)).so));
+        assert.ok(!('audioTag' in (await prepare('old', undefined, ['sw'], true)).so));
+        assert.ok(!('audioTag' in (await prepare('none', undefined, ['sw', 'audio_tag'], false)).so));
+    });
+});
+
+describe('player.carInfo: a legacy key since 0.1.7', () => {
+    const { Settings } = require('../settings');
+    let dir;
+    before(() => { dir = tmp.mkdtemp('cd-carinfo-'); });
+    after(() => tmp.rmrf(dir));
+    it('still accepted, stored, read back after a restart, exported and imported (stored settings and older UIs keep working)', () => {
+        const s = new Settings({ dir: path.join(dir, 'a') });
+        s.load();
+        assert.strictEqual(s.value('player.carInfo'), false, 'default as in 0.1.6');
+        s.set({ 'player.carInfo': true });
+        const again = new Settings({ dir: path.join(dir, 'a') });
+        again.load();
+        assert.strictEqual(again.value('player.carInfo'), true);
+        assert.strictEqual(again.publicView()['player.carInfo'], true);
+        const doc = again.exportDoc();
+        const other = new Settings({ dir: path.join(dir, 'b') });
+        other.load();
+        const r = other.importDoc(doc);
+        assert.ok(r.applied.indexOf('player.carInfo') >= 0, JSON.stringify(r));
+        assert.strictEqual(other.value('player.carInfo'), true);
+        assert.throws(() => other.set({ 'player.carInfo': 'yes' }), /player.carInfo/, 'still validated as a bool');
     });
 });

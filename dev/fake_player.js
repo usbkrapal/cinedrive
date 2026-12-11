@@ -7,6 +7,7 @@
 //
 //   node dev/fake_player.js [--sock PATH] [--ctl PATH] [--shm-dir DIR] [--name cinedrive]
 //                           [--size 1280x720] [--fps 30] [--duration-ms N] [--step-ms N] [--audio SET] [--legacy-audio] [--quiet]
+//                           [--media-dir DIR] [--pcm-fail SPEC] [--no-pcm]
 //   sock     player.sock (UI);   default $CINEDRIVE_PLAYER_SOCK, else <os tmp>/cinedrive-fake/player.sock
 //   ctl      player-ctl.sock (Core); default $CINEDRIVE_PLAYER_CTL_SOCK, else <os tmp>/cinedrive-fake/player-ctl.sock
 //   shm-dir  where mgu-video-<name> is written; default $CINEDRIVE_SHM_DIR, else <repo>/.dev/shm (emulator mapping)
@@ -20,10 +21,19 @@
 //   legacy-audio  a 0.1.5 player: no `audio_transcode` cap, no playable/transcode fields, AAC only (also
 //            $CINEDRIVE_FAKE_LEGACY_AUDIO=1)
 //   duration-ms  length of every fake title (default 600000); step-ms  delay of each startup state (default 60)
+//   0.1.7 PCM film sound (docs/PLAYER_CLIENT.md §2.0, the frozen contract): caps pcm_out and car_card, hello.pcm,
+//   open {audioRoute: 'pcm'}, audioOut {on, route} with the 'audioOut' events and simulated counters (status.pcm), carCard
+//   writing a REAL silent card (dev/lib/silent_adts.js, our own frame) to <media-dir>/fake/card-<n>.aac, truncated and
+//   removed at stop. No sound is made: the device is simulated.
+//   media-dir  where the card goes; default $CINEDRIVE_MEDIA_DIR, else <os tmp>/cinedrive-fake/media
+//   pcm-fail   the open of a route fails with a §2.0 reason: media_sink=device_open:-2,carlife=device_open:-16; a bare
+//            reason (alsa_load) is for both; `silent`: no event at all. Also $CINEDRIVE_FAKE_PCM_FAIL, and the file named
+//            by $CINEDRIVE_FAKE_PCM_FAIL_FILE, read again at every audioOut on (the desk e2e switches it mid-run)
+//   no-pcm     a 0.1.6 player: no pcm_out / car_card, no hello.pcm, open refuses audioRoute pcm
 //
 // Implemented: hello, open {session}, play, pause, seek {ms|deltaMs}, stop, video {on}, clock, offset,
-// audioCut (always no_audio/none), rebuffer (applied: false), suspend, resume, status, quit; events state (with from, flags), flags, info, video, time (4/s),
-// error. No sound. selectAudio/audioPlayer/stats ->
+// audioCut (always no_audio/none), rebuffer (applied: false), audioOut, carCard, suspend, resume, status, quit; events state
+// (with from, flags), flags, info, video, time (4/s), audioOut, error. No sound. selectAudio/audioPlayer/stats ->
 // not_implemented, as in the PoC. Video frames are written only while video is on (park gate).
 
 const os = require('os'), path = require('path');
@@ -32,6 +42,23 @@ const { Pattern } = require('./mgvf/pattern');
 const P = require('../packages/player_client/player_schemas');
 const { langCode } = require('../packages/providers/common/lang_codes');
 const { createFakeServer, fakeError } = require('./lib/fake_jsonl_server');
+const { silentAdtsFrame } = require('./lib/silent_adts');
+const fs = require('fs');
+
+const PCM_DEVICE = { media_sink: 'smartx:MediaSink_AudioOut_Front_CF_48_COMBINED_STEREO_MULTICHANNEL', carlife: 'plug:smartx:CarLifeMedia_CF_48_STEREO' };
+const PCM_OPEN_MS = 40, PCM_FIRST_MS = 80, CARD_MIN_MS = 60000, CARD_MAX_MS = 3600000;
+/** --pcm-fail SPEC -> {media_sink: {reason, err?, lock?} | 'silent', carlife: ...}; throws on a bad one. */
+function parsePcmFail(spec) {
+    const out = {};
+    String(spec || '').split(',').map(x => x.trim()).filter(Boolean).forEach(part => {
+        const m = /^(?:(media_sink|carlife)=)?([a-z_]{2,32})(?::(-?\d{1,6}|[a-z_]{1,16}))?$/.exec(part);
+        if (!m) throw new Error('--pcm-fail: route=reason[:err] (' + part + ')');
+        const f = m[2] === 'silent' ? 'silent' : { reason: m[2] };
+        if (f !== 'silent' && m[3] !== undefined) { if (/^-?\d+$/.test(m[3])) f.err = Number(m[3]); else f.lock = { state: 'missing', detail: m[3] }; }
+        (m[1] ? [m[1]] : ['media_sink', 'carlife']).forEach(r => { out[r] = f; });
+    });
+    return out;
+}
 
 const VERSION = '0.1.0-fake';
 const track = (index, lang, codec, channels, def) => ({ index: index, codec: codec, channels: channels, default: def === true, lang: lang });
@@ -69,7 +96,11 @@ function createFakePlayer(opts) {
     const sessions = new Map();          // token -> {expiresAt, used, title, hasAuth}
     let ui = null, uiSrv = null, ctlSrv = null, writer = null, pattern = null, frameBuf = null;
     let timer = null, timeTimer = null, pending = [];
-    const st = { state: 'Idle', posAnchor: 0, monoAnchor: 0, intentPlay: true, videoOn: false, offsetMs: 0, frames: 0, sessionTitle: null, sawFirstFrame: false, lastFramePos: -1 };
+    const st = { state: 'Idle', posAnchor: 0, monoAnchor: 0, intentPlay: true, videoOn: false, offsetMs: 0, frames: 0, sessionTitle: null, sawFirstFrame: false, lastFramePos: -1, route: null };
+    const pcmOn = opts.noPcm !== true;
+    const mediaDir = opts.mediaDir || process.env.CINEDRIVE_MEDIA_DIR || path.join(os.tmpdir(), 'cinedrive-fake', 'media');
+    // the simulated device: on (the gate), open, the last event state, counters; the card file
+    const pcm = { on: false, route: null, open: false, state: 'off', reason: null, err: null, opens: 0, written: 0, wAt: 0, timer: null, card: null, cards: 0 };
     const flags = () => ({ videoGated: !st.videoOn, reconnecting: false, degraded: true });
     const now = () => Date.now();
 
@@ -78,11 +109,52 @@ function createFakePlayer(opts) {
         const from = st.state;
         if (from === to) return;
         if (st.state === 'Playing') st.posAnchor = pos();
+        acc();
         st.state = to;
         st.monoAnchor = now();
         const b = { state: to, from: from, flags: flags() };
         if (reason) b.reason = reason;
         emit('state', b);
+        pcmFollow(to);
+    }
+
+    /* ---------- 0.1.7 PCM (simulated device) ---------- */
+    function writing() { return pcm.on && pcm.open && st.state === 'Playing' && pcm.state === 'playing'; }
+    function acc() { const t = now(); if (writing()) pcm.written += t - pcm.wAt; pcm.wAt = t; }
+    function pcmLater(fn, ms) { if (pcm.timer) clearTimeout(pcm.timer); pcm.timer = setTimeout(() => { pcm.timer = null; fn(); }, ms); }
+    function pcmEvent(state, extra) {
+        acc();
+        pcm.state = state;
+        if (state === 'failed') { pcm.reason = extra && extra.reason || null; pcm.err = extra && extra.err !== undefined ? extra.err : null; }
+        emit('audioOut', Object.assign({ state: state }, pcm.route ? { route: pcm.route, device: PCM_DEVICE[pcm.route] } : {}, extra || {}));
+    }
+    function pcmClose(quiet) {
+        if (pcm.timer) { clearTimeout(pcm.timer); pcm.timer = null; }
+        acc();
+        const was = pcm.on || pcm.open;
+        pcm.on = pcm.open = false;
+        if (was && !quiet) pcmEvent('off');
+        else pcm.state = 'off';
+    }
+    function pcmFollow(to) {
+        if (!pcm.on || !pcm.open) return;
+        if (to === 'Playing') pcmLater(() => { if (writing() === false && pcm.on && pcm.open && st.state === 'Playing') pcmEvent('playing'); }, PCM_FIRST_MS);
+        else if (to === 'Idle' || to === 'Error') pcmClose();
+        else if (to === 'Ended') pcmEvent('ended');
+        else if (pcm.state === 'playing') pcmEvent('paused');
+    }
+    function pcmFails(route) {
+        let spec = opts.pcmFail || null;
+        const file = process.env.CINEDRIVE_FAKE_PCM_FAIL_FILE;
+        if (file) { try { spec = parsePcmFail(fs.readFileSync(file, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') log('fake player: pcm fail file: ' + e.message); } }
+        return spec && spec[route] || null;
+    }
+    /** The card is truncated, then removed (a MediaPlayer that still has it open reaches its end). */
+    function cardGone() {
+        const f = pcm.card;
+        pcm.card = null;
+        if (!f) return;
+        try { fs.truncateSync(f, 0); fs.unlinkSync(f); } catch (e) { /* gone */ }
     }
     function pos() {
         const p = st.state === 'Playing' ? st.posAnchor + (now() - st.monoAnchor) : st.posAnchor;
@@ -121,6 +193,8 @@ function createFakePlayer(opts) {
     function stopLoops() { if (timer) clearInterval(timer); if (timeTimer) clearInterval(timeTimer); timer = timeTimer = null; }
     function stopSession(reason) {
         clearPending();
+        pcmClose(st.state === 'Idle');
+        cardGone();
         stopLoops();
         st.posAnchor = 0;
         st.sawFirstFrame = false;
@@ -135,6 +209,8 @@ function createFakePlayer(opts) {
             if (!s || s.used || s.expiresAt < now()) throw fakeError('bad_session', 'session');
             s.used = true;
             if (st.state !== 'Idle') stopSession('reopen');
+            if (a.audioRoute === 'pcm' && !pcmOn) throw fakeError('bad_request', 'audioRoute');
+            st.route = a.audioRoute || 'mediaplayer';
             st.intentPlay = a.autoplay !== false;
             st.posAnchor = Math.min(durationMs, a.startMs || 0);
             st.sessionTitle = s.title;
@@ -184,12 +260,54 @@ function createFakePlayer(opts) {
             if (st.videoOn !== a.on) { st.videoOn = a.on; st.lastFramePos = -1; emit('flags', { flags: flags() }); }
             return {};
         },
-        clock() { return { applied: false, why: 'file' }; },
-        audioCut() { throw st.state === 'Playing' ? fakeError('no_audio', 'none') : fakeError('bad_state'); },
-        rebuffer() { if (st.state !== 'Playing') throw fakeError('bad_state'); return { applied: false }; },
+        clock() { return { applied: false, why: st.route === 'pcm' ? 'route' : 'file' }; },        // pcm: the clock follows the device (§2.0)
+        audioCut() { if (st.route === 'pcm') throw fakeError('bad_state', 'route'); throw st.state === 'Playing' ? fakeError('no_audio', 'none') : fakeError('bad_state'); },
+        rebuffer() { if (st.route === 'pcm') throw fakeError('bad_state', 'route'); if (st.state !== 'Playing') throw fakeError('bad_state'); return { applied: false }; },
+        audioOut(a) {
+            if (!pcmOn) throw fakeError('unknown_cmd');
+            if (a.on && !a.route) throw fakeError('bad_request', 'route');
+            if (st.state === 'Idle' || st.route !== 'pcm') throw fakeError('bad_state', 'route');
+            if (!a.on) { const w = Math.round(pcm.written); pcmClose(); return { state: 'off', writtenMs: w, xruns: 0 }; }
+            if (!audio.length) { pcm.route = a.route; pcmEvent('none'); return { state: 'none' }; }
+            if (pcm.on && pcm.open && pcm.route === a.route) return { state: pcm.state };
+            if (pcm.open && pcm.route !== a.route) pcmClose();
+            pcm.on = true; pcm.route = a.route; pcm.reason = pcm.err = null;
+            pcmEvent('opening');
+            const route = a.route, f = pcmFails(route);
+            pcmLater(() => {
+                if (!pcm.on || pcm.route !== route || f === 'silent') return;
+                if (f) { pcmEvent('failed', { reason: f.reason, err: f.err, lock: f.lock }); return; }
+                pcm.open = true; pcm.opens++;
+                log('fake player: pcm open route=' + route);
+                pcmEvent('ready', { bufferMs: 160, periodMs: 40, lock: { state: 'ok', uid: 0, gid: 2023, mode: '0660' } });
+                if (st.state === 'Playing') pcmLater(() => { if (pcm.on && pcm.open && st.state === 'Playing') pcmEvent('playing'); }, PCM_FIRST_MS);
+            }, PCM_OPEN_MS);
+            return { state: 'opening' };
+        },
+        carCard(a) {
+            if (!pcmOn) throw fakeError('unknown_cmd');
+            if (st.state === 'Idle') throw fakeError('bad_state');
+            const left = durationMs - a.fromMs, lenMs = Math.max(CARD_MIN_MS, Math.min(CARD_MAX_MS, left));
+            const frame = silentAdtsFrame(), n = Math.ceil(lenMs * 48 / 1024), dir = path.join(mediaDir, 'fake');
+            let file;
+            try {
+                mkdirp(dir);
+                file = path.join(dir, 'card-' + (++pcm.cards) + '.aac');
+                const buf = Buffer.alloc(frame.length * n);
+                for (let i = 0; i < n; i++) frame.copy(buf, i * frame.length);
+                fs.writeFileSync(file, buf, { mode: 0o644 });
+            } catch (e) { throw fakeError('internal', 'audio_write'); }
+            cardGone();
+            pcm.card = file;
+            return { path: file, lenMs: lenMs, bytes: frame.length * n, tagBytes: 0, capped: left > CARD_MAX_MS };
+        },
         offset(a) { st.offsetMs = a.ms; return {}; },
         status() {
-            return { state: st.state, posMs: pos(), durationMs: st.state === 'Idle' ? 0 : durationMs, bufferedMs: 6000, videoOn: st.videoOn, flags: flags(), frames: { shown: st.frames }, offsetMs: st.offsetMs };
+            acc();
+            const p = st.route === 'pcm' && st.state !== 'Idle' ? { on: pcm.on, route: pcm.route, device: pcm.route ? PCM_DEVICE[pcm.route] : null, state: pcm.state, reason: pcm.reason, err: pcm.err, clock: writing() ? 'pcm' : 'mono',
+                opens: pcm.opens, writtenFrames: Math.round(pcm.written * 48), silenceFrames: 0, lateFrames: 0, delayMs: 160, bufferMs: 160, periodMs: 40, ringMs: 640, xruns: 0, recoverFails: 0,
+                starves: 0, starveMs: 0, stalls: 0, snaps: 0, driftMs: 0, lock: { state: 'ok', gid: 2023, mode: '0660' } } : null;
+            return { state: st.state, posMs: pos(), durationMs: st.state === 'Idle' ? 0 : durationMs, bufferedMs: 6000, videoOn: st.videoOn, flags: flags(), frames: { shown: st.frames }, offsetMs: st.offsetMs, route: st.route || 'mediaplayer', pcm: p };
         },
         quit() { stopSession('quit'); if (opts.onQuit) setImmediate(opts.onQuit); return {}; },
         selectAudio() { throw fakeError('not_implemented'); },
@@ -219,7 +337,8 @@ function createFakePlayer(opts) {
 
     async function start() {
         uiSrv = createFakeServer({
-            path: opts.sockPath, proto: P.PROTO, version: VERSION, caps: ['sw', 'fake', 'audio_cut', 'audio_langs'].concat(legacy ? [] : ['audio_transcode']), helloMode: 'reply', maxClients: 1, log: log,
+            path: opts.sockPath, proto: P.PROTO, version: VERSION, caps: ['sw', 'fake', 'audio_cut', 'audio_langs'].concat(legacy ? [] : ['audio_transcode'], pcmOn ? ['pcm_out', 'car_card'] : []), helloMode: 'reply', maxClients: 1, log: log,
+            helloExtra: pcmOn ? { pcm: { ok: true, reason: null, routes: P.PCM_ROUTES.slice(), smartxGid: 2023 } } : undefined,
             handle: (cmd, args) => dispatch(UI, P.COMMANDS, cmd, args),
             onReady: conn => { ui = conn; },
             onClose: conn => { if (ui === conn) { ui = null; stopSession('client_gone'); } }
@@ -239,13 +358,15 @@ function createFakePlayer(opts) {
         uiSrv = ctlSrv = null;
         if (writer) { writer.close(); writer = null; }
     }
-    return { start: start, stop: stop, get state() { return st.state; }, get frames() { return st.frames; }, get file() { return path.join(shmDir, mgvf.FILE_PREFIX + name); }, sessions: sessions };
+    return { start: start, stop: stop, get state() { return st.state; }, get frames() { return st.frames; }, get file() { return path.join(shmDir, mgvf.FILE_PREFIX + name); }, sessions: sessions,
+        get pcm() { acc(); return { on: pcm.on, route: pcm.route, open: pcm.open, state: pcm.state, writtenMs: Math.round(pcm.written), card: pcm.card }; } };
 }
 
 function parseArgs(argv, env) {
     env = env || process.env;
     const base = path.join(os.tmpdir(), 'cinedrive-fake');
-    const o = { sockPath: env.CINEDRIVE_PLAYER_SOCK || path.join(base, 'player.sock'), ctlPath: env.CINEDRIVE_PLAYER_CTL_SOCK || path.join(base, 'player-ctl.sock'), shmDir: mgvf.defaultShmDir(env), name: 'cinedrive', w: 1280, h: 720, fps: 30, durationMs: 600000, stepMs: 60, audio: env.CINEDRIVE_FAKE_AUDIO || 'none', legacyAudio: env.CINEDRIVE_FAKE_LEGACY_AUDIO === '1', quiet: false };
+    const o = { sockPath: env.CINEDRIVE_PLAYER_SOCK || path.join(base, 'player.sock'), ctlPath: env.CINEDRIVE_PLAYER_CTL_SOCK || path.join(base, 'player-ctl.sock'), shmDir: mgvf.defaultShmDir(env), name: 'cinedrive', w: 1280, h: 720, fps: 30, durationMs: 600000, stepMs: 60, audio: env.CINEDRIVE_FAKE_AUDIO || 'none', legacyAudio: env.CINEDRIVE_FAKE_LEGACY_AUDIO === '1', quiet: false,
+        mediaDir: env.CINEDRIVE_MEDIA_DIR || path.join(base, 'media'), pcmFail: env.CINEDRIVE_FAKE_PCM_FAIL ? parsePcmFail(env.CINEDRIVE_FAKE_PCM_FAIL) : null, noPcm: false };
     for (let i = 0; i < argv.length; i++) {
         const a = argv[i], v = () => { if (i + 1 >= argv.length) throw new Error(a + ' needs a value'); return argv[++i]; };
         if (a === '--sock') o.sockPath = path.resolve(v());
@@ -259,6 +380,9 @@ function parseArgs(argv, env) {
         else if (a === '--audio') o.audio = v();
         else if (a === '--legacy-audio') o.legacyAudio = true;
         else if (a === '--quiet') o.quiet = true;
+        else if (a === '--media-dir') o.mediaDir = path.resolve(v());
+        else if (a === '--pcm-fail') o.pcmFail = parsePcmFail(v());
+        else if (a === '--no-pcm') o.noPcm = true;
         else throw new Error('unknown option ' + a);
     }
     const ne = mgvf.nameError(o.name);
@@ -272,7 +396,7 @@ function parseArgs(argv, env) {
     return o;
 }
 
-module.exports = { createFakePlayer: createFakePlayer, parseArgs: parseArgs, VERSION: VERSION };
+module.exports = { createFakePlayer: createFakePlayer, parseArgs: parseArgs, parsePcmFail: parsePcmFail, VERSION: VERSION };
 
 if (require.main === module) {
     let o;

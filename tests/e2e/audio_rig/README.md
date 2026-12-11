@@ -34,7 +34,7 @@ node tests/e2e/audio_rig/selftest.js                  # checks the rig itself, 2
 | `--car k=v,...` | any setting of `DEFAULTS` in `fake_car.js`, e.g. `openDelayMs=300,gapMs=500,tickMs=1000` |
 | `--player-args "..."` | extra player options (the launcher passes none) |
 | `--car-film DIR` | the car cases with the film of `carfilm.py` (below) |
-| `--audio-tag on` | the FAKE Core sends a FIXTURE `audioTag` (title + 30 KB picture): every cut starts with an ID3 tag (player.carInfo, PLAYER.md §4.3) |
+| `--audio-tag on` | the FAKE Core sends a FIXTURE `audioTag` (title + 30 KB picture): every cut starts with an ID3 tag (Core always sends it since 0.1.7, PLAYER.md §4.3) |
 | `--samples` | also writes `<case>.csv`: ms, picture film ms, sound film ms, position, should play, file |
 
 Exit code: 0 all ok, 1 some case over a limit, 2 the rig could not run. Results: the table, `summary.json`,

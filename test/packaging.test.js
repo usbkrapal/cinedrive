@@ -209,15 +209,24 @@ describe('release/build.py tool package (FIXTURE native placeholders)', function
     });
     it('publish.py release body states what is new, codecs, the patent position and the LGPL assets (ROADMAP Phase 9)', function () {
         if (!python()) return this.skip('python3 not available');
-        const r = py(['-I', '-c', 'import sys; sys.path.insert(0, "release"); import publish; print(publish.release_body("9.9.9"))']);
+        const r = py(['-I', '-c', 'import sys; sys.path.insert(0, "release"); import publish; print(publish.release_body(sys.argv[1]))', PKG.version]);
         assert.strictEqual(r.status, 0, r.stderr);
-        ['CINEDRIVE 9.9.9', 'not verified on a car', 'H.264', 'HEVC', 'AC-3', 'E-AC-3', 'DTS', 'TrueHD', 'AAC encoder', 'the only encoder',
+        ['CINEDRIVE ' + PKG.version, 'not verified on a car', 'H.264', 'HEVC', 'AC-3', 'E-AC-3', 'DTS', 'TrueHD', 'AAC encoder', 'the only encoder',
             'libswresample', 'ADR-0033', 'not verified', 'patent', 'LGPL-2.1-or-later', 'no GPL, nonfree or version3',
             'ffmpeg-<version>.tar.xz', 'CONFIGURE_LINE', 'cinedrive-playerd-objects.tar', 'cinedrive-playerd-BUILDINFO.txt', 'docs/PLAYER.md section 11',
-            'CHANGELOG.md', 'experimental', 'ADR-0034', 'TLS 1.2 для TorrServer', 'Название и постер на приборах (экспериментально)', 'progressive JPEG']
+            'CHANGELOG.md', 'Experimental', 'PCM', 'SmartX', 'libasound', 'no fallback', 'plays silent', 'always on',
+            'Выключить видео', 'Отправить отчёт', 'cinedrive-d ' + PKG.version + ' together', 'Nothing in ' + PKG.version + ' has been verified on a car']
             .forEach(w => assert.ok(r.stdout.indexOf(w) >= 0, 'release body lacks ' + w));
-        // the 0.1.5 statements are false since the AAC encoder and the audio decoders ship (ADR-0033)
-        ['No encoder', 'AAC audio is not decoded'].forEach(w => assert.ok(r.stdout.indexOf(w) < 0, 'release body still says ' + w));
+        // statements of older versions: AAC to the car's media player (0.1.6), the cluster setting (removed in 0.1.7),
+        // no encoder / AAC not decoded (0.1.5)
+        ['as before', 'Название и постер на приборах', 'экспериментально', 'off by default', 'No encoder', 'AAC audio is not decoded']
+            .forEach(w => assert.ok(r.stdout.indexOf(w) < 0, 'release body still says ' + w));
+        // the body describes this package.json version and no other: a version bump without new notes fails here
+        const versions = r.stdout.match(/\b\d+\.\d+\.\d+\b/g) || [];
+        versions.forEach(v => assert.strictEqual(v, PKG.version, 'release body names ' + v));
+        const old = py(['-I', '-c', 'import sys; sys.path.insert(0, "release"); import publish; publish.release_body("9.9.9")']);
+        assert.notStrictEqual(old.status, 0, 'release_body() must refuse a version it was not written for');
+        assert.ok(/written for/.test(old.stderr), old.stderr);
     });
     it('publish.py stage_compliance: LGPL files are checked against their checksums, the lock and the packaged player', () => {
         const work = path.join(dir, 'compliance');

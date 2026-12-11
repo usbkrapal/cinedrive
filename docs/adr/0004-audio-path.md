@@ -1,8 +1,13 @@
-# ADR-0004: Audio path — BMW MediaPlayer with AAC passthrough; other codecs turned into AAC (revision 3); PCM experimental
+# ADR-0004: Audio path — direct PCM into the car's sound system (revision 5, 0.1.7); MediaPlayer cuts (revisions 1-4) kept in the tree, unused
 
 - Status: Proposed
 - Date: 2026-12-05; revision 2: 2026-12-06 (0.1.4, after the first playback on the car); revision 3:
-  2026-12-09 (0.1.6, the owner's decision on non-AAC sound)
+  2026-12-09 (0.1.6, the owner's decision on non-AAC sound); revision 4: 2026-12-11 (after 0.1.6, the switch
+  dropout: fewer switches, each at a quiet place); revision 5: 2026-12-11 (0.1.7, the owner's decision: film sound
+  only as direct PCM into SmartX)
+- **Current: revision 5** (at the end). The context, decision and revisions 2-4 below describe the MediaPlayer cut
+  route of 0.1.0-0.1.6. Its code (player `audioCut`, the AAC store, the quiet switch, `media_audio_*.js`) and its
+  tests stay in the tree and keep working, but the 0.1.7 UI never uses it.
 - Related: [PLAYER_RESEARCH.md](../PLAYER_RESEARCH.md) D5-D7; [LICENSE_AUDIT.md](../LICENSE_AUDIT.md) §3.1
 
 ## Context
@@ -155,3 +160,116 @@ call, recorded here, not legal advice (LICENSE_AUDIT §3.1 is superseded for the
 more code in the release binary, two more FFmpeg libraries' worth of patent surface (owner's decision). The
 picture never waits for the sound thread. **Unverified on car:** the CPU on the Apollo Lake, the sound of the
 made AAC through MediaPlayer, the level after the downmix in the cabin.
+
+## Revision 4 (after 0.1.6): the switch between files falls where the film is quiet
+
+**What happened.** On the car (0.1.6, reported by the owner): sound plays and is in sync for every codec, but there is
+a dropout of about half a second "when the downloaded track ends", i.e. at every rotation.
+
+**Why it cannot be removed.** Sound reaches the car only as finished files played by BMW's one MediaPlayer
+(revision 2). `playFile` stops the old file at once and the new one sounds only after the MediaPlayer's own switch
+time; the bridge measures it as `gap` and learns it as `ahead.rot`, so the new file starts in sync, but the silence
+stays. There is no second MediaPlayer, no queue, no gapless or crossfade call, it plays local files only (no
+stream we could keep growing; a growing file was the 0.1.3 freeze), and PCM is unproven (U-A4). RideTube has no such
+gap only because YouTube gives it the whole sound as one separate file, which a torrent being downloaded cannot. So
+the switch time is a fact; what can change is how often it comes and where it falls.
+
+**Decision.**
+
+1. **Fewer switches.** A cut holds the sound from the position to the newest packet read, so its length is how far
+   the demuxer is ahead, set by the video queue caps. They grow from 90 s / 64 MiB to 300 s / 192 MiB (24000
+   packets), with 64 MiB below 1500 MB `MemAvailable` and 16 MiB below 600 MB as before (larger steps 100 MB above
+   their thresholds); the AAC store from 16 to 32 MiB. One cut's sound is capped at 24 MiB, so two files and their
+   tags always fit the 64 MiB media tmpfs (`capped`, not an error). A 10-25 Mbit/s film now switches every 60-150 s
+   instead of every 20-90 s (estimate from the caps, not measured on a car).
+2. **Switch at a quiet moment.** Once per file, about 15 s before its end, the bridge asks `audioCut` with
+   `quietFromMs` (now + 1.5 s), `quietToMs` (end − 3 s) and `holeMs` (= `ahead.rot`). The player decodes the stored
+   AAC of that range (FFmpeg's `aac` decoder, in the release build since 0.1.6; at most 20 s, without the session
+   lock), takes the quietest window of `holeMs` + 100 ms (RMS over all channels; within 1 dB, the latest: a seek or pause before it then saves the switch) and
+   returns a cut starting `holeMs` after the switch with `switchMs` / `switchDueMonoMs`. The bridge calls `playFile`
+   on a timer at `switchDueMonoMs`; every check of ROTATE (session generation, state, the same current file) holds
+   again when the timer fires, so a seek, pause, buffering or unbind in the wait cancels it. Learning is unchanged:
+   the new file's `dueMonoMs` and the time of the call are measured as for ROTATE. Cap `audio_quiet`.
+3. **Fallbacks.** No quiet window, a decoder failure, a stale or late search: the player gives the plain cut at the
+   position (`quietWhy`), the bridge plays it at once (a switch at an ordinary moment, as before). The quiet ask
+   refused (`short_audio`: the new file would hold less than 30 s, a short lead; …), or a player without the cap: ROTATE at 2.5 s / 1.2 s exactly as before. Never two
+   switches for one file. The `snd` record of a quiet file says `quiet=<dB against the decoded range> move=<ms the
+   switch moved from the ROTATE point>`; `sound:` says `quiet=<done>/<fallbacks>`.
+
+**Consequences.** More RAM in the player on a machine with memory to spare (up to about 192 + 32 MiB of queue and
+store plus the decoders); a video resync re-reads up to the larger window from TorrServer; one decode of up to 20 s of
+AAC per file on the control thread (12-18 ms for 13 s in Docker on the laptop, PLAYER.md §4.3); the next file is up
+to ~13 s shorter than it could be (the cut is made at the ask). The dropout is still there; in a film with
+dialogue pauses it should fall between lines; in continuous music or noise it falls at the quietest place there is.
+
+**Unverified on car:** everything in this revision: that the switch time is steady enough (it is learned per session,
+±50 ms of it stays inside the window), that a quiet half second hides it, the RAM on the MGU with the larger queue,
+the CPU of the decode on the Apollo Lake, the timer's accuracy in MainApp's Node 8.
+
+## Revision 5 (0.1.7): direct PCM into the car's sound system; MediaPlayer cuts kept in the tree, unused
+
+**What happened.** Revision 4 cannot remove the switch time of BMW's MediaPlayer: every file change is a dropout
+(the owner's car report on 0.1.6). Two references write PCM into SmartX themselves: mgu-lampa (our own MIT code,
+`plug:smartx:CarLifeMedia_CF_48_STEREO`) and media-client (`smartx:MediaSink_AudioOut_Front_CF_48_COMBINED_STEREO_MULTICHANNEL`,
+facts only, GPL-3.0, nothing copied). Both are REPORTED audible by their authors; neither was checked by us.
+
+**Owner's decision (2026-12-11).** In 0.1.7 the film's sound goes **only** through one continuous S16 / 48 kHz PCM
+stream that cinedrive-playerd writes into SmartX. No MediaPlayer route for the film's sound, no automatic
+fallback, no setting. If PCM cannot work the film plays silent and the screen names the reason.
+
+**Decision.**
+
+1. **The player writes PCM** (docs/PLAYER.md §4.3b): libasound by `dlopen` (never linked), every playable track
+   decoded, mixed to stereo and resampled to 48 kHz (ADR-0033's chain without the encoder) into a 3 s ring, one
+   writer thread per session, NONBLOCK writes with a watchdog on every call.
+2. **Devices are compiled in.** The protocol names a route from the enum `media_sink | carlife`; the player maps it
+   to a fixed device string, channel count and SmartX lock file (`media_sink`: 8 channels with L/R copied into every
+   pair, lock rule ADOPT; `carlife`: 2 channels through `plug:`, lock rule STRICT, the mgu-lampa rule). The UI
+   never sends a device string; anything outside the enum is `bad_request`. The contract is frozen in
+   docs/PLAYER_CLIENT.md §2.0.
+3. **Device order at acquire:** the last device that worked in this UI process, then `media_sink`, then
+   `carlife`. This is a choice between two PCM devices, not a fallback to another kind of route. `carlife` needs
+   the AudioManager source 287 marked available while we use it (the CarLife "spoof"); it is restored when we
+   release it and at the app's shutdown.
+4. **The car card.** The cluster's title and poster come from a silent AAC file (`carCard`) that the player makes
+   with our own encoder call and the UI plays on MediaPlayer over the same `OAPGenericMedia` connection, on
+   `media_sink` only and only after the sound played for 3 s. Its sound is digital silence; it carries the session's
+   ID3 tag.
+5. **The audio-master clock.** While the device consumes, the film clock follows the heard position (the
+   written frames minus the device delay), slewed by 1/8 of the difference, snapped only after two readings over
+   `max(80 ms, 2 periods)`. While nothing consumes the free monotonic clock of 0.1.6 runs: the picture never waits
+   for the sound. A per-route A/V offset is compiled in (`PCM_OFFSET_MS`, 0 for both until a car report); there is
+   no user control.
+6. **No fallback, no setting.** Every failure ends in silence with a named reason (docs/PLAYER_CLIENT.md §2.0
+   table: «Нет звука: звуковой выход не найден», «… занят», «… нет доступа …», «… нет звуковой библиотеки», «… вывод
+   завис …», «… автомобиль не дал звуковой канал», «… обновите сервис CINEDRIVE до 0.1.7», else «Нет звука: ошибка
+   <code>» with «Сообщить разработчику»). The film goes on.
+7. **Calls, the car taking the sound, «Пауза» in motion:** the route watch (250 ms while the film's sound is on)
+   turns `audioOut` off at once when our connection is suspended or gone; a hold longer than 750 ms pauses the film
+   with the «Пауза» toast (as in revision 2). «Пауза» while driving turns the sound off and, when the player does not
+   confirm within 500 ms, also releases the route on the car side.
+8. **Kept, unused.** Revisions 2-4 (cuts, rotation, the quiet switch) and ADR-0033's AAC making stay in the player,
+   the platform adapter (`createMediaAudio`) and their tests; the protocol default when `audioRoute` is missing stays
+   `mediaplayer`. A later release can switch back in `screen_player.js` only.
+
+**Consequences.**
+
+- No rotation gaps: one stream for the whole film; the dropout of revision 4 is gone by construction (desk).
+- Silence if neither device works on a car; the screen and the report say why (the `pcm:` and `pcm try:` lines).
+- No card (title and poster) on `carlife`.
+- On `carlife` the CarLife source is shown available to the car while we use it; a UI crash on that route can
+  leave it set until the car's next start (accepted, visible as `carlife spoof=on` in the report).
+- The launcher gives the player the `mgu_alsa` group as its primary group when the unit has one (ADR-0024), so
+  SmartX can create its lock files with the right group.
+- The player does more work (decode of every track to PCM, a real-time writer thread) and no longer cuts files.
+
+**Unverified on car: everything in this revision.** Whether either device is audible; whether the MediaSink lock
+exists, its name (INFERRED) and owner; whether BMW's MediaPlayer card and our PCM on the same MediaSink conflict
+(detected: the card is turned off); whether the 8-channel copy is right for the cabin; the cabin latency behind
+SmartX (the offset table starts at 0); whether the AudioManager connect for `carlife` needs HMI focus; the CPU of the
+writer on the Apollo Lake. The `pcm:` report line and the player's `pcm: open` / `pcm: stats` log lines are the
+evidence for 0.1.8.
+
+**Alternatives considered.** MediaPlayer cuts as an automatic fallback, or a setting to choose: rejected by the
+owner (no over-insurance; one route to test and report). A PCM device string from the UI: rejected (the player
+alone decides what it opens). A test tone in Diagnostics: not in 0.1.7.

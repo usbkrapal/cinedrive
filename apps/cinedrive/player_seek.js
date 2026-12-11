@@ -128,12 +128,12 @@ function createSeek(o) {
         wait();
         o.update();
     }
-    /** In the seek mode every input is ours. A touch leaves it; only the line and the off switch also take that touch. */
+    /** In the seek mode every input is ours. A touch leaves it; only the line also takes that touch. */
     function onInput(ev) {
         if (!knob || app.host.scene.activeTrap() || ev.touch === 'up') return false;
         if (ev.rotate) { turn(ev.rotate); return true; }
         finish(ev.press === 'short');
-        return !(ev.touch && ev.node && (ev.node.key === 'pl:seek' || ev.node.key === 'pl:vimOff'));
+        return !(ev.touch && ev.node && ev.node.key === 'pl:seek');
     }
     /** The user's Back only leaves the seek mode; the screen's own ones (the next episode, an expired source) go through. */
     function onBack(source) { if (!knob || source === 'next' || source === 'expired') return false; finish(false); return true; }

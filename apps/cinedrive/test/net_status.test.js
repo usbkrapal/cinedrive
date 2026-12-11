@@ -38,7 +38,9 @@ describe('settings.test result line (contract 1.1 causes)', () => {
     it('a 1.0 Core (no cause): the plain status text, as before', () => {
         assert.strictEqual(SM.testText(ru, { status: 'unreachable' }), 'Проверка: Сервер недоступен');
         assert.strictEqual(SM.testText(ru, { status: 'ok', latencyMs: 12, version: 'MatriX.FAKE' }), 'Работает (12 мс) · MatriX.FAKE');
-        assert.ok(/^Проверка: Ошибка: something_new$/.test(SM.testText(ru, { status: 'something_new' })), 'unknown status');
+        assert.ok(/^Проверка: Неизвестная ошибка: something_new$/.test(SM.testText(ru, { status: 'something_new' })), 'unknown status');
+        assert.strictEqual(SM.testResult(ru, { status: 'something_new' }).known, false, 'an unknown status is an UNKNOWN error');
+        assert.strictEqual(SM.testResult(ru, { status: 'unreachable' }).known, true);
     });
     it('specific details are translated; a detail that could carry a URL, key or body is never shown', () => {
         assert.strictEqual(SM.testText(ru, { status: 'bad_response', detail: 'not TorrServer MatriX' }), 'Проверка: неожиданный ответ · это не TorrServer MatriX');

@@ -113,24 +113,22 @@ describe('full screen: the area and the touch claims (ADR-0030)', () => {
 });
 
 describe('full screen: driving modes (ADR-0020 rev 5)', () => {
-    it('mode 3: the film stays full screen while moving, the off button is on screen with the controls hidden', withFilm({ mode: 'videoForPassengers' }, async h => {
+    it('mode 3: the film stays full screen while moving, nothing over it with the controls hidden (no off button, rev 6)', withFilm({ mode: 'videoForPassengers' }, async h => {
         hide(h); assertCovered(h, 'parked');
         h.gate.set(false); await h.settle();
         assert.strictEqual(h.app.drive.decision().reason, 'passenger_video');
         if (!h.scr.osd.hidden()) hide(h);
         assertCovered(h, 'moving');
-        const off = h.find('pl:vimOff');
-        assert.ok(off && off.isShown(), 'off button');
-        assert.strictEqual(h.host.scene.hitTest(off.frame.x + off.frame.w / 2, off.frame.y + off.frame.h / 2), off, 'takes a touch');
+        assert.ok(!h.find('pl:vimOff'), 'no off button');
         show(h); assertToday(h, CUT, 'one tap: BMW\'s strip is visible while moving');
         h.gate.set(true); await h.settle();
         hide(h); assertCovered(h, 'parked again');
     }));
-    it('mode 3 switched off while moving: no picture and today\'s area in the next frame', withFilm({ mode: 'videoForPassengers' }, async h => {
+    it('mode 3 switched off while moving («Пауза», app.driveOff as Settings does): no picture and today\'s area in the next frame', withFilm({ mode: 'videoForPassengers' }, async h => {
         h.gate.set(false); await h.settle();
         hide(h); assertCovered(h);
         const n = h.link.frames().length;
-        h.scr.vimOff(); h.clk.advance(1);
+        h.app.driveOff({ 'playback.drivingMode': 'pause' }); h.clk.advance(1);
         assert.strictEqual(h.link.frames().length, n + 1, 'the very next frame');
         assertToday(h, null);
     }));
@@ -233,6 +231,20 @@ describe('full screen: setting and fallbacks', () => {
         assert.ok(await SM.save(h.app, { 'player.fullScreen': true }));
         h.host.refresh(h.scr); hide(h); assertCovered(h, 'on again');
     }));
+    it('0.1.7: no item for the car\'s media display (always on); a stored legacy player.carInfo changes nothing', async () => {
+        const h = await startHarness({});
+        try {
+            for (const lang of ['ru', 'en']) {
+                h.app.setLanguage(lang);
+                h.app.settings['player.carInfo'] = true;
+                h.app.open('settings', { cat: 'player' }); await h.settle();
+                assert.ok(h.find('set:pl:full') && !h.find('set:pl:carInfo'), lang);
+                assert.ok(!('settings.player.carInfo' in strings[lang.toUpperCase()]), lang + ': string gone');
+                h.host.nav.pop(); h.clk.advance(1);
+            }
+            h.app.setLanguage('ru');
+        } finally { await h.stop(); }
+    });
     it('a Core without the key: off', withFilm({}, async h => {
         h.app.settings['player.fullScreen'] = null;
         h.host.refresh(h.scr); hide(h);

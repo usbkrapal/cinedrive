@@ -31,7 +31,9 @@ Copied or adapted (each file says so in its header):
 - `tools/build_store.py` (modified), `tools/gen_paths.js` (modified), `release/build.py` (modified),
   `release/native_build.py` (modified), `release/publish.py` (modified), `.github/workflows/release.yml`
   (modified);
-- `test/lib/untar.js` (from `test/release_component.test.js`, modified).
+- `test/lib/untar.js` (from `test/release_component.test.js`, modified);
+- `native/player/src/pcm.c` (`cd_pcm_lock_check` from `native/audio_bridge.c` `check_lock`, modified:
+  the STRICT / ADOPT rules; `cd_pcm_device_name_ok` follows its `device_name` rule).
 
 Checked by `test/static_guard.test.js`: every file whose header says it was copied, adapted or derived
 from mgu-lampa or MGU Browser is named here.
@@ -48,7 +50,8 @@ Upstream commit `fe5398a284e701a14a2cc2e13217e3c1a5467ee3` (v0.16.1).
 - The development-only emulator patch "touch claim before the HMI back column" in `dev/emu.js` is
   ported from MGU Browser's `dev/prepare.py` (through mgu-lampa).
 - Through mgu-lampa (derived files, all modified): `native/launcher/cinedrive_launch.c` (MGU Browser
-  `native/backend_launch.c`), `tools/build_store.py` (MGU Browser `tools/build_store.py`),
+  `native/backend_launch.c`), `native/player/src/pcm.c` (`cd_pcm_lock_check` from mgu-lampa
+  `native/audio_bridge.c` `check_lock`, Copyright (c) 2026 Leon Pllana), `tools/build_store.py` (MGU Browser `tools/build_store.py`),
   `release/build.py`, `release/native_build.py`, `release/publish.py`, and the supervisor hooks
   `services/supervisor/activate.js`, `identity.js`, `setup.js` (MGU Browser release and runtime
   scripts); `packages/ui/rotary.js` follows the counter maths of MGU Browser

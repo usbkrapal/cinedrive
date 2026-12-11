@@ -26,24 +26,22 @@
 //     a covered screen is rebuilt when it comes back on top. A touch in progress goes on in the new tree
 //     (_keepFinger); a list the finger scrolled does not jump back to the focused row.
 //   - screen.onInput(ev) sees every input first: {rotate} | {tilt} | {press} and, for touch, {touch: 'down', node, y}
-//     and {touch: 'up', tap, empty, missed, y} (empty: nothing pressable was under the finger; missed: it left a
-//     holdTap button without pressing it). true = taken: a controller event does nothing else, a 'down' drops the
-//     whole gesture. screen.onVisible(): the surface is up again; screen.onRefreshed(): after its refresh().
+//     and {touch: 'up', tap, empty, y} (empty: nothing pressable was under the finger). true = taken: a controller
+//     event does nothing else, a 'down' drops the whole gesture. screen.onVisible(): the surface is up again; screen.onRefreshed(): after its refresh().
 //   - screen.quietTouch: while the last input was a touch the focus of this screen is not drawn (scene.setQuiet). It
 //     stays where it is; the next controller input draws it again. A dialog always shows its focus.
-//   - A button with props.holdTap (the player's off switch) takes a finger that slips: lifted anywhere in the box
-//     it went down on, also after a rebuild that changed the label.
 //   - A node with props.onDrag({phase: 'down' | 'move' | 'up' | 'cancel', x, y}) (the player's progress line) owns the
 //     finger that goes down on it: no tap, no scrolling, also across a rebuild that keeps its key. Returning false lets
 //     go of it. 'cancel': a dialog or another screen came up, the surface went away, the node is gone.
 //   - Back: screen.onBack(source) may take it first (a dialog closes); else the stack pops.
 //   - A screen whose build throws draws its buildError(ctx, e) frame, else the host's error frame
-//     («Ошибка экрана: …» + Назад; texts in host.errorStrings); a push that still fails is undone by the
+//     («Ошибка экрана: …» + Назад; texts in host.errorStrings, an app control beside «Назад» from
+//     host.errorExtra(screen, e, key)); a push that still fails is undone by the
 //     NavStack (the previous screen comes back) and push() rethrows to the caller.
 //   - Shown = the app wants it (setVisible: MAIN up, not covered by an HMI popup) and the renderer has not
 //     hidden us. CLOSED (the HMI was touched outside our claims; the renderer hid us) releases the grab;
 //     after CLOSED_RESYNC_MS the surface comes back if the app still wants it (as the kit Display does).
-const { Scene, scrollBy, Screen, Column, Text, Button } = require('./scene');
+const { Scene, scrollBy, Screen, Column, Row, Text, Button } = require('./scene');
 const { FocusEngine } = require('./focus');
 const { NavStack } = require('./nav_stack');
 const Rotary = require('./rotary');
@@ -226,10 +224,17 @@ class UiHost {
         const t = this.theme, v = this.view, s = v.safe, S = this.errorStrings;
         const msg = String(e && (e.message || e.code) || e || '?').replace(/\s+/g, ' ').slice(0, 200);
         const key = 'ui:err:' + (screen.id || 'screen');
+        // the app's extra control beside «Назад» (CINEDRIVE: «Сообщить разработчику», the error rule); its
+        // failure never costs the frame
+        let extra = null;
+        if (typeof this.errorExtra === 'function') {
+            try { extra = this.errorExtra(screen, e, key) || null; } catch (e2) { this.log.error('error frame extra ' + screen.id + ': ' + (e2 && e2.stack || e2)); }
+        }
+        const back = Button({ key: key + ':back', label: S.back, variant: 'secondary', autofocus: true, onPress: () => this.back('button') }, t);
         return Screen({ padding: [s.y, v.w - s.x - s.w, v.h - s.y - s.h, s.x] }).add(
             Column({ key: key, fill: true, background: t.colors.bg, padding: [t.space(4), t.space(4)], gap: t.space(3) }).add(
                 Text({ key: key + ':text', text: String(S.title).replace('{msg}', msg), style: t.type.body, color: t.colors.danger, width: s.w - 2 * t.space(4), maxLines: 4 }),
-                Button({ key: key + ':back', label: S.back, variant: 'secondary', autofocus: true, onPress: () => this.back('button') }, t)));
+                extra ? Row({ key: key + ':actions', gap: t.space(2), align: 'center' }).add(back, extra) : back));
     }
     /**
      * A screen's data changed: build its tree again. On top: now, keeping focus and scroll positions;
@@ -464,7 +469,7 @@ class UiHost {
         const was = f.node;
         if (!was) return;
         const now = f.drag ? null : s.find(was.key);
-        f.node = now && ((f.hold && now.props.holdTap) || pressSignature(now) === pressSignature(was)) ? now : null;
+        f.node = now && pressSignature(now) === pressSignature(was) ? now : null;
         if (!f.node) return;
         f.onPress = f.onPress || was.props.onPress;
         now.pressed = was.pressed;
@@ -483,11 +488,10 @@ class UiHost {
 
     /** The finger goes up at (x, y): does it press its button? */
     _pressed(f, x, y) {
-        const s = this.scene, n = f.node, h = f.hold;
+        const s = this.scene, n = f.node;
         if (f.drag || !n) return false;
-        const trap = s.activeTrap(), held = h && n.isShown() && x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h && (!trap || !!n.closest(p => p === trap));
         // after a rebuild the button must also be reachable: not under a dialog that came up meanwhile
-        return (held || s.hitTest(x, y) === n) && (!f.onPress || !n.props.focusable || this.focus.focusables().indexOf(n) >= 0);
+        return s.hitTest(x, y) === n && (!f.onPress || !n.props.focusable || this.focus.focusables().indexOf(n) >= 0);
     }
 
     /** TOUCH: phase 1 down, 2 move, 3 up; logical px. */
@@ -510,13 +514,13 @@ class UiHost {
             if (s.root !== root) { s.layout(); node = s.hitTest(x, y); }        // onInput rebuilt the screen
             const grab = node && node.props.onDrag ? node : null;
             if (grab) node = null;
-            // scroll: chosen when a drag starts; onPress: set by _keepFinger; hold: the box of a holdTap button
-            this.finger = { x: x, y: y, lx: x, ly: y, root: s.root, node: node, grab: grab, empty: !node && !grab, scroll: null, drag: !!grab, onPress: null, hold: node && node.props.holdTap ? node.frame : null };
+            // scroll: chosen when a drag starts; onPress: set by _keepFinger
+            this.finger = { x: x, y: y, lx: x, ly: y, root: s.root, node: node, grab: grab, empty: !node && !grab, scroll: null, drag: !!grab, onPress: null };
             if (node) { node.pressed = true; node.markPaintDirty(); }
             this._drag('down', x, y);
         } else if (this.finger) {
             const f = this.finger;
-            if (!f.drag && !f.hold && (Math.abs(x - f.x) > DRAG_PX || Math.abs(y - f.y) > DRAG_PX)) {
+            if (!f.drag && (Math.abs(x - f.x) > DRAG_PX || Math.abs(y - f.y) > DRAG_PX)) {
                 f.drag = true;
                 f.scroll = dragTarget(s.scrollAt(f.x, f.y), Math.abs(x - f.x), Math.abs(y - f.y));
                 if (f.node) { f.node.pressed = false; f.node.markPaintDirty(); }
@@ -537,7 +541,7 @@ class UiHost {
             if (phase === 3) {
                 const press = this._pressed(f, x, y);
                 this.finger = null;
-                this._taken({ touch: 'up', tap: !f.drag, empty: f.empty && !s.hitTest(x, y), missed: !!f.hold && !press, y: y });
+                this._taken({ touch: 'up', tap: !f.drag, empty: f.empty && !s.hitTest(x, y), y: y });
                 if (f.node) { f.node.pressed = false; f.node.markPaintDirty(); }
                 if (press) {
                     if (f.node.props.focusable) this.focus.focus(f.node, 'touch');

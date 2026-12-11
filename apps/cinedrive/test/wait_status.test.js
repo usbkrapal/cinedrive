@@ -93,8 +93,8 @@ describe('hand-off after prepare can never freeze', () => {
             assert.strictEqual(h.host.nav.depth, depth);
             assert.strictEqual(t.scr.model.prep, null);
             assert.ok(!h.find('src:prep'), 'no dialog left');
-            assert.ok(/Не удалось открыть экран/.test(h.find('src:status').props.text), h.find('src:status').props.text);
-            assert.ok(/Не удалось открыть экран/.test(h.host.scene.find('toast:label').props.text));
+            assert.ok(/Неизвестная ошибка: ui_build/.test(h.find('src:status').props.text), h.find('src:status').props.text);
+            assert.ok(/Неизвестная ошибка: ui_build/.test(h.host.scene.find('toast:label').props.text));
             assert.strictEqual(t.scr.model.failure.code, 'sources.playFailed:ui_build');
         } finally { await h.stop(); }
     });
@@ -111,7 +111,7 @@ describe('hand-off after prepare can never freeze', () => {
             assert.strictEqual(h.host.nav.depth, depth);
             assert.deepStrictEqual(popped, ['player'], 'the half-pushed screen got onPop');
             assert.ok(h.find('src:sort'), 'the sources tree is mounted again');
-            assert.ok(/Не удалось открыть экран/.test(h.find('src:status').props.text));
+            assert.ok(/Неизвестная ошибка: ui_build/.test(h.find('src:status').props.text));
         } finally { await h.stop(); }
     });
     it('a player screen whose build throws (no buildError): the host error frame with «Назад»', async function () {
@@ -122,7 +122,8 @@ describe('hand-off after prepare can never freeze', () => {
             h.app.screens.player = () => ({ id: 'player', build() { throw new Error('FIXTURE boom'); } });
             t.d.resolve(t.d.ready); await h.settle();
             assert.strictEqual(h.top().id, 'player');
-            assert.ok(/^Ошибка экрана: FIXTURE boom/.test(h.find('ui:err:player:text').props.text));
+            assert.strictEqual(h.find('ui:err:player:text').props.text, 'Неизвестная ошибка: экран не открылся (ui_build)', 'no raw exception text');
+            assert.ok(h.find('ui:err:player:report'), 'an UNKNOWN error: «Сообщить разработчику» beside «Назад»');
             h.press('ui:err:player:back'); await h.settle();
             assert.strictEqual(h.top().id, 'sources');
         } finally { await h.stop(); }

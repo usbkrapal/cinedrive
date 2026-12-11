@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include "atrans.h"
 
+#include <math.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -38,7 +40,8 @@ struct cd_atrans {
     int drained;                    /* the encoder had its end: a new one before the next sample */
     int64_t origin_us;              /* film time of encoder sample 0 of this chain */
     int64_t fed;                    /* 48 kHz samples put into the fifo since the origin (silence too) */
-    int64_t enc_pts;                /* samples given to the encoder since the origin */
+    int64_t enc_pts;                /* samples given to the encoder (PCM mode: put out) since the origin */
+    int pcm;                        /* CD_AT_OUT_PCM: S16 blocks out, no encoder */
     cd_aac_cfg acfg;
     opkt *oh, *ot;
     cd_at_stats st;
@@ -144,12 +147,18 @@ static void dec_reopen(cd_atrans *t)
 
 cd_atrans *cd_at_open(const AVCodecParameters *par, AVRational tb, const char **why)
 {
+    return cd_at_open2(par, tb, CD_AT_OUT_AAC, why);
+}
+
+cd_atrans *cd_at_open2(const AVCodecParameters *par, AVRational tb, int out, const char **why)
+{
     cd_atrans *t;
     *why = "no_decoder";
     if (!cd_at_codec_ok(par->codec_id) || !avcodec_find_decoder(par->codec_id)) return NULL;
     *why = "no_memory";
     if (!(t = calloc(1, sizeof *t))) return NULL;
     t->tb = tb;
+    t->pcm = out == CD_AT_OUT_PCM;
     t->in_rate = t->in_fmt = -1;
     t->acfg.object_type = 2;   /* AAC-LC */
     t->acfg.sf_index = 3;      /* 48 kHz */
@@ -164,7 +173,7 @@ cd_atrans *cd_at_open(const AVCodecParameters *par, AVRational tb, const char **
     *why = "decoder_init";
     if (dec_open(t, &t->dec) < 0) goto fail;
     *why = "encoder_init";
-    if (enc_open(t) < 0) goto fail;
+    if (!t->pcm && enc_open(t) < 0) goto fail;
     t->eframe->format = AV_SAMPLE_FMT_FLTP;
     t->eframe->sample_rate = CD_AT_RATE;
     t->eframe->nb_samples = CD_AT_FRAME;
@@ -254,6 +263,45 @@ static int enc_push(cd_atrans *t, int final)
     }
     return 0;
 }
+
+/* PCM mode (docs/PLAYER.md §4.3b): whole CD_AT_FRAME blocks out of the fifo as interleaved stereo S16 (clamped,
+ * lrintf(x * 32767)); `final`: the rest too, and the chain ends. Each block's time is the origin plus its samples:
+ * no priming, no offset. */
+static int pcm_push(cd_atrans *t, int final)
+{
+    int r;
+    while (av_audio_fifo_size(t->fifo) >= CD_AT_FRAME || (final && av_audio_fifo_size(t->fifo) > 0)) {
+        int n = av_audio_fifo_size(t->fifo), i, c;
+        int16_t *d;
+        opkt *o;
+        if (n > CD_AT_FRAME) n = CD_AT_FRAME;
+        t->eframe->nb_samples = CD_AT_FRAME;
+        if ((r = av_frame_make_writable(t->eframe)) < 0) return r;
+        t->eframe->nb_samples = n;
+        if (av_audio_fifo_read(t->fifo, (void **)t->eframe->data, n) != n) return AVERROR(EINVAL);
+        if (!(o = malloc(sizeof *o + (size_t)n * 2 * sizeof(int16_t)))) return AVERROR(ENOMEM);
+        d = (int16_t *)(void *)o->data;
+        for (c = 0; c < 2; c++) {
+            const float *s = (const float *)t->eframe->data[c];
+            for (i = 0; i < n; i++) {
+                float x = s[i] > 1.0f ? 1.0f : s[i] < -1.0f ? -1.0f : s[i];
+                d[2 * i + c] = (int16_t)lrintf(x * 32767.0f);
+            }
+        }
+        o->us = t->origin_us + av_rescale(t->enc_pts, 1000000, CD_AT_RATE);
+        o->dur_us = t->origin_us + av_rescale(t->enc_pts + n, 1000000, CD_AT_RATE) - o->us;
+        o->len = (size_t)n * 2 * sizeof(int16_t);
+        o->next = NULL;
+        if (t->ot) t->ot->next = o; else t->oh = o;
+        t->ot = o;
+        t->enc_pts += n;
+        t->st.packets++;
+    }
+    if (final) t->drained = 1;
+    return 0;
+}
+
+static int out_push(cd_atrans *t, int final) { return t->pcm ? pcm_push(t, final) : enc_push(t, final); }
 
 static int fifo_put(cd_atrans *t, uint8_t **data, int n)
 {
@@ -367,9 +415,10 @@ static int same_input(const cd_atrans *t, const AVFrame *f)
 static int chain_start(cd_atrans *t, int64_t us)
 {
     int r;
-    if (t->drained || t->enc_pts > 0) {
+    if (!t->pcm && (t->drained || t->enc_pts > 0)) {
         if ((r = enc_open(t)) < 0) return r;
     }
+    t->drained = 0;
     av_audio_fifo_reset(t->fifo);
     swr_free(&t->swr);
     t->in_rate = t->in_fmt = -1;
@@ -400,7 +449,7 @@ static int put_frame(cd_atrans *t, AVFrame *f, int64_t base_us)
             if (d > CD_AT_FILL_US || d < -CD_AT_FILL_US) {
                 /* a jump: what came before plays to its end, a new chain starts at the new time */
                 t->st.restarts++;
-                if ((r = swr_drain(t)) < 0 || (r = enc_push(t, 1)) < 0) return r;
+                if ((r = swr_drain(t)) < 0 || (r = out_push(t, 1)) < 0) return r;
                 if ((r = chain_start(t, us)) < 0) return r;
             } else if (d > CD_AT_TOL_US) {
                 t->st.gaps++;
@@ -426,7 +475,7 @@ static int put_frame(cd_atrans *t, AVFrame *f, int64_t base_us)
     outn = swr_convert(t->swr, t->cbuf, outn, in, n - skip);
     if (outn < 0) return outn;
     if ((r = fifo_put(t, t->cbuf, outn)) < 0) return r;
-    return enc_push(t, 0);
+    return out_push(t, 0);
 }
 
 void cd_at_reset(cd_atrans *t)
@@ -436,7 +485,10 @@ void cd_at_reset(cd_atrans *t)
     av_audio_fifo_reset(t->fifo);
     swr_free(&t->swr);
     t->in_rate = t->in_fmt = -1;
-    if (t->drained || t->enc_pts > 0) {
+    if (t->pcm) {
+        t->drained = 0;
+        t->enc_pts = 0;
+    } else if (t->drained || t->enc_pts > 0) {
         if (enc_open(t) < 0) t->drained = 1; /* tried again at the next chain start */
     }
     t->chain = 0;
@@ -471,7 +523,7 @@ int cd_at_send(cd_atrans *t, const AVPacket *pkt, int64_t base_us)
     if (!pkt) {
         avcodec_flush_buffers(t->dec); /* takes packets again after its end */
         if (t->chain && !t->drained) {
-            if ((r = swr_drain(t)) < 0 || (r = enc_push(t, 1)) < 0) return r;
+            if ((r = swr_drain(t)) < 0 || (r = out_push(t, 1)) < 0) return r;
         }
     }
     return 0;
@@ -493,6 +545,90 @@ int cd_at_receive(cd_atrans *t, uint8_t *buf, size_t cap, int64_t *us, int64_t *
     return n;
 }
 
+int cd_at_receive_pcm(cd_atrans *t, int16_t *buf, int cap_frames, int64_t *us)
+{
+    opkt *o = t->oh;
+    int n;
+    if (!o) return 0;
+    n = (int)(o->len / (2 * sizeof(int16_t)));
+    if (n > cap_frames) return AVERROR(EINVAL);
+    t->oh = o->next;
+    if (!t->oh) t->ot = NULL;
+    memcpy(buf, o->data, o->len);
+    *us = o->us;
+    free(o);
+    return n;
+}
+
 void cd_at_stats_get(const cd_atrans *t, cd_at_stats *s) { *s = t->st; }
+
+/* Four frames of digital silence through FFmpeg's native AAC encoder (stereo, 48 kHz, 64 kbit/s); the last packet
+ * as one ADTS frame. Our own generator: no bytes from elsewhere. */
+static int make_silent_adts(uint8_t *out, size_t cap)
+{
+    const AVCodec *c = avcodec_find_encoder_by_name("aac");
+    AVChannelLayout st = AV_CHANNEL_LAYOUT_STEREO;
+    AVCodecContext *e = NULL;
+    AVFrame *f = av_frame_alloc();
+    AVPacket *k = av_packet_alloc();
+    cd_aac_cfg acfg;
+    int i, len = -1, plen = 0;
+    uint8_t last[CD_AT_PKT_MAX];
+    if (!c || !f || !k || !(e = avcodec_alloc_context3(c))) goto out;
+    e->sample_fmt = AV_SAMPLE_FMT_FLTP;
+    e->sample_rate = CD_AT_RATE;
+    av_channel_layout_copy(&e->ch_layout, &st);
+    e->bit_rate = 64000;
+    e->profile = FF_PROFILE_AAC_LOW;
+    e->time_base = (AVRational){ 1, CD_AT_RATE };
+    e->thread_count = 1;
+    if (avcodec_open2(e, c, NULL) < 0 || e->frame_size != CD_AT_FRAME) goto out;
+    f->format = AV_SAMPLE_FMT_FLTP;
+    f->sample_rate = CD_AT_RATE;
+    f->nb_samples = CD_AT_FRAME;
+    av_channel_layout_copy(&f->ch_layout, &st);
+    if (av_frame_get_buffer(f, 0) < 0) goto out;
+    for (i = 0; i < 4; i++) {
+        if (av_frame_make_writable(f) < 0) goto out;
+        memset(f->data[0], 0, CD_AT_FRAME * sizeof(float));
+        memset(f->data[1], 0, CD_AT_FRAME * sizeof(float));
+        f->pts = (int64_t)i * CD_AT_FRAME;
+        if (avcodec_send_frame(e, f) < 0) goto out;
+        while (avcodec_receive_packet(e, k) == 0) {
+            if (k->size > 0 && (size_t)k->size <= sizeof last - CD_ADTS_HDR) { memcpy(last, k->data, (size_t)k->size); plen = k->size; }
+            av_packet_unref(k);
+        }
+    }
+    acfg.object_type = 2;
+    acfg.sf_index = 3;
+    acfg.channel_config = 2;
+    if (plen <= 0 || (size_t)plen + CD_ADTS_HDR > cap) goto out;
+    if (cd_adts_header(out, &acfg, (size_t)plen) < 0) goto out;
+    memcpy(out + CD_ADTS_HDR, last, (size_t)plen);
+    len = plen + CD_ADTS_HDR;
+out:
+    av_frame_free(&f);
+    av_packet_free(&k);
+    avcodec_free_context(&e);
+    return len;
+}
+
+int cd_at_silent_adts(uint8_t *buf, size_t cap)
+{
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static int done, flen = -1;
+    static uint8_t frame[CD_AT_SILENT_MAX];
+    int n;
+    pthread_mutex_lock(&mu);
+    if (!done) {
+        done = 1;
+        flen = make_silent_adts(frame, sizeof frame);
+    }
+    n = flen;
+    pthread_mutex_unlock(&mu);
+    if (n <= 0 || (size_t)n > cap) return -1;
+    memcpy(buf, frame, (size_t)n);
+    return n;
+}
 
 const char *cd_at_decoder_name(const cd_atrans *t) { return t->dec && t->dec->codec ? t->dec->codec->name : "?"; }

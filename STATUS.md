@@ -1,12 +1,206 @@
 # CINEDRIVE status
 
-Updated 2026-12-10 (0.1.6 release test results; 0.1.6 integration of https016, jpeg016, cluster016 and codec016; older rounds below). Everything below was run on a laptop (macOS arm64) or in
-Docker (linux/amd64 under emulation in colima). **No car results exist for 0.1.5 or 0.1.6.** Emulator and Docker results
+Updated 2026-12-11 (0.1.7 release candidate; the sections below are the branches it was merged from, then 0.1.6 and older). Everything below was run on a laptop (macOS arm64) or in
+Docker (linux/amd64 under emulation in colima). **No car results exist for 0.1.5 or 0.1.7.** The owner ran 0.1.6 on the car;
+the owner's report (human, not a test result of ours) is recorded in CHANGELOG.md "0.1.7", ADR-0028 revision 2 and ADR-0020 revision 6. Emulator and Docker results
 say nothing about the head unit. Car observations of 0.1.1 to 0.1.3 were reported by a human and are marked as such.
+
+## 0.1.7 release candidate (branch pcm017), 2026-12-11
+
+**Desk: done. Car: not run.** 0.1.6 was run on a car by the owner (human report: a dropout of about half a second at
+every sound file change, some catalogue tiles empty, no «Отправить отчёт» in Diagnostics, and the wish to drop «Выключить
+видео»; CHANGELOG.md "0.1.7", ADR-0028 revision 2, ADR-0020 revision 6); 0.1.7 answers that report and has not been run
+on a car. pcm017 = 0.1.6 (release016) + int017 + rep017 + aud017 + the PCM film sound (pcm017, pcm017ui,
+pcm017sup). Versions 0.1.7 in `package.json`, `apps/cinedrive/app.json`, `mgu-repo.json` (`requires["cinedrive-d"]`), Core's
+default, the app constant and the release player's `--version`. Update the app and `cinedrive-d` together; nothing else is
+manual (docs/INSTALL.md). The per-branch sections below are kept as written; where their test counts differ from this
+summary, this summary (the later run on the merged tree) is the one to read.
+
+**What is in** (CHANGELOG.md "0.1.7"):
+- The film's sound goes only as one S16 / 48 kHz PCM stream from `cinedrive-playerd` into SmartX (`media_sink`, then
+  `carlife`); no MediaPlayer route for the film's sound, no fallback, no setting; a silent film with the reason on screen
+  when PCM cannot work (ADR-0004 revision 5). Title and poster for the cluster come from a silent card file.
+- Launcher and supervisor: `mgu_alsa` as the player's primary group, `--smartx-gid`, status.json `audio`.
+- No «Выключить видео» button in the player (ADR-0020 revision 6); title and poster on the cluster always on
+  (`player.carInfo` is a legacy key).
+- Picture loading fix: at most 6 `image.get` calls at once, `busy` asked again after 2 s, a redraw when a pause ends.
+- Diagnostics always shows «Отправить отчёт»; the known / unknown error rule (ADR-0028 revision 2).
+- Fewer audio file switches and a quiet switch (aud017): in the code, no longer used by the film (PCM replaces that route).
+
+**Test results** (numbers copied from the sections below; the last full `npm test` of the final docs tree is the first row):
+
+| Run | Result |
+|---|---|
+| `npm test`, Node 23.7.0, final tree of this docs commit (2026-12-11) | pass 3180, fail 0, skip 0 |
+| `sh test/node8.sh`, Node 8.16.2 (PCM round 2) | pass 3150, fail 0, skip 30 |
+| `sh release/dry_run.sh` (PCM round 2) | `cinedrive-d@0.1.7.tgz`, `cinedrive@0.1.7.tgz`, catalog `requires["cinedrive-d"]` `0.1.7` (dryRun, never publishable) |
+| release player build (Ubuntu 18.04, gcc 7.5, glibc 2.27), round 2 | unit tests 0 failed, `audit: PASS`; round 1: `test_aring` 29353 checks, `test_atrans` 4463, `test_card` 34, `test_pcm` 110, all 0 failed |
+| `sh native/player/test/run_docker.sh -k pcm` (dev build, Debian 12) | ctest `100% tests passed, 0 tests failed out of 14`; `integration: pass 22, fail 0 (354.0s)` |
+| `sh tests/e2e/run_docker.sh` (real release player + FAKE libasound, Node 8.16.2), round 2 | `e2e: pass 25, fail 0 (42608 ms)`; +10 s step: 0 near-silent blocks after the landing, `driftMs` `[0,0,-1,-1,0,0]` |
+| `node tests/e2e/run.js` (FAKE player, macOS, Node 23.7.0), round 1 | `e2e: pass 25, fail 0` (not rerun in round 2) |
+| aud017: `run_docker.sh` (dev) with `quiet` | ctest 11/11; `integration: pass 78, fail 0` (also with sanitizers) |
+| aud017: `test_release.sh` Debian 12 / Ubuntu 18.04 | `integration: pass 78, fail 0` / `pass 78, fail 0` |
+| aud017: audio rig, 36 cases, `--jobs 1` | `audio rig: 35 of 36 ok`; the failure `play/events` is known since 0.1.5 (FAKE car timing) |
+
+Not run in this tree: the full player integration suite, `test_release.sh`, the launcher container test and the bench
+after the PCM merge (the PCM round ran `-k pcm` only); the aud017 rows above are from before the PCM merge; the 0.1.7
+`test/node8.sh` count above is from PCM round 2, not from the docs commit. The docker matrix of the release was running
+while these docs were written; its results are not in this file.
+
+**UNVERIFIED on the car (everything; none of it can be checked on a laptop):**
+- PCM audible at all on `media_sink` and on `carlife` (device names and the 8-channel layout are INFERRED).
+- The SmartX lock: who owns the MediaSink lock file, whether our lock rule matches the system's (name INFERRED), `mgu_alsa`
+  on unit 23w24.
+- Latency offset 0: the cabin delay of the PCM against the picture (`PCM_OFFSET_MS`), the writer's CPU on the Apollo Lake.
+- The card (silent file for the cluster) against our PCM on the MediaSink: a conflict is possible; the CarLife spoof's side
+  effects.
+- RAM for the 192 MiB video queue (the 1500 MB step is from a reported "about 2 GB available"; a full queue was never
+  measured on the MGU).
+- Also still open: the cluster title and poster (CAR_TEST_PLAN K), pictures (REL-47), the Diagnostics button reason (the owner's
+  photo of the «Стоянка» line), the AC-3 / DTS checks of 0.1.6.
+
+## 0.1.7 PCM: the film's sound as one PCM stream into SmartX (branch pcm017, ADR-0004 revision 5), 2026-12-11
+
+**Desk: done. Car: not run.** The owner's decision after the 0.1.6 car report (a dropout at every sound file change):
+the film's sound goes only as one continuous S16 / 48 kHz PCM stream from `cinedrive-playerd` into SmartX
+(`media_sink`, then `carlife`); no MediaPlayer route for the film's sound, no fallback, no setting; a silent film with
+the reason on screen when PCM cannot work. The MediaPlayer cut code and its tests stay, unused by the UI. Versions are
+0.1.7 (`package.json`, `app.json`, `mgu-repo.json` `requires["cinedrive-d"]`, the app constant, Core's default and the
+player's `--version` from the release build); update the app and `cinedrive-d` together.
+
+- Player (plan Part 1): `pcm.c`, `aring.c`, `card.c`, PCM mode of `atrans.c`, writer thread, audio-master clock,
+  `audioOut` / `carCard`, watchdog. UI (Part 2): `pcm_route_mgu/emu.js`, `pcm_bridge.js`, `createPcmRoute`, notices.
+  Launcher and supervisor (Part 3 §4.1): `mgu_alsa` primary gid, `--smartx-gid`, status.json `audio`.
+- Real-player e2e (Part 3 §4.2): `tests/e2e/run_docker.sh` now starts the release player with `--pcm-test --pcm-lib`
+  and the FAKE libasound built by `release/build.sh`; the FAKE gained `FAKE_ASOUND_KNOBS` (open faults from a file read
+  at every open, so one long-running player can be given `media_sink` / `carlife` faults mid-run).
+- Results (this tree, 2026-12-11; the release player rebuilt from it with `sh native/player/release/build.sh`):
+  - `sh native/player/release/build.sh`: unit tests with gcc 7.5 / glibc 2.27 `test_aring: 29353 checks, 0 failed`,
+    `test_atrans: 4463 checks, 0 failed`, `test_card: 34 checks, 0 failed`, `test_pcm: 110 checks, 0 failed` (the other
+    unit tests 0 failed), `audit: PASS`.
+  - `sh native/player/test/run_docker.sh -k pcm` (dev build, Debian 12): ctest `100% tests passed, 0 tests failed out
+    of 14`; `integration: pass 22, fail 0 (354.0s)` (pcm_open_write, pcm_clock_follows_audio, pcm_no_snaps,
+    pcm_av_sync_codecs, pcm_seek_long_gop, pcm_gate_never_on_and_open_fail, pcm_start_together,
+    pcm_pause_seek_drop_refill, pcm_xrun_recover, pcm_open_hang, pcm_write_hang, pcm_hang_at_stop,
+    pcm_stale_open_outcome, pcm_on_after_end_or_error, pcm_stall, pcm_gate_orphan_disconnect, pcm_lib_missing_and_env,
+    pcm_route_names, pcm_no_audio_track, pcm_mode_guards, pcm_memory, pcm_real_alsa_lib). The full integration suite,
+    `test_release.sh`, the launcher container test and the bench were not run in this round.
+  - `sh tests/e2e/run_docker.sh` (REAL release player + FAKE libasound, REAL UI, Core, PCM bridge and route on the
+    EMULATED AudioManager / MediaPlayer, Node 8.16.2, ubuntu:18.04): `e2e: pass 25, fail 0 (42507 ms, player real, node
+    v8.16.2)`. Play: `media_sink`, written 48039 frames/s, xruns 0, `clock` `pcm`, consumed 440 Hz tone RMS 2046, card
+    opened and shown; +10 s: landed +10.0 s, position advanced 3035 ms in 2805 ms of wall time (limit
+    ±400 ms), the device stayed open (1 open); `media_sink` refused (`fail:-2`):
+    `carlife` 49054 frames/s, RMS 2042, lock made 0660, 287 restored; both refused: «Нет звука: звуковой выход не
+    найден», film plays. A first run failed only the «Продолжить» steps because +10 s left the 60 s clip ≥ 90 %
+    watched; the step now seeks back 10 s.
+  - Round 2 (review fixes: the +10 s sound check now starts at the press, and versions 0.1.7): release player rebuilt
+    (`-DCD_VERSION="0.1.7"`, unit tests 0 failed, `audit: PASS`); `sh tests/e2e/run_docker.sh`: `e2e: pass 25, fail 0
+    (42608 ms, player real, node v8.16.2)`. Step 9a measures what the device consumed from the press of «+10 с» on:
+    156 blocks of 20 ms, 0 near-silent up to 1 s after the landing (limit 25 = 500 ms for the seek's flush) and 0 after
+    it (limit 0), 48640 frames/s consumed from the landing on (limit ≥ 90 % of 48000), `status.pcm.driftMs` (heard
+    minus the clock the picture follows) `[0,0,-1,-1,0,0]` over the 3 s after it (limit ±150 ms); then the steady 4 s
+    window: 47863 frames/s, 0 of 200 near-silent blocks, xruns 0. `npm test` `pass 3180, fail 0, skip 0`;
+    `sh test/node8.sh` `pass 3150, fail 0, skip 30`; `sh release/dry_run.sh` `cinedrive-d@0.1.7.tgz`,
+    `cinedrive@0.1.7.tgz` (catalog `requires["cinedrive-d"]` `0.1.7`; dryRun, never publishable). The FAKE-player
+    e2e (`node tests/e2e/run.js`) was not rerun in round 2.
+  - `node tests/e2e/run.js` (FAKE player, macOS, node v23.7.0): `e2e: pass 25, fail 0` (step 9a skipped: REAL only).
+  - `npm test` (Node 23.7.0): `pass 3179, fail 0, skip 1`. `sh test/node8.sh` (Node 8.16.2): `pass 3150, fail 0, skip 30`.
+  - `sh release/dry_run.sh` (round 1, before the bump): `dry_run.sh: artifacts in …/build/release` (cinedrive-d@0.1.6.tgz,
+    cinedrive@0.1.6.tgz, catalog.json, SHA256SUMS; dryRun, never publishable); round 2 above: 0.1.7.
+- Docs: ADR-0004 revision 5 (current), ADR-0024 / ADR-0022 / ADR-0033 notes, ARCHITECTURE, PLAYER.md, PLAYER_CLIENT
+  §2.3 (PCM bridge) / §2.4 (cuts, kept), PLATFORM.md §5.0, UI.md notices, MGU_COMPATIBILITY §8, PLAYER_RESEARCH D6/D7/D9,
+  LICENSE_AUDIT (no media-client bytes; our own card frame), INSTALL (update both together), CAR_TEST_PLAN "0.1.7 звук
+  PCM", PLAYER_CHECKLIST §4.0.
+- **Unverified on car: everything.** Whether either device is audible, the MediaSink lock (name INFERRED) and its
+  owner, `mgu_alsa` on 23w24, a conflict between the card and our PCM on the MediaSink, the 8-channel copy, the cabin
+  latency (offset 0), the CarLife spoof's side effects, the writer's CPU on the Apollo Lake.
+
+## 0.1.7 (branch int017): no off button in the player; cluster title and poster always on, 2026-12-11
+
+**Desk: done. Car: not run.** The owner's requests after a car test of 0.1.6 (human report):
+- ADR-0020 revision 6: «Выключить видео» / «Не показывать в пути» (`pl:vimOff`) removed from the player (panels, audio
+  list, full screen), moving and parked. Off while moving: «Пауза» in the player, Settings → «Воспроизведение в
+  движении» → «Пауза» / «Отозвать согласие» (unchanged, `app.driveOff`). The kit's `holdTap` rule went with it.
+- The Settings item «Название и постер на приборах (экспериментально)» removed; Core always builds the car media tag
+  (player with cap `audio_tag`); `player.carInfo` is a legacy key, accepted and stored, ignored (no API bump).
+- Tests (this branch with the parallel poster work in the tree): `npm test` Node 23.7.0 pass 2984, fail 0, skip 1;
+  `sh test/node8.sh` Node 8.16.2 pass 2955, fail 0, skip 30; `node tools/app_bundle.js` ok.
+- Unverified: everything about the car; whether the cluster shows the title and poster is still CAR_TEST_PLAN K.
+## After 0.1.6: report button and the error rule (branch rep017), 2026-12-11
+
+**Desk: done. Car: not run.** Car report (human, 0.1.6): «Отправить отчёт» was not in Diagnostics; the owner's
+rule: the button must appear at any unknown error, a known error is shown to the user.
+
+- Why the button was missing: NOT PROVEN. Desk facts: Core always announces `report` (repo and released
+  package); the released UI equals the repo except require paths; at 1790x638 the button fits (x 1521..1819 of
+  1898); nothing between 0.1.5 and 0.1.6 touches `canReport`. `kit.canReport` simply left it out when the park
+  gate did not read parked (fail-closed) or Core was not up. INFERRED most likely: the gate read not parked.
+  The owner's photo of the «Стоянка» line would settle it.
+- Fix: Diagnostics always shows «Отправить отчёт» (review: the dim line alone only explained the gap). When the
+  report cannot be sent now the press says why (toast; no preview while the gate does not read parked) and a dim
+  line under the header says it too, with the gate's reason in Russian words; the reason is logged once; the
+  line clears on Core's 'up' event. The cause in the car is still NOT PROVEN: if the gate does not read parked
+  while the car stands, the preview is still refused (ADR-0028, fail-closed), but the button is there and says why.
+- The error rule (docs/UI.md «Errors», ADR-0028 revision 2): `kit.errorInfo` (one table, `err.*`), `kit.errorBox`,
+  `kit.reportControl`, `kit.errorReport`, `kit.toastError`; applied to Home (box, rows, hero), Browse, Filter,
+  Search, Library, Details (box, episodes), Person, Sources (status, failure note, provider chips), the player
+  error state, Settings «Проверить», the host's screen error frame (`host.errorExtra`, no raw exception text).
+  Known errors in Sources / player / Settings no longer offer the button. Toast-only unknown errors are kept as
+  `app.lastError`, shown in Diagnostics and carried by its report. No Core or contract change.
+- Review fixes: `upstream` is KNOWN only with a remote HTTP status (Core's catch-all for exceptions is
+  UNKNOWN); `player_down` is UNKNOWN; the player keeps the error's detail and cause; an UNKNOWN provider chip
+  error adds `src:report`; the Home hero and the player status line say why when the button cannot be offered;
+  `app.lastError` is dropped after a sent report or 30 minutes and shows its age; long toasts wrap inside the
+  safe area. Search and Filter use the same helper but have no dedicated test.
+- Tests: `apps/cinedrive/test/error_rule.test.js` (26), updated report / flows / player_trouble / wait_status / net_status.
+  `npm test` (Node 23.7.0): pass 3017, fail 0, skip 1. `sh test/node8.sh` (Node 8.16.2): pass 2988, fail 0, skip 30.
+  `node tools/app_bundle.js`: ok.
+- UNVERIFIED ON CAR: everything above.
+## After 0.1.6: the half-second dropout at every audio file change (branch aud017), 2026-12-11
+
+**Desk: done. Car: not run.** Owner's car report on 0.1.6: sound in sync for every codec, but about 0.5 s of silence
+"when the downloaded track ends". Cause (code, ADR-0004 revision 4): BMW's MediaPlayer stops the old file at once on
+`playFile` and starts the next one only after its own switch time (`gap`, learned as `ahead.rot`); that cannot be
+removed. Done: (A) fewer switches: video queue 300 s / 192 MiB / 24000 packets while `MemAvailable` ≥ 1500 MB (64 MiB
+below, 16 MiB below 600 MB, 100 MB hysteresis upwards), AAC store 32 MiB, one cut ≤ 24 MiB of sound (`capped`, two
+files + tags fit the 64 MiB tmpfs), flags `--mid-mem-mb`, `--cut-max-bytes`; (B) the switch at a quiet place: cap
+`audio_quiet`, `audioCut {quietFromMs, quietToMs, holeMs}` → the player decodes the stored AAC (≤ 20 s, without the
+lock), picks the quietest `holeMs` + 100 ms window (`src/quiet.c`; within 1 dB the latest) and replies `switchMs`,
+`switchDueMonoMs`, `quietDb`; plain cut with `quietWhy` on any failure; `short_audio` when the next file would be
+shorter than `minMs` (30 s from the bridge). The bridge asks once per file at ≤ 15 s left and calls `playFile` on a
+timer at `switchDueMonoMs` with ROTATE's checks; fallback ROTATE 2.5 s / 1.2 s. `snd` lines gain `quiet=<dB> move=<ms>`.
+Docs: PLAYER.md §2, §3, §4.3, §7, §8; PLAYER_CLIENT.md §2, §2.3; ADR-0004 revision 4. CLAUDE.md's ADR table row for
+0004 still says "revision 3" (not edited by this branch).
+
+| Run (laptop / Docker linux/amd64) | Result |
+|---|---|
+| `npm test`, Node 23.7.0 | pass 2999, fail 0, skip 1 |
+| `sh test/node8.sh`, Node 8.16.2 | pass 2970, fail 0, skip 30 |
+| `run_docker.sh` (dev, ctest incl. new `quiet`) | 11/11 ctest; `integration: pass 78, fail 0` |
+| `CD_PLAYER_SANITIZE=1 run_docker.sh` | 11/11 ctest; `integration: pass 78, fail 0` |
+| release build (Ubuntu 18.04, gcc 7.5, FFmpeg 5.1.11) | `quiet: 39 checks, 0 failed`, audit PASS, test_audit PASS |
+| `test_release.sh` Debian 12 / Ubuntu 18.04 | `integration: pass 78, fail 0` / `pass 78, fail 0`; kept cuts measured: 32, fail 0 |
+| `node tests/e2e/run.js --media` (FAKE player, synthetic file) | `e2e: pass 21, fail 0` |
+| audio rig, all 36 default cases, `--jobs 1` | see below |
+| quiet switch, synthetic clips (1.5 s silence at 8.0-9.5 s) | switch time 8.950-9.450 s (−120 dB, AAC) and 8.972-9.472 s (−95 dB, AC-3 → AAC); reply after 11-18 ms (ASan 20-28 ms) |
+| memory, 107 MiB 30 Mbit/s clip, 192 MiB cap | whole clip queued (92.6 MiB), peak RSS 163.5 MiB + 0.91 MiB files |
+
+Audio rig (release player of this branch, FAKE car, `--jobs 1`): `audio rig: 35 of 36 ok, 0 with the 0.1.3 freeze,
+3163 s`; the one failure is `play/events: inSyncPct 77 < 93`, a known failure on 0.1.5 and 0.1.6 (FAKE car timing).
+An earlier run of this branch (switch at the earliest quiet window) failed `seek/slow-calls` (`soundPct` 80.4-82.9 <
+85, every run): its seeks come every 15-20 s, and an early switch was wasted when the seek followed. 0.1.6 code with the
+0.1.6 player in the same case: 85.2 (ok) and 84.9 (FAIL), a borderline case already. With ties going to the latest
+window: 84.9 (FAIL) and 85.2 (ok) in two runs of the case alone, ok in the full run. One `quiet switch: none (late)`
+in `play/elapsed-fast` (a car clock that runs fast): the plain cut was played at once, as designed.
+
+**Not verified (car):** everything above: that a quiet half second hides the switch, that the switch time is steady
+enough for the ±50 ms margin, the player's RAM with a 192 MiB queue on the MGU (the 1500 MB step is from the reported
+"about 2 GB available"), the decode CPU on the Apollo Lake, timer accuracy in MainApp's Node 8. A full 192 MiB queue
+was not measured (the test clip is smaller). A video resync re-reads up to the larger window from TorrServer.
 
 ## 0.1.6: integration (branch int016), 2026-12-10
 
-**Desk: done. Car: not run.** int016 = https016 + jpeg016 + cluster016 + codec016 (four sections below, one per
+**Released 2026-12-10. Desk: done. Car: not run.** int016 = https016 + jpeg016 + cluster016 + codec016 (four sections below, one per
 branch; their task ids are renumbered REL-41 ... REL-55 in TASKS.md). Version 0.1.6 in `package.json`, `apps/cinedrive/app.json`,
 `mgu-repo.json` (`requires["cinedrive-d"]`), Core's default and the app's version constant; the player's own source
 version is unchanged. `BUILD_FLOOR` is not moved (release step, REL-53).

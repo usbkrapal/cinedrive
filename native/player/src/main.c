@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* cinedrive-playerd: two control sockets (JSON lines) + one playback session (player.c).
- *   player.sock      UI (app uid):  hello, open {session}, play, pause, seek, video, clock, ...
+ *   player.sock      UI (app uid):  hello, open {session}, play, pause, seek, video, clock, audioOut, carCard, ...
  *   player-ctl.sock  Core (its uid): hello, session.open {session, url, auth?}, session.revoke, status
  * The stream URL and the TorrServer credentials arrive only on player-ctl.sock and live in memory
  * (ARCHITECTURE §5.3, docs/PLAYER_CLIENT.md, ADR-0023). See docs/PLAYER.md. */
@@ -28,6 +28,7 @@
 #include "id3tag.h"
 #include "json.h"
 #include "log.h"
+#include "pcm.h"
 #include "player.h"
 #include "vdec.h"
 
@@ -129,6 +130,7 @@ typedef struct {
 
 typedef struct {
     conn_t ui, ctl;
+    int card_ok;              /* cap car_card: the silent AAC frame can be made */
     int64_t orphan_since;
     long orphan_ms;
     int allow_local;
@@ -195,7 +197,7 @@ static void out_append(conn_t *c, const char *line)
 
 static void reply(conn_t *c, const cd_jmember *id, const char *err, const char *detail, const char *data)
 {
-    char buf[8192];
+    char buf[12288];
     cd_jw w;
     cd_jw_begin(&w, buf, sizeof buf);
     cd_jw_str(&w, "ev", "reply");
@@ -220,8 +222,11 @@ static void close_conn(app_t *a, conn_t *c, const char *why)
     c->outlen = 0;
     if (c->kind == K_UI) {
         /* Fail-safe (ARCHITECTURE §7.7): video off, pause, keep the session for a while. */
+        char d[96];
+        const char *det;
         cd_player_video(a->p, 0);
         cd_player_pause(a->p);
+        cd_player_audio_out(a->p, 0, NULL, d, sizeof d, &det); /* 0.1.7: PCM gate off (a no-op outside a pcm session) */
         a->orphan_since = cd_now_ms();
     }
 }
@@ -318,19 +323,34 @@ static void caps_json(const app_t *a, char *buf, size_t cap)
     hw = k->hw_ok && (k->h264 == CD_DEC_HW || k->hevc == CD_DEC_HW);
     /* hw.openTimeouts: hardware probes/opens that hit the 10 s watchdog in this process (> 0: software only) */
     snprintf(buf, cap,
-             "\"caps\":[\"sw\",\"mp_audio\",\"sessions\",\"audio_cut\",\"audio_langs\",\"audio_tag\"%s%s%s],"
+             "\"caps\":[\"sw\",\"mp_audio\",\"sessions\",\"audio_cut\",\"audio_langs\",\"audio_tag\"%s%s%s%s%s%s],"
              "\"codecs\":{\"h264\":\"%s\",\"hevc\":\"%s\"},"
              "\"hw\":{\"ok\":%s,\"reason\":\"%s\",\"api\":\"%d.%d\",\"openTimeouts\":%d}",
              cd_at_codec_ok(AV_CODEC_ID_AC3) ? ",\"audio_transcode\"" : "", /* §4.3a: info.audio[].playable says which */
+             cd_player_quiet_ok() ? ",\"audio_quiet\"" : "",                  /* §4.3: audioCut quietFromMs/quietToMs/holeMs */
+             cd_pcm_usable(NULL) ? ",\"pcm_out\"" : "",                         /* 0.1.7 §4.3b: libasound loaded, PCM not off */
+             a->card_ok ? ",\"car_card\"" : "",                                 /* 0.1.7: carCard */
              hw ? ",\"msdk\"" : "", k->hevc != CD_DEC_NONE ? ",\"hevc\"" : "",
              cd_dec_kind_name(k->h264), cd_dec_kind_name(k->hevc), k->hw_ok ? "true" : "false",
              k->hw_reason, k->api_major, k->api_minor, cd_vdec_hw_timeouts());
 }
 
+/* hello's `pcm` member (PLAYER_CLIENT.md §2.0). */
+static void pcm_json(const app_t *a, char *buf, size_t cap)
+{
+    const char *why = NULL;
+    int ok = cd_pcm_usable(&why);
+    char gid[24];
+    if (a->cfg.smartx_gid >= 0) snprintf(gid, sizeof gid, "%ld", a->cfg.smartx_gid);
+    else snprintf(gid, sizeof gid, "null");
+    snprintf(buf, cap, "\"pcm\":{\"ok\":%s,\"reason\":%s%s%s,\"routes\":[\"media_sink\",\"carlife\"],\"smartxGid\":%s}",
+             ok ? "true" : "false", ok ? "" : "\"", ok ? "null" : why, ok ? "" : "\"", gid);
+}
+
 static int handle_hello(app_t *a, conn_t *c, const cd_jobj *o, const cd_jmember *id)
 {
     long long proto = 0;
-    char buf[640], caps[480];
+    char buf[1280], caps[600], pcm[200];
     if (want_int(o, "proto", 0, 1000, 1, &proto) < 0) { reply(c, id, "bad_request", "proto", NULL); return 0; }
     if (proto != CD_PROTO) {
         out_append(c, "{\"ev\":\"error\",\"code\":\"proto\",\"retriable\":false}\n");
@@ -340,7 +360,8 @@ static int handle_hello(app_t *a, conn_t *c, const cd_jobj *o, const cd_jmember 
     c->hello = 1;
     if (c->kind == K_UI) a->orphan_since = 0;
     caps_json(a, caps, sizeof caps);
-    snprintf(buf, sizeof buf, "{\"ev\":\"hello\",\"proto\":%d,\"version\":\"%s\",%s}\n", CD_PROTO, CD_VERSION, caps);
+    pcm_json(a, pcm, sizeof pcm);
+    snprintf(buf, sizeof buf, "{\"ev\":\"hello\",\"proto\":%d,\"version\":\"%s\",%s,%s}\n", CD_PROTO, CD_VERSION, caps, pcm);
     out_append(c, buf);
     reply(c, id, NULL, NULL, NULL);
     return 1;
@@ -432,7 +453,7 @@ static void handle_ctl(app_t *a, conn_t *c, const cd_jobj *o, const cd_jmember *
         return;
     }
     if (strcmp(cmd, "status") == 0) {
-        char data[1024], caps[480];
+        char data[1280], caps[600];
         cd_dec_kind kind;
         int degraded;
         const char *dreason;
@@ -480,7 +501,7 @@ static void ui_open(app_t *a, conn_t *c, const cd_jobj *o, const cd_jmember *id)
         reply(c, id, "bad_request", "audioRoute", NULL);
         return;
     }
-    if (r > 0 && strcmp(s, "pcm") == 0) { reply(c, id, "not_implemented", "audioRoute", NULL); return; }
+    oa.audio_pcm = r > 0 && strcmp(s, "pcm") == 0; /* 0.1.7: accepted even without libasound (audioOut says why) */
     e = sess_find(a, tok);
     if (!e) { reply(c, id, "bad_session", NULL, NULL); return; }
     e->used = 1; /* single use, whatever happens next */
@@ -543,14 +564,28 @@ static void handle_ui(app_t *a, conn_t *c, const cd_jobj *o, const cd_jmember *i
         return;
     }
     if (strcmp(cmd, "audioCut") == 0) {
-        long long ahead = 200, min = 3000;
+        long long ahead = 200, min = 3000, qf = 0, qt = 0, hole = 0;
         const char *err, *detail = NULL;
         cd_cut cut;
+        cd_quiet_args qa;
         char data[4096 + 512]; /* path <= 639 bytes, each at most 6 when escaped */
         cd_jw w;
+        int q1, q2, q3, nq;
         if (want_int(o, "aheadMs", 0, 5000, 0, &ahead) < 0) { reply(c, id, "bad_request", "aheadMs", NULL); return; }
         if (want_int(o, "minMs", 0, 60000, 0, &min) < 0) { reply(c, id, "bad_request", "minMs", NULL); return; }
-        err = cd_player_audio_cut(p, (int)ahead, (int)min, &cut, &detail);
+        /* quiet switch (§4.3): all three or none; holeMs is clamped to 50..3000 by the player */
+        q1 = want_int(o, "quietFromMs", 0, MAX_MS, 0, &qf);
+        q2 = want_int(o, "quietToMs", 0, MAX_MS, 0, &qt);
+        q3 = want_int(o, "holeMs", 0, 60000, 0, &hole);
+        nq = q1 + q2 + q3;
+        if (q1 < 0 || q2 < 0 || q3 < 0 || (nq != 0 && nq != 3) || qt < qf) {
+            reply(c, id, "bad_request", "quietFromMs|quietToMs|holeMs", NULL);
+            return;
+        }
+        qa.from_ms = qf;
+        qa.to_ms = qt;
+        qa.hole_ms = (int)hole;
+        err = cd_player_audio_cut(p, (int)ahead, (int)min, nq ? &qa : NULL, &cut, &detail);
         if (err) { reply(c, id, err, detail, NULL); return; }
         cd_jw_begin(&w, data, sizeof data);
         cd_jw_int(&w, "fileId", cut.id);
@@ -562,6 +597,14 @@ static void handle_ui(app_t *a, conn_t *c, const cd_jobj *o, const cd_jmember *i
         cd_jw_int(&w, "bytes", (long long)cut.bytes);
         if (cut.tag_bytes) cd_jw_int(&w, "tagBytes", (long long)cut.tag_bytes);
         cd_jw_bool(&w, "final", cut.final);
+        if (cut.capped) cd_jw_bool(&w, "capped", 1);
+        if (cut.quiet) {
+            cd_jw_int(&w, "switchMs", cut.switch_ms);
+            cd_jw_int(&w, "switchDueMonoMs", cut.switch_due_mono_ms);
+            cd_jw_int(&w, "quietDb", cut.quiet_db);
+        } else if (nq && cut.quiet_why) {
+            cd_jw_str(&w, "quietWhy", cut.quiet_why);
+        }
         if (cd_jw_end(&w) < 0) { reply(c, id, "internal", "audio_file", NULL); return; }
         data[w.len - 1] = '\0'; /* the newline */
         reply(c, id, NULL, NULL, data);
@@ -569,8 +612,40 @@ static void handle_ui(app_t *a, conn_t *c, const cd_jobj *o, const cd_jmember *i
     }
     if (strcmp(cmd, "rebuffer") == 0) {
         int applied;
-        const char *err = cd_player_rebuffer(p, &applied);
-        reply(c, id, err, NULL, err ? NULL : applied ? "{\"applied\":true}" : "{\"applied\":false}");
+        const char *det = NULL, *err = cd_player_rebuffer(p, &applied, &det);
+        reply(c, id, err, det, err ? NULL : applied ? "{\"applied\":true}" : "{\"applied\":false}");
+        return;
+    }
+    if (strcmp(cmd, "audioOut") == 0) {
+        /* 0.1.7 PCM gate (PLAYER_CLIENT.md §2.0): route only from the fixed enum, never a device string */
+        int on = 0, rr;
+        const char *route = NULL, *err, *det = NULL;
+        char data[160];
+        if (want_bool(o, "on", 1, &on) < 0) { reply(c, id, "bad_request", "on", NULL); return; }
+        rr = want_str(o, "route", 16, 0, &route);
+        if (rr < 0 || (on && (rr == 0 || !cd_pcm_route(route)))) { reply(c, id, "bad_request", "route", NULL); return; }
+        err = cd_player_audio_out(p, on, route, data, sizeof data, &det);
+        reply(c, id, err, det, err ? NULL : data);
+        return;
+    }
+    if (strcmp(cmd, "carCard") == 0) {
+        long long from = 0;
+        const char *err, *det = NULL;
+        cd_card_res card;
+        char data[1024];
+        cd_jw w;
+        if (want_int(o, "fromMs", 0, MAX_MS, 1, &from) < 0) { reply(c, id, "bad_request", "fromMs", NULL); return; }
+        err = cd_player_car_card(p, from, &card, &det);
+        if (err) { reply(c, id, err, det, NULL); return; }
+        cd_jw_begin(&w, data, sizeof data);
+        cd_jw_str(&w, "path", card.path);
+        cd_jw_int(&w, "lenMs", card.len_ms);
+        cd_jw_int(&w, "bytes", (long long)card.bytes);
+        cd_jw_int(&w, "tagBytes", (long long)card.tag_bytes);
+        cd_jw_bool(&w, "capped", card.capped);
+        if (cd_jw_end(&w) < 0) { reply(c, id, "internal", "audio_file", NULL); return; }
+        data[w.len - 1] = '\0'; /* the newline */
+        reply(c, id, NULL, NULL, data);
         return;
     }
     if (strcmp(cmd, "audioPlayer") == 0) {
@@ -592,7 +667,7 @@ static void handle_ui(app_t *a, conn_t *c, const cd_jobj *o, const cd_jmember *i
         return;
     }
     if (strcmp(cmd, "status") == 0) {
-        char buf[4096], caps[480], *end;
+        char buf[8192], caps[600], *end;
         cd_player_status(p, buf, sizeof buf - sizeof caps - 40);
         caps_json(a, caps, sizeof caps);
         end = strrchr(buf, '}');
@@ -759,14 +834,26 @@ static void usage(void)
             "                         (default " CD_DNS_DEFAULT_LEASE "; \"\" = system resolver only)\n"
             "  --vq-max-ms N --vq-max-bytes N --buffer-ms N --audio-max-bytes N\n"
             "  --buffer-soft-wait-ms N --buffer-soft-ms N   after N ms of Buffering less picture is enough (8000, 5000)\n"
-            "  --low-mem-mb N         MemAvailable below N MB: 16 MiB video queue (default 600, 0 = off)\n"
+            "  --mid-mem-mb N         MemAvailable below N MB: 64 MiB video queue (default 1500, 0 = no middle step)\n"
+            "  --low-mem-mb N         MemAvailable below N MB: 16 MiB video queue (default 600, 0 = off: always\n"
+            "                         --vq-max-bytes, default 192 MiB)\n"
+            "  --cut-max-bytes N      sound in one audio file (default 24 MiB; the media tmpfs holds two)\n"
             "  --meminfo PATH         tests only (default /proc/meminfo)\n"
             "  --net-retry-ms N --suspend-timeout-ms N --orphan-ms N --threads N --idle-close-ms N\n"
             "  --open-timeout-ms N    Resolving + Connecting cap (default 120000)\n"
             "  --http-connect-ms N --http-header-ms N --http-idle-ms N   HTTP timeouts (5000, 60000, 15000)\n"
             "  --hw-open-timeout-ms N watchdog around the hardware probe / open (default 10000)\n"
             "  --stop-timeout-ms N    bounded join of the session threads on stop (default 3000)\n"
-            "  --progress-ms N        minimum interval between progress events (default 500)\n");
+            "  --progress-ms N        minimum interval between progress events (default 500)\n"
+            "  0.1.7 PCM film sound into SmartX (docs/PLAYER.md §4.3b; libasound.so.2 loaded with dlopen):\n"
+            "  --smartx-gid N         the mgu_alsa gid the launcher gave us (SmartX lock files; default none)\n"
+            "  --pcm-ring-ms N        decoded sound kept ahead (default 3000, 500..10000)\n"
+            "  --pcm-latency-ms N     device buffer asked for (default 160, 40..500)\n"
+            "  --pcm-start-hold-ms N  Buffering waits this long for an open in progress (default 1500, 0..5000)\n"
+            "  --pcm-open-timeout-ms N --pcm-stall-ms N   open watchdog (5000), heard position still (2000)\n"
+            "  --pcm-rawq-max-bytes N compressed sound queued for the decoder (default 32 MiB)\n"
+            "  --pcm-test             tests only: allows --pcm-lib PATH (a FAKE libasound), --pcm-test-device NAME,\n"
+            "                         the lock directory from FAKE_ASOUND_LOCKDIR, and keeps the ALSA_* environment\n");
 }
 
 int main(int argc, char **argv)
@@ -774,9 +861,10 @@ int main(int argc, char **argv)
     cd_config cfg;
     app_t *a = &g_app;
     const char *sock_path = "/run/cinedrive/player.sock", *ctl_path = "/run/cinedrive/player-ctl.sock";
-    long peer_uid = -1, ctl_peer_uid = -1, suspend_timeout = 600000, num = 0;
+    long peer_uid = -1, ctl_peer_uid = -1, suspend_timeout = 600000, num = 0, pcm_latency_ms = 160;
     unsigned sock_mode = 0600, ctl_mode = 0600;
-    int i;
+    int i, pcm_test = 0;
+    const char *pcm_lib = NULL, *pcm_test_device = NULL;
     struct rlimit rl = { 0, 0 };
 
     cd_config_defaults(&cfg);
@@ -810,6 +898,9 @@ int main(int argc, char **argv)
         else if (strcmp(o, "--no-create-mgvf") == 0) cfg.mgvf_create = 0;
         else if (strcmp(o, "--allow-local-files") == 0) a->allow_local = 1;
         else if (strcmp(o, "--sw-hevc") == 0) cfg.vdec.sw_hevc = 1;
+        else if (strcmp(o, "--pcm-test") == 0) pcm_test = 1;
+        STRARG("--pcm-lib", pcm_lib)
+        STRARG("--pcm-test-device", pcm_test_device)
         else if (strcmp(o, "--hw") == 0 && v && (strcmp(v, "auto") == 0 || strcmp(v, "off") == 0)) {
             cfg.vdec.hw_mode = strcmp(v, "auto") == 0;
             i++;
@@ -827,6 +918,8 @@ int main(int argc, char **argv)
         NUMARG("--buffer-soft-wait-ms", cfg.start_soft_wait_ms, 0, 600000)
         NUMARG("--buffer-soft-ms", cfg.start_soft_ms, 0, 60000)
         NUMARG("--low-mem-mb", cfg.low_mem_mb, 0, 65536)
+        NUMARG("--mid-mem-mb", cfg.mid_mem_mb, 0, 65536)
+        NUMARG("--cut-max-bytes", cfg.cut_max_bytes, 65536, 256L * 1024 * 1024)
         NUMARG("--audio-max-bytes", cfg.audio_max_bytes, 65536, 512L * 1024 * 1024)
         NUMARG("--net-retry-ms", cfg.net_retry_ms, 0, 3600000)
         NUMARG("--suspend-timeout-ms", suspend_timeout, 0, 86400000L)
@@ -840,6 +933,13 @@ int main(int argc, char **argv)
         NUMARG("--hw-open-timeout-ms", cfg.vdec.hw_open_timeout_ms, 100, 600000L)
         NUMARG("--stop-timeout-ms", cfg.stop_timeout_ms, 100, 600000L)
         NUMARG("--progress-ms", cfg.progress_ms, 100, 60000L)
+        NUMARG("--smartx-gid", cfg.smartx_gid, 0, 2147483646L)
+        NUMARG("--pcm-ring-ms", cfg.pcm_ring_ms, 500, 10000L)
+        NUMARG("--pcm-latency-ms", pcm_latency_ms, 40, 500L)
+        NUMARG("--pcm-start-hold-ms", cfg.pcm_start_hold_ms, 0, 5000L)
+        NUMARG("--pcm-open-timeout-ms", cfg.pcm_open_timeout_ms, 100, 600000L)
+        NUMARG("--pcm-stall-ms", cfg.pcm_stall_ms, 100, 600000L)
+        NUMARG("--pcm-rawq-max-bytes", cfg.pcm_rawq_max_bytes, 65536, 512L * 1024 * 1024)
         else { usage(); return 2; }
 #undef NUMARG
 #undef STRARG
@@ -851,6 +951,25 @@ int main(int argc, char **argv)
         return 2;
     }
     cfg.vdec.threads = cfg.dec_threads;
+    cfg.pcm_latency_us = (int)pcm_latency_ms * 1000;
+    /* Test-only options need --pcm-test; a test device name follows mgu-lampa's character rule. */
+    if (!pcm_test && (pcm_lib || pcm_test_device)) { fprintf(stderr, "--pcm-lib and --pcm-test-device need --pcm-test\n"); return 2; }
+    if (pcm_test_device && !cd_pcm_device_name_ok(pcm_test_device)) { fprintf(stderr, "bad --pcm-test-device\n"); return 2; }
+    /* libasound (§4.3b), before any thread starts: a clean ALSA environment; a changed loader environment means
+     * the library could come from somewhere else, so PCM stays off (reason env). */
+    if (!pcm_test) {
+        unsetenv("ALSA_CONFIG_PATH");
+        unsetenv("ALSA_PLUGIN_DIR");
+        unsetenv("ALSA_CONFIG_DIR");
+        if (getenv("LD_PRELOAD") || getenv("LD_LIBRARY_PATH")) cd_pcm_disable("env");
+    } else {
+        cd_pcm_set_test(pcm_test_device, getenv("FAKE_ASOUND_LOCKDIR") && *getenv("FAKE_ASOUND_LOCKDIR") ? getenv("FAKE_ASOUND_LOCKDIR") : NULL);
+    }
+    {
+        const char *why = NULL;
+        if (cd_pcm_load(pcm_lib, &why) == 0) cd_log("pcm: libasound loaded%s", pcm_test ? " (test)" : "");
+        else cd_log("pcm: off (%s)", why ? why : "?");
+    }
 
     /* Crash hygiene: no core dumps (they could hold a URL or credentials). */
     prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
@@ -868,6 +987,7 @@ int main(int argc, char **argv)
     cfg.caps = &a->caps;
     cd_log("decoders: h264 %s, hevc %s, hw %s", cd_dec_kind_name(a->caps.h264), cd_dec_kind_name(a->caps.hevc),
            a->caps.hw_reason);
+    a->card_ok = cd_player_card_ok();
 
     a->ui.kind = K_UI;
     a->ctl.kind = K_CTL;
@@ -933,6 +1053,6 @@ int main(int argc, char **argv)
     free(a->ctl.out);
     for (i = 0; i < MAX_SESSIONS; i++) sess_clear(&a->sess[i]);
     /* A thread stuck in the driver (maybe inside dlopen) can block exit handlers for ever. */
-    if (cd_player_abandoned() || cd_vdec_hw_busy()) _exit(0);
+    if (cd_player_abandoned() || cd_vdec_hw_busy() || cd_pcm_busy()) _exit(0);
     return 0;
 }

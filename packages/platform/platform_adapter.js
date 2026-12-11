@@ -6,7 +6,8 @@
 //   platform.name                          // 'mgu' | 'emu'
 //   const gate = platform.startParkGate(); // park_gate.start on the platform's vehicle signals
 //   const lock = platform.createDriveLock({ values, persist });
-//   const audio = platform.createMediaAudio();
+//   const route = platform.createPcmRoute();  // 0.1.7 film sound: the car's route for the player's PCM (pcm_route_*.js)
+//   const audio = platform.createMediaAudio(); // MediaPlayer cuts (ADR-0004 rev 2-4): kept and tested, not called by the app
 //   platform.vehicleAllowsVideoInMotion()  // 'unknown' (U-VIM)
 //   platform.monoMs()
 //   startParkGate(gopts) can only tighten the gate (park_gate LIMITS); emu audio checks paths against
@@ -23,6 +24,8 @@ const driveLock = require('./drive_lock');
 const { vehicleAllowsVideoInMotion, fixedVim } = require('./vehicle_vim');
 const { createMguMediaAudio } = require('./media_audio_mgu');
 const { createEmuMediaAudio } = require('./media_audio_emu');
+const { createMguPcmRoute } = require('./pcm_route_mgu');
+const { createEmuPcmRoute } = require('./pcm_route_emu');
 const { createEmuVehicle } = require('./emu_vehicle');
 const { monoMs } = require('./platform_clock');
 
@@ -69,6 +72,14 @@ function createPlatform(opts) {
         },
         createDriveLock(lopts) {
             return driveLock.create(Object.assign({ log: log, vim: vim }, lopts || {}));
+        },
+        createPcmRoute(ropts) {
+            const o = Object.assign({ log: log }, timers, ropts || {});
+            if (sel.name === 'emu') {
+                // the card file is in the player's --media-dir (CINEDRIVE_MEDIA_DIR); default the car's /run/cinedrive-media/
+                return createEmuPcmRoute(Object.assign({ logCalls: env.CINEDRIVE_EMU_AUDIO_LOG === '1', mediaDir: env.CINEDRIVE_MEDIA_DIR || undefined }, o));
+            }
+            return createMguPcmRoute(Object.assign({ signals: signals }, o));
         },
         createMediaAudio(aopts) {
             const o = Object.assign({ log: log }, timers, aopts || {});

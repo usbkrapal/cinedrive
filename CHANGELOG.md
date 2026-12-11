@@ -6,9 +6,109 @@ on a car end to end; 0.1.5 has not been run on a car at all.** Car observations 
 reported by a human and marked as such. Every test result below comes from a laptop (macOS, emulator)
 or Docker (linux/amd64).
 
-## 0.1.6 (unreleased)
+## 0.1.7
 
-**Not released, not run on a car.** All results come from a laptop or Docker (STATUS.md "0.1.6").
+Release candidate, 2026-12-11. **Not run on a car:** every result is from a laptop (macOS) or Docker (linux/amd64); the
+test results are in STATUS.md "0.1.7 release candidate". The owner's requests after testing 0.1.6 in the car (human
+report). **Update `cinedrive-d` and CINEDRIVE together.** Nothing else is manual (docs/INSTALL.md).
+
+### Плеер: без кнопки выключения, название и постер на приборах всегда
+
+- **No off button in the player** (ADR-0020 revision 6). «Выключить видео» / «Не показывать в пути» (`pl:vimOff`) is
+  gone from the player, moving and parked: it was in the way, and RideTube has none. Mode 3 is stopped with «Пауза» in
+  the player or switched off in Settings → «Воспроизведение в движении» → «Пауза» / «Отозвать согласие» (open in motion
+  in armed mode 3, never refused, at once and without Core). Park gate, drive lock, arming and agreement unchanged.
+  The UI kit's `holdTap` touch rule (only that button used it) is removed.
+- **Title and poster on the instrument cluster always on.** The Settings item «Название и постер на приборах
+  (экспериментально)» is gone; Core always builds the car media tag for a player with the `audio_tag` cap.
+  `player.carInfo` stays in the contract as a legacy key: accepted, stored, exported and imported, ignored (no API
+  bump, docs/CORE_API.md). Still not verified on a car (CAR_TEST_PLAN K).
+
+### Картинки без касаний
+
+Car report (human, 0.1.6): some catalogue tiles stayed empty. Desk finding (not proven in the car): the UI asked Core
+for every tile at once (20+ `image.get` on Home or a grid), Core answers `busy` above its 16 image jobs, and a failed
+ask was asked again only on a frame drawn after its pause, which nothing drew while the user touched nothing.
+
+- **At most 6 `image.get` calls at once**; further asks wait (the latest asked first, at most 64 waiting; prefetch only
+  when a call is free).
+- **`busy` is no failure of the picture:** it is asked again after 2 s without the growing pause (and without a log line).
+- **A pause ending redraws:** when a retry pause ends the host is asked to draw again, so a tile on screen asks again by
+  itself without any input.
+- No Core or contract change. Test: `apps/cinedrive/test/picture_load.test.js`. Not verified on a car.
+
+### Кнопка отчёта и неизвестные ошибки
+
+Car report (human, 0.1.6): «Отправить отчёт» was not in Diagnostics. Desk finding: the 0.1.6 code and package
+leave the button out without a word whenever `kit.canReport` is false (moving or the park gate unknown, Core
+reconnecting, a Core without reports); the layout fits. Which of these happened in the car is not proven.
+
+- **Diagnostics always shows «Отправить отчёт»** in the header row. When the report cannot be sent now, the
+  button stays, its press says why in a toast (no preview while the gate does not read parked, ADR-0028), and a
+  dim line under the header says it too: only parked, with the park gate's reason in words («нет свежего
+  сигнала скорости от машины», «селектор не в положении P» …); the service does not answer; the service takes
+  no reports. The line clears by itself when Core comes back.
+- **The error rule** (docs/UI.md «Errors», ADR-0028 revision 2): a known error shows its message; an unknown one
+  (internal faults, unexpected codes, exceptions) shows «Неизвестная ошибка: <code>» and «Сообщить разработчику»
+  on every persistent error surface (Home, rows, Browse, Filter, Search, Library, Details, Person, episodes,
+  Sources, the player, Settings «Проверить», a screen that failed to build). Known errors in Sources, the player
+  and Settings no longer offer the button. Unknown errors shown only by a toast are kept for Diagnostics, whose
+  «Отправить отчёт» carries them (for 30 minutes, with their age; a sent report drops it). The screen error
+  frame no longer shows raw exception text. Provider chips in Sources name the error; an unknown provider error
+  adds the button. `upstream` is known only with the remote HTTP status (a fault inside CINEDRIVE's own client
+  code is unknown); `player_down` (CINEDRIVE's own player gone) is unknown. Long toasts wrap inside the screen.
+- No Core or contract change.
+
+### Звук: реже переключения файлов и тихое место (MediaPlayer-маршрут, фильмом больше не используется)
+
+Car report (human, 0.1.6): sound in sync for every codec, but about 0.5 s of silence at the end of each downloaded sound
+file (ADR-0004 revision 4). BMW's MediaPlayer stops the old file at once on `playFile` and starts the next after its own
+switch time; that cannot be removed. The same owner decision led to the PCM route below, which replaces this route for
+the film. What was done first is kept in the code; the cut route and the quiet switch are no longer used by the UI
+(the larger video queue is a player setting and stays):
+
+- **Fewer switches:** video queue 300 s / 192 MiB / 24000 packets while `MemAvailable` ≥ 1500 MB (64 MiB below, 16 MiB
+  below 600 MB, 100 MB hysteresis upwards), AAC store 32 MiB, one cut ≤ 24 MiB of sound; flags `--mid-mem-mb`,
+  `--cut-max-bytes`.
+- **Switch at a quiet place:** cap `audio_quiet`, `audioCut {quietFromMs, quietToMs, holeMs}`; the player decodes the stored
+  AAC (≤ 20 s), picks the quietest window and replies `switchMs`, `switchDueMonoMs`, `quietDb` (`src/quiet.c`); a plain cut
+  with `quietWhy` on any failure; `short_audio` when the next file would be shorter than 30 s.
+- Desk only; the 192 MiB queue on the MGU's RAM was never measured on a car (STATUS.md "aud017").
+
+### Звук фильма напрямую (PCM)
+
+(ADR-0004 revision 5, the owner's decision.) Car report (human, 0.1.6): about half a second of silence at every change
+of the sound file; BMW's MediaPlayer cannot change files without it (revision 4).
+
+- **The film's sound goes only as one continuous S16 / 48 kHz PCM stream** from `cinedrive-playerd` into SmartX.
+  No MediaPlayer route for the film's sound, no automatic fallback, no setting. Two compiled-in devices, tried in
+  this order at the start of a film: `media_sink` (`smartx:MediaSink_AudioOut_Front_…`, 8 channels with L/R in every
+  pair) and `carlife` (`plug:smartx:CarLifeMedia_CF_48_STEREO`, with the CarLife source marked available while we use
+  it and restored after). The UI names a route; the player alone knows device strings (docs/PLAYER_CLIENT.md §2.0).
+- **If PCM cannot work the film plays silent and the screen says why** («Нет звука: звуковой выход не найден», «…
+  занят», «… нет доступа к звуковому выходу», «… в системе нет звуковой библиотеки», «… вывод завис, перезапустите
+  фильм», «… автомобиль не дал звуковой канал», «… обновите сервис CINEDRIVE до 0.1.7»; anything else «Нет звука:
+  ошибка <code>» with «Сообщить разработчику»). The report has `pcm:` / `pcm try:` / `carlife spoof=` lines.
+- **Player:** libasound loaded with `dlopen` (not linked; the release audit checks it), every playable track decoded to
+  stereo 48 kHz into a 3 s ring, a writer thread, the film clock follows the heard position (audio master; the free
+  clock runs while nothing consumes), a watchdog on every ALSA call, the SmartX lock-file rule from mgu-lampa (MIT,
+  ours; THIRD_PARTY_NOTICES). New commands `audioOut`, `carCard`, caps `pcm_out`, `car_card`, hello `pcm`.
+- **Title and poster on the cluster** come from a silent card file the player makes with its own encoder call and the
+  UI plays on MediaPlayer, on `media_sink` only, 3 s after the sound started.
+- **Calls and the car taking the sound:** the film's sound goes off at once; a call pauses the film with «Пауза»
+  (as before). «Пауза» while driving also releases the car's route when the player does not confirm within 0.5 s.
+- **Launcher:** the player gets the `mgu_alsa` group as its primary group when the unit has one, and
+  `--smartx-gid` (ADR-0024); a missing group is a warning, not an error.
+- **Kept, unused:** the MediaPlayer cut route of 0.1.4-0.1.6 (player `audioCut`, the quiet switch, `createMediaAudio`,
+  their tests).
+- **Update `cinedrive-d` and CINEDRIVE together:** an old app with a new service (or the reverse) is silent.
+- Desk only: the real release player wrote into a FAKE libasound in Docker (STATUS.md "0.1.7 PCM"). **Not run on a
+  car: whether either device is audible, the lock files, the latency, the card are all unknown** (CAR_TEST_PLAN
+  "0.1.7 звук PCM").
+
+## 0.1.6
+
+Released 2026-12-10. **Not run on a car.** All results come from a laptop or Docker (STATUS.md "0.1.6").
 
 ### https без остановок
 
@@ -378,7 +478,7 @@ failed is **unknown**.
   the bump to 0.1.3 happens after the integration work finishes.
 - `BUILD_FLOOR` in `packages/core/clock_floor.js` must be moved to the release date (TASKS.md REL-13).
 
-## 0.1.2 (experimental, not yet tagged)
+## 0.1.2 (experimental)
 
 > **Update after the car test of 0.1.2:** the DNS explanation below was not confirmed for this car
 > (Core found no lease file and names resolved through the system DNS). See 0.1.3.
@@ -444,7 +544,7 @@ lease the result was `dns`. These do not prove anything about the head unit.
 - `BUILD_FLOOR` in `packages/core/clock_floor.js` (2026-12-06) must be moved to the release date at
   each release; it is not yet in the release checklist (open item in TASKS.md).
 
-## 0.1.1 (experimental, not yet tagged)
+## 0.1.1 (experimental)
 
 - **Built-in TMDB key** (ADR-0026): the release build writes the owner's TMDB v3 key from the GitHub
   secret `TMDB_API_KEY` into the `cinedrive-d` package only (`services/cinedrive-core/tmdb_builtin_key.json`);
@@ -462,7 +562,7 @@ lease the result was `dns`. These do not prove anything about the head unit.
 - Log redaction of registered literals is case-insensitive.
 - Versions 0.1.1 (`package.json`, `app.json`, `mgu-repo.json`, app fallback version, Core default).
 
-## 0.1.0 (experimental, release tooling ready, not yet tagged)
+## 0.1.0 (experimental)
 
 Tag only after a green merged tree, a player rebuilt from the current `native/player/src`, and the
 first run of `release.yml` (REL-3).

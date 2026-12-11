@@ -163,16 +163,14 @@ describe('audio list: choosing and closing', () => {
 });
 
 describe('audio list in motion (ADR-0020)', () => {
-    it('mode 3: the off switch stays above the list, acts on the first touch, and is one tilt away', () => film({ audio: THREE, mode: 'videoForPassengers' }, async t => {
+    it('mode 3 (rev 6): no off switch with the list, the panel starts at the top, the picture stays', () => film({ audio: THREE, mode: 'videoForPassengers' }, async t => {
         t.h.press('pl:audio'); t.h.gate.set(false); t.h.clk.advance(1);
         t.h.host.scene.layout();
-        const off = t.h.find('pl:vimOff').frame, panel = t.h.find('pl:list:panel').frame;
-        assert.ok(t.open() && t.h.find('pl:vimOff').isShown() && off.y + off.h <= panel.y, JSON.stringify([off, panel]));
+        assert.ok(t.open() && !t.h.find('pl:vimOff'));
+        assert.strictEqual(t.h.find('pl:list:panel').frame.y, t.h.host.view.safe.y + 16, 'no room kept above the panel');
         t.input({ rotate: 2 }); t.input({ tilt: 'up' });
-        assert.strictEqual(t.focus(), 'pl:vimOff');
-        t.tapKey('pl:vimOff'); await t.h.settle();
-        assert.strictEqual(t.h.app.settings['playback.drivingMode'], 'pause');
-        assert.ok(!t.h.lines().some(l => /^VIDEO /.test(l)), 'no picture');
+        assert.ok(t.open(), 'a tilt up stays in the list');
+        assert.ok(t.h.lines().some(l => /^VIDEO /.test(l)), 'passengers keep the picture');
     }));
     ['pause', 'audioOnly'].forEach(mode => it(mode + ': works like the audio button did; looking for another source does not', () => film({ audio: THREE, mode: mode, parked: false }, async t => {
         t.h.press('pl:audio');

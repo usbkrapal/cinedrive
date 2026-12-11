@@ -132,7 +132,8 @@ Supervisor, launcher and Store packaging (ADR-0024, release/README.md, docs/INST
 ```sh
 node tools/gen_paths.js --check                 # native/launcher/paths.h matches services/supervisor/identity.json
 sh release/docker_build.sh build/native         # static launcher + peer_uid.node (Ubuntu 18.04 builder)
-sh native/launcher/test/run_docker.sh           # root-in-a-container test: launcher, supervisor, real Core, peer checks
+sh native/launcher/test/run_docker.sh           # root-in-a-container test: launcher, supervisor, real Core, peer checks, player group rule
+CINEDRIVE_PLAYER_BIN=build/player/cinedrive-playerd CINEDRIVE_REQUIRE_REAL_PLAYER=1 sh native/launcher/test/run_docker.sh   # + the real player accepts the launcher's argv (release gate)
 sh release/dry_run.sh                           # → build/release: both .tgz, catalog.json (dryRun, never publishable)
 ```
 
@@ -143,8 +144,8 @@ must carry the same version. Agents never tag, push or publish.
 Desk end-to-end run (tests/e2e/README.md; MOCK servers, FIXTURE data, never a car):
 
 ```sh
-node tests/e2e/run.js --media FILE              # 21 steps, FAKE player, current Node (also inside npm test)
-sh tests/e2e/run_docker.sh [MEDIA]              # 21 steps, REAL release player, Node 8.16.2, ubuntu:18.04
+node tests/e2e/run.js --media FILE              # 25 steps, FAKE player, current Node (also inside npm test)
+sh tests/e2e/run_docker.sh [MEDIA]              # 25 steps, REAL release player + FAKE libasound (PCM), Node 8.16.2, ubuntu:18.04
 node tests/e2e/serve.js --media FILE --configure --write-env ENV && env $(cat ENV) node dev/emu.js --no-open --port 8092
 node dev/emu.js --fake-core [--fake-profile demo|empty]   # emulator with dev/fake_core.js + dev/fake_player.js
 ```
@@ -189,7 +190,7 @@ Emulator patches: put a module in `dev/emu_patches/*.js` exporting `apply(staged
 | [0001](docs/adr/0001-runtime-split.md) | Node 8 UI app + Node 8 Core tool + native C player |
 | [0002](docs/adr/0002-renderer.md) | mgu-render/1, layer mode, retained scene in the app |
 | [0003](docs/adr/0003-player-decode-path.md) | MSDK HW first, libavcodec SW fallback, HEVC gated |
-| [0004](docs/adr/0004-audio-path.md) | BMW MediaPlayer + AAC passthrough; revision 3 (0.1.6): non-AAC sound turned into AAC-LC in the player (ADR-0033) |
+| [0004](docs/adr/0004-audio-path.md) | Revision 5 (0.1.7, current): film sound only as one PCM stream from the player into SmartX (`media_sink`, then `carlife`), silent card on MediaPlayer for the cluster, silent with a named reason when PCM fails; the MediaPlayer cuts of revisions 2-4 (and ADR-0033's AAC making) stay in the tree, unused |
 | [0005](docs/adr/0005-storage.md) | JSON-lines log + snapshots in Core's state dir |
 | [0006](docs/adr/0006-license.md) | MIT; LGPL FFmpeg subset; clean-room for copyleft references |
 | [0007](docs/adr/0007-provider-model-no-preset-sources.md) | User-configured parsers and TorrServer, no preset sources |
@@ -201,7 +202,7 @@ Emulator patches: put a module in `dev/emu_patches/*.js` exporting `apply(staged
 | [0015](docs/adr/0015-provider-client-details.md) | Provider client details: SourceResult extensions, redirects, torrent ownership, failover |
 | [0016](docs/adr/0016-provider-review-fixes.md) | Keyed torrent links need consent, foreign torrents never removed, Atmos is a flag, JacRed probe by header |
 | [0017](docs/adr/0017-player-poc-scope.md) | Player PoC scope and protocol deltas (incl. PoC-only Basic auth from URL userinfo) |
-| [0020](docs/adr/0020-driving-playback-setting.md) | Setting «Воспроизведение в движении»: Пауза (default) / Только звук / Видео в движении (для пассажиров) after consent, armed only while parked (RideTube model); revision 4: Search, the keyboard and Settings in motion for passengers in that armed mode only; revision 5: the film is full screen in motion too in that mode, agreement version 3 |
+| [0020](docs/adr/0020-driving-playback-setting.md) | Setting «Воспроизведение в движении»: Пауза (default) / Только звук / Видео в движении (для пассажиров) after consent, armed only while parked (RideTube model); revision 4: Search, the keyboard and Settings in motion for passengers in that armed mode only; revision 5: the film is full screen in motion too in that mode, agreement version 3; revision 6 (0.1.7): no off button in the player, mode 3 is switched off in Settings («Пауза» / «Отозвать согласие») |
 | [0021](docs/adr/0021-core-api-contract-v1.md) | Core API contract v1 (one table in `packages/core_api`), player session hand-off; `tmdb.key` is a legacy setting since 0.1.1 (ADR-0026), `diag.status` gained `tmdbKeySource`/`tmdbKeyError` without a contract bump |
 | [0022](docs/adr/0022-platform-adapter-details.md) | Platform Adapter: park gate freshness 2 s, selector rules, drive lock details, emu |
 | [0023](docs/adr/0023-player-release-0-1-0.md) | Player release 0.1.0: glibc 2.27 build, sessions, MSDK path, decode caps |

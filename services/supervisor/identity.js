@@ -19,6 +19,25 @@ function cleanPath(v) {
 }
 function under(child, parent) { return child.indexOf(parent + '/') === 0; }
 
+const GROUP_NAME = /^[a-z_][a-z0-9_-]{0,31}$/;
+
+/**
+ * The one group rule (ADR-0024, plan 0.1.7 §4.1): the player gets `audio.group` (the SmartX writer
+ * group) as primary and supplementary gid unless that gid is also the gid of a forbidden group.
+ * The C launcher supports exactly one forbidden group (CD_AUDIO_FORBIDDEN_GROUP in paths.h).
+ */
+function validateAudio(audio) {
+    if (!audio || typeof audio !== 'object' || Array.isArray(audio)) throw new Error('Invalid identity audio');
+    if (typeof audio.group !== 'string' || !GROUP_NAME.test(audio.group)) throw new Error('Invalid identity audio.group');
+    const forbidden = audio.forbiddenGroups;
+    if (!Array.isArray(forbidden) || forbidden.length !== 1) throw new Error('Identity audio.forbiddenGroups must name exactly one group');
+    forbidden.forEach(g => {
+        if (typeof g !== 'string' || !GROUP_NAME.test(g)) throw new Error('Invalid identity audio.forbiddenGroups');
+        if (g === audio.group) throw new Error('Identity audio.group cannot be forbidden');
+    });
+    if (Object.keys(audio).some(k => k !== 'group' && k !== 'forbiddenGroups')) throw new Error('Unknown key in identity audio');
+}
+
 function validate(id) {
     if (!id || typeof id !== 'object') throw new Error('Invalid tool identity');
     if (typeof id.appId !== 'string' || !/^[a-z][a-z0-9_]{0,31}$/.test(id.appId)) throw new Error('Invalid identity appId');
@@ -43,6 +62,7 @@ function validate(id) {
     if (path.posix.dirname(id.playerSock) !== id.playerDir) throw new Error('playerSock must be in playerDir');
     if (path.posix.dirname(id.playerCtlSock) !== id.playerCtlDir) throw new Error('playerCtlSock must be in playerCtlDir');
     if (!/^\/dev\/shm\/mgu-video-[A-Za-z0-9_-]{1,40}$/.test(id.mgvfFile)) throw new Error('MGVF file must be /dev/shm/mgu-video-<name>');
+    validateAudio(id.audio);
     return id;
 }
 

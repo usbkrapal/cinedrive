@@ -498,3 +498,184 @@ describe('sound bridge: facts for a report', () => {
         assert.ok(r.log.length < 60 && r.log.every(m => m.indexOf('/run') < 0), r.log.length + ' log lines');
     });
 });
+
+describe('sound bridge: quiet switch (player cap audio_quiet)', () => {
+    // FAKE film silence: 1.2 s every 7 s
+    const SPANS = [];
+    for (let t = 3000; t < 700000; t += 7000) SPANS.push([t, t + 1200]);
+    /** Records every playFile with its time; the silences heard after the first start, as film times. */
+    function quietRig(film, car) {
+        const r = rig(Object.assign({ quietCap: true, quiet: SPANS }, film), Object.assign({ startDelay: 500 }, car || {}));
+        r.pf = [];
+        const pf = r.audio.playFile;
+        r.audio.playFile = function (path, o) { r.pf.push({ id: o.fileId, at: r.clock.now() }); return pf.apply(r.audio, arguments); };
+        r.gaps = [];
+        let gap = null;
+        r.watch = () => {
+            const pos = r.player.pos();
+            if (r.heard() === null) { if (gap) gap[1] = pos; else gap = [pos, pos]; } else if (gap) { r.gaps.push(gap); gap = null; }
+        };
+        return r;
+    }
+    const inSpan = (g, tol) => SPANS.some(z => g[0] >= z[0] - tol && g[1] <= z[1] + tol);
+    it('10 minutes: every switch at its due time and inside a silence, one switch per file, no file runs out', async () => {
+        const r = quietRig();
+        r.player.start(0);
+        await r.go(3000);
+        r.gaps = [];
+        r.resetMeter();                                 // the cold start's first delay is learned there, as before
+        await r.go(600000, r.watch);
+        const st = r.st();
+        assert.ok(st.rot >= 6 && st.rot <= 9 && st.quiet === st.rot && st.quietFail === 0, JSON.stringify(st));
+        assert.deepStrictEqual(r.sig.car.ends, [], 'the MediaPlayer never reached a file end');
+        assert.ok(r.gaps.length >= st.rot && r.gaps.every(g => inSpan(g, 60)), 'silences outside the quiet places: ' + JSON.stringify(r.gaps.filter(g => !inSpan(g, 60))));
+        // playFile at switchDueMonoMs (one 50 ms step of the manual clock), each cut played once
+        r.pf.slice(1).forEach(x => {
+            const c = r.player.cuts.filter(k => k.fileId === x.id)[0];
+            assert.ok(c.holeMs > 0 && x.at - c.switchDueMonoMs >= 0 && x.at - c.switchDueMonoMs <= STEP, JSON.stringify([x, c]));
+        });
+        const due = r.player.cuts.filter(c => !(c.switchDueMonoMs > r.clock.now()));       // not the one still waiting
+        assert.deepStrictEqual(r.pf.map(x => x.id), due.map(c => c.fileId), 'every cut played once, in order');
+        assert.ok(r.player.cuts.length - due.length <= 1);
+        assert.ok(r.player.cuts.slice(1).every(c => c.quietToMs - c.quietFromMs >= 0 && c.quietFromMs > c.posMs), 'ranges ahead of the position');
+        // the start delay is learned as before (measured(): c.due is the new file's dueMonoMs)
+        assert.ok(Math.abs(r.b.snapshot().aheadMs.rot - 540) < 150, JSON.stringify(r.b.snapshot().aheadMs));
+        assert.ok(r.worst <= 200 && r.back <= 150, 'off ' + r.worst + ', back ' + r.back);
+        const lines = r.b.summaryLines();
+        assert.ok(lines.some(l => / rot .* quiet=-60dB move=-\d+ms$/.test(l)), lines.join('\n'));
+        assert.ok(lines.some(l => / quiet=\d+\/0 /.test(l)), lines.join('\n'));
+    });
+    it('a player without the cap: no quiet asks, rotation as before', async () => {
+        const r = quietRig({ quietCap: false });
+        r.player.start(0);
+        await r.go(200000);
+        assert.ok(r.st().rot >= 2 && r.st().quiet === 0, JSON.stringify(r.st()));
+        assert.ok(r.player.cuts.every(c => c.holeMs === undefined), 'no quiet arguments');
+        assert.deepStrictEqual(r.sig.car.ends, []);
+    });
+    it('no quiet place (the player falls back to the plain cut): played at once, no second switch for that file', async () => {
+        const r = quietRig({ quietWhy: 'decode' });
+        r.player.start(0);
+        await r.go(300000);
+        const st = r.st();
+        assert.ok(st.rot >= 3 && st.quiet === 0 && st.quietFail === st.rot, JSON.stringify(st));
+        assert.ok(r.player.cuts.slice(1).every(c => c.holeMs > 0 && c.quietWhy === 'decode'), 'every rotation asked once with a range');
+        assert.deepStrictEqual(r.pf.map(x => x.id), r.player.cuts.map(c => c.fileId), 'each cut played once, at once');
+        r.pf.slice(1).forEach(x => { const c = r.player.cuts.filter(k => k.fileId === x.id)[0]; assert.ok(x.at - c.at <= STEP, JSON.stringify([x, c])); });
+        assert.deepStrictEqual(r.sig.car.ends, []);
+    });
+    it('a quiet ask refused (short_audio): ROTATE at 2.5 s / 1.2 s as before, once', async () => {
+        const r = quietRig({ quietError: perr('short_audio') });
+        r.player.start(0);
+        await r.go(300000);
+        const st = r.st();
+        assert.ok(st.rot >= 3 && st.quiet === 0 && st.quietFail >= st.rot, JSON.stringify(st));
+        const plain = r.player.cuts.slice(1);
+        assert.ok(plain.every(c => c.holeMs === undefined), 'the cuts that were played are plain ones');
+        assert.deepStrictEqual(r.pf.map(x => x.id), r.player.cuts.map(c => c.fileId));
+        assert.deepStrictEqual(r.sig.car.ends, []);
+    });
+    it('a short lead (20 s): the quiet cut would be shorter than 30 s, so ROTATE as before and no more switches', async () => {
+        const counts = [];
+        for (const cap of [false, true]) {
+            const r = quietRig({ quietCap: cap, lead: 20000 });
+            r.player.start(0);
+            await r.go(200000);
+            counts.push(r.st().rot);
+            if (cap) assert.ok(r.st().quiet === 0 && r.st().quietFail >= r.st().rot && r.player.cuts.slice(1).every(c => c.holeMs === undefined), JSON.stringify(r.st()));
+            assert.deepStrictEqual(r.sig.car.ends, []);
+        }
+        assert.strictEqual(counts[1], counts[0], 'rotations without / with the cap: ' + counts);
+    });
+    async function untilPending(r) {
+        for (let i = 0; i < 4000; i++) {
+            await r.go(STEP);
+            const c = r.player.cuts[r.player.cuts.length - 1];
+            if (c && c.switchDueMonoMs > r.clock.now() + 1000 && !r.pf.some(x => x.id === c.fileId)) return c;
+        }
+        throw new Error('no quiet switch waiting');
+    }
+    ['seek', 'pause', 'Buffering'].forEach(what => {
+        it(what + ' while a quiet switch waits: it never happens; later sound is right', async () => {
+            const r = quietRig();
+            r.player.start(0);
+            const c = await untilPending(r);
+            if (what === 'seek') r.player.seek(300000);
+            else if (what === 'pause') r.player.pause();
+            else r.player.set('Buffering');
+            await r.go(c.switchDueMonoMs - r.clock.now() + 2000);
+            assert.ok(!r.pf.some(x => x.id === c.fileId), 'the waiting file was never played');
+            if (what === 'pause') { assert.strictEqual(r.heard(), null); r.player.set('Playing'); }
+            if (what === 'Buffering') r.player.set('Playing');
+            r.resetMeter();
+            await r.go(5000);
+            assert.ok(r.heard() !== null && Math.abs(r.off) <= 150, 'sound back in sync: ' + r.off);
+            assert.ok(r.pf.length === new Set(r.pf.map(x => x.id)).size, 'no file played twice');
+        });
+    });
+    it('unbind while a quiet switch waits: nothing is played after it', async () => {
+        const r = quietRig();
+        r.player.start(0);
+        const c = await untilPending(r);
+        const n = r.pf.length;
+        r.b.unbind();
+        await r.go(c.switchDueMonoMs - r.clock.now() + 2000);
+        assert.strictEqual(r.pf.length, n);
+        assert.deepStrictEqual(r.sig.car.connections, []);
+    });
+});
+
+// Kept from apps/cinedrive/test/player_combined.test.js (0.1.6 screen tests, «seeking while a sound file change is
+// running»): the 0.1.7 screen uses the PCM route, so the same cases run here on the kept cut bridge directly.
+describe('sound bridge (kept cut route): seeking while a sound file change is running', () => {
+    /** A rotation's audioCut is asked; its answer waits for r.answer(). */
+    async function changing(r) {
+        const cut = r.player.audioCut;
+        r.answer = null;
+        r.player.audioCut = a => { r.player.audioCut = cut; return new Promise((res, rej) => { const p = cut(a).then(v => { r.oldId = v.fileId; return v; }); r.answer = () => p.then(res, rej); }); };
+        for (let i = 0; i < 1200 && !r.answer; i++) await r.go(STEP);
+        assert.ok(r.answer, 'a file change');
+        r.files = r.sig.car.opened.length;
+    }
+    [['+10 s', 10000], ['far ahead', 90 * 60000], ['far back', 60000]].forEach(x => it('a seek (' + x[0] + ') during the change: the old place is never opened, the sound follows the picture', async () => {
+        const r = rig({ lead: 20000 });
+        r.player.start(0);
+        await r.go(3000);
+        await changing(r);
+        const to = x[1] === 10000 ? r.player.pos() + 10000 : x[1];
+        r.player.seek(to);
+        await flushAll(3);
+        assert.strictEqual(r.heard(), null, 'silent while seeking');
+        r.answer(); await r.go(3200);
+        assert.ok(typeof r.oldId === 'number', 'the old place\'s file was made');
+        assert.ok(!r.sig.car.opened.some(f => new RegExp('/a-' + r.oldId + '\\.aac$').test(f.path)), 'the late file of the old place is not played');
+        assert.strictEqual(r.sig.car.opened.length, r.files + 1, 'one file: the new place');
+        assert.ok(r.heard() !== null && Math.abs(r.heard() - r.player.pos()) <= 400, 'heard ' + r.heard() + ', picture ' + r.player.pos());
+        assert.ok(Math.abs(r.player.pos() - to) < 5000);
+    }));
+    it('no seek after all (a cancelled drag): the change goes on without a gap', async () => {
+        const r = rig({ lead: 20000 });
+        r.player.start(0);
+        await r.go(3000);
+        await changing(r);
+        r.answer();
+        let gap = 0;
+        await r.go(5000, () => { if (r.heard() === null) gap += STEP; });
+        assert.ok(gap <= 200, 'without sound for ' + gap + ' ms');
+        assert.strictEqual(r.sig.car.opened.length, r.files + 1);
+        assert.ok(Math.abs(r.heard() - r.player.pos()) <= 400, 'the next file in sync');
+    });
+    it('quick seeks during a change end in one start at the last place', async () => {
+        const r = rig({ lead: 20000 });
+        r.player.start(0);
+        await r.go(3000);
+        await changing(r);
+        const n = r.sig.car.opened.length, seeks = [];
+        for (let i = 0; i < 6; i++) { const to = r.player.pos() + 30000; seeks.push(to); r.player.seek(to); await r.go(100); }
+        r.answer();
+        await r.go(4000);
+        assert.ok(r.heard() !== null && Math.abs(r.heard() - r.player.pos()) <= 400, 'sound at the last place');
+        assert.ok(r.player.pos() >= seeks[5] && r.player.pos() < seeks[5] + 5000);
+        assert.strictEqual(r.sig.car.opened.length, n + 1);
+    });
+});

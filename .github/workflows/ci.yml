@@ -82,6 +82,13 @@ jobs:
         run: sh native/player/release/build.sh
       - name: Integration tests against the release binary
         run: sh native/player/release/test_release.sh dist/cinedrive-playerd-x86_64
+      # Plan 0.1.7 §4.1 case 7 (R3.3): the launcher's exact argv (incl. --smartx-gid) starts this
+      # release player in a root container (builds build/native first); no skip without a player.
+      - name: Launcher argv starts the release player (root container test)
+        env:
+          CINEDRIVE_PLAYER_BIN: dist/cinedrive-playerd-x86_64
+          CINEDRIVE_REQUIRE_REAL_PLAYER: '1'
+        run: sh native/launcher/test/run_docker.sh
       - name: Keep the release files and logs
         if: always()
         uses: actions/upload-artifact@v4

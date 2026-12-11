@@ -7,6 +7,9 @@
 //   COLD    audio.reconnect(), player.audioCut(), audio.playFile(): the first start and after every seek,
 //           pause, buffering, stall or lost route.
 //   ROTATE  before the file ends: audioCut() at the current position, playFile() on the live connection.
+//   QUIET   (player cap audio_quiet) once, QUIET_BEFORE_MS before the file ends: audioCut() with a range in which the
+//           player finds the quietest stretch of the switch time (ahead.rot); playFile() at its switchDueMonoMs, so
+//           the MediaPlayer's silent switch falls where the film is quiet. Anything in the way: ROTATE as before.
 // Every cut is a finished file that starts where the film will be aheadMs later (learned from the measured
 // start delays); there is no setTime. Sound is wanted only while the player state is Playing: leaving it
 // raises `gen` (every async step checks it) and silences the car at once, past this module's queue.
@@ -23,6 +26,11 @@
 const CHECK_MS = 250;
 const ROTATE_BEFORE_MS = 2500, LAST_CALL_MS = 1200, ROTATE_SPACING_MS = 3000, ROTATE_ASK_MS = 500;
 const MIN_COLD_MS = 3000, MIN_ROTATE_MS = 7500, MIN_LAST_MS = 6000;
+// quiet switch (docs/PLAYER.md §4.3): asked once this long before the file ends, for a switch from QUIET_FROM_MS after
+// the ask to QUIET_END_MS before the end (the switch never comes later than that, the file still plays then)
+// QUIET_MIN_MS: the new file must hold this much, else ROTATE later (a quiet cut is made at the ask, so on a short
+// lead it would be shorter than the ROTATE one and the switches would come more often)
+const QUIET_BEFORE_MS = 15000, QUIET_FROM_MS = 1500, QUIET_END_MS = 3000, QUIET_MIN_MS = 30000;
 const RECOVER_MS = [0, 3000, 10000];
 const HEALTHY_RESET_MS = 20000;
 const STATE_MS = 500;                                                   // refused for a moment only
@@ -40,7 +48,7 @@ const WAITING = ['Buffering', 'Seeking', 'Reconnecting'];             // the fil
 const GONE = ['Idle', 'Ended', 'Error'];
 
 function newStats() {
-    return { opens: 0, cold: 0, rot: 0, rotFail: 0, stalls: 0, recov: 0, rebuf: 0, holes: 0, gaps: 0, gapSum: 0, gapMax: 0, gapLast: 0, back: 0,
+    return { opens: 0, cold: 0, rot: 0, quiet: 0, quietFail: 0, rotFail: 0, stalls: 0, recov: 0, rebuf: 0, holes: 0, gaps: 0, gapSum: 0, gapMax: 0, gapLast: 0, back: 0,
         clock: { ok: 0, repeat: 0, far: 0, budget: 0, file: 0, time: 0, state: 0 }, files: [] };
 }
 
@@ -81,16 +89,17 @@ function bindAudioToPlayer(audio, player, opts) {
     }
     function endFile(why) { if (cur && !cur.rec.end) cur.rec.end = why; }
     function call(name, a) { try { return Promise.resolve(player[name](a)); } catch (e) { return Promise.reject(e); } }
+    function quietCap() { const h = player.hello; return !!(h && Array.isArray(h.caps) && h.caps.indexOf('audio_quiet') >= 0); }
 
     /* ---------- starting a file ---------- */
-    async function play(kind, f, g) {
+    async function play(kind, f, g, quiet) {
         const len = f.untilMs - f.startMs;
-        const rec = { id: f.fileId, kind: kind, len: len, lead: Math.round(f.untilMs - f.posMs), size: f.bytes, reply: '-', first: null, gap: null, sync: null, total: 0, last: 0, mp: '', end: '' };
+        const rec = { id: f.fileId, kind: kind, len: len, lead: Math.round(f.untilMs - f.posMs), size: f.bytes, reply: '-', first: null, gap: null, sync: null, total: 0, last: 0, mp: '', end: '', quiet: quiet || null };
         endFile(kind === 'rot' ? 'rotated' : 'replaced');
         stats.files.push(rec);
         if (stats.files.length > FILE_RECORDS) stats.files.shift();
         stats.opens++; stats[kind]++;
-        const c = cur = { fileId: f.fileId, due: f.dueMonoMs, final: f.final === true, len: len, kind: kind, rec: rec, callMono: mono(), started: false, last: 0, lastMono: 0, endMs: len, askedAt: 0, lastCall: false, measured: false, moved: 0, moves: 0, mute: false };
+        const c = cur = { fileId: f.fileId, due: f.dueMonoMs, final: f.final === true, len: len, startMs: f.startMs, kind: kind, rec: rec, callMono: mono(), started: false, last: 0, lastMono: 0, endMs: len, askedAt: 0, lastCall: false, measured: false, moved: 0, moves: 0, mute: false, quietAsked: false };
         far = 0; recut = false;
         const r = await audio.playFile(f.path, { fileId: f.fileId, startMs: f.startMs, lenMs: len, final: c.final });
         rec.reply = r && r.reply || '-';
@@ -199,6 +208,49 @@ function bindAudioToPlayer(audio, player, opts) {
             try { await play('rot', f, g); } catch (e) { if (g === gen) { fail('rotate', e); stats.rotFail++; recover(e && e.code || 'audio_error'); } }
         });
     }
+    /**
+     * The quiet switch: one audioCut with a range, playFile at the reply's switchDueMonoMs (a timer that every gen/state
+     * check of rotate() guards again when it fires). False: not asked (the range is too short); ROTATE stays.
+     */
+    function quietRotate(old, left) {
+        const g = gen, t = mono();
+        const now = old.startMs + old.last + (t - old.lastMono), end = old.startMs + Math.min(old.len, old.endMs);
+        const from = Math.round(now + QUIET_FROM_MS), to = Math.round(end - QUIET_END_MS), hole = Math.round(ahead.rot);
+        if (to < from) return false;
+        old.askedAt = t;
+        old.busy = true;
+        run('quiet', async () => {
+            if (g !== gen || cur !== old || state !== 'playing') return;
+            let f;
+            try { f = await call('audioCut', { aheadMs: hole, minMs: QUIET_MIN_MS, quietFromMs: from, quietToMs: to, holeMs: hole }); } catch (e) {
+                old.busy = false;                       // ROTATE at ROTATE_BEFORE_MS / LAST_CALL_MS as before
+                if (g !== gen) return;
+                stats.quietFail++;
+                if (e && e.code === 'no_audio' && e.detail === 'end') old.noMore = true;
+                return;
+            }
+            if (g !== gen || cur !== old || state !== 'playing') return;
+            const wait = typeof f.switchDueMonoMs === 'number' ? f.switchDueMonoMs - mono() : null;
+            // no quiet place (the player made the plain cut at the position): it plays now, as ROTATE would
+            // play it; the same when its switch would come too late for the file that plays now
+            if (wait === null || wait > left - (mono() - t) - LAST_CALL_MS) {
+                stats.quietFail++;
+                if (stats.quietFail <= 3) say('quiet switch: none (' + (f.quietWhy || (wait === null ? '-' : 'late')) + ')');
+                set('rotating');
+                try { await play('rot', f, g); } catch (e) { if (g === gen) { fail('rotate', e); stats.rotFail++; recover(e && e.code || 'audio_error'); } }
+                return;
+            }
+            const q = { db: f.quietDb, move: Math.round(f.switchMs - (end - ROTATE_BEFORE_MS)) };
+            old.pending = f.fileId;
+            after(Math.max(0, wait), () => run('switch', async () => {
+                if (g !== gen || cur !== old || state !== 'playing') return;
+                stats.quiet++;
+                set('rotating');
+                try { await play('rot', f, g, q); } catch (e) { if (g === gen) { fail('rotate', e); stats.rotFail++; recover(e && e.code || 'audio_error'); } }
+            }));
+        });
+        return true;
+    }
     function check() {
         const c = cur, t = mono();
         if (!wanted() || state !== 'playing' || !c || !c.started || c.busy) return;
@@ -206,6 +258,8 @@ function bindAudioToPlayer(audio, player, opts) {
         if (c.final || c.noMore || t - c.callMono < ROTATE_SPACING_MS || t - c.askedAt < ROTATE_ASK_MS) return;
         if (recut) { rotate(MIN_COLD_MS, false); return; }
         const left = c.endMs - (c.last + t - c.lastMono);
+        // one quiet switch per file at most; ROTATE below is its fallback
+        if (!c.quietAsked && left <= QUIET_BEFORE_MS && left > ROTATE_BEFORE_MS && quietCap()) { c.quietAsked = true; if (quietRotate(c, left)) return; }
         if (left <= LAST_CALL_MS) { if (!c.lastCall) { c.lastCall = true; rotate(MIN_LAST_MS, true); } } else if (left <= ROTATE_BEFORE_MS) rotate(MIN_ROTATE_MS, false);
     }
     /** The player refuses our ticks as too far: move the sound to the picture, not the picture to the sound. */
@@ -340,8 +394,9 @@ function bindAudioToPlayer(audio, player, opts) {
         if (!st.opens && !st.recov && !st.holes) return [];
         const a = audio.snapshot(), as = a.stats || {}, c = st.clock;
         return st.files.map(r => 'snd a-' + r.id + ' ' + r.kind + ' len=' + r.len + ' lead=' + r.lead + ' size=' + Math.round(r.size / 1024) + 'K reply=' + r.reply +
-            (r.gap === null ? ' not started' : ' first=' + r.first + 'ms gap=' + r.gap + 'ms sync=' + r.sync + 'ms') + ' total=' + r.total + ' last=' + r.last + '/' + r.len + ' mp=' + (r.mp || '-') + ' end=' + (r.end || '-'))
-            .concat('sound: state=' + state + ' opens=' + st.opens + ' cold=' + st.cold + ' rot=' + st.rot + ' rotFail=' + st.rotFail + ' stalls=' + st.stalls + ' recov=' + st.recov + ' rebuf=' + st.rebuf + ' holes=' + st.holes +
+            (r.gap === null ? ' not started' : ' first=' + r.first + 'ms gap=' + r.gap + 'ms sync=' + r.sync + 'ms') + ' total=' + r.total + ' last=' + r.last + '/' + r.len + ' mp=' + (r.mp || '-') + ' end=' + (r.end || '-') +
+            (r.quiet ? ' quiet=' + r.quiet.db + 'dB move=' + r.quiet.move + 'ms' : ''))
+            .concat('sound: state=' + state + ' opens=' + st.opens + ' cold=' + st.cold + ' rot=' + st.rot + ' quiet=' + (st.quiet || 0) + '/' + (st.quietFail || 0) + ' rotFail=' + st.rotFail + ' stalls=' + st.stalls + ' recov=' + st.recov + ' rebuf=' + st.rebuf + ' holes=' + st.holes +
                 ' gapMs=' + st.gapLast + '/' + (st.gaps ? Math.round(st.gapSum / st.gaps) : 0) + '/' + st.gapMax + ' ahead=' + Math.round(ahead.cold) + '/' + Math.round(ahead.rot) +
                 ' clock ok=' + c.ok + ' repeat=' + c.repeat + ' far=' + c.far + ' budget=' + c.budget + ' file=' + c.file + ' time=' + c.time + ' state=' + c.state + ' back=' + st.back + 'ms' +
                 ' events=' + as.events + ' polls=' + as.polls + ' route=' + a.state + ' routes=' + as.routes + ' lost=' + as.lost)

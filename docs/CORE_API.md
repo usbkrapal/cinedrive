@@ -166,7 +166,7 @@ values?, min?, max?, pattern?, secret?, fields?, of?}]}` for building forms;
 | `player.maxResolution` | 720p/1080p/2160p, 1080p | feeds the Source Selection Engine |
 | `player.fullScreen` | bool, true | film over the whole display (ADR-0030); added without an API bump; an older Core without it = off |
 | `player.allowHevc` | bool, false | HEVC gated (ADR-0003) |
-| `player.carInfo` | bool, false | 0.1.6, experimental, not checked on a car: title, poster and «start / length» on the car's media display (PLAYER.md §4.3 "Car media display"); added without an API bump; an older Core without it = off |
+| `player.carInfo` | bool, false | **legacy since 0.1.7, ignored**: still accepted, validated, stored, exported and imported, so stored settings and a 0.1.6 UI keep working, but Core always sends the title, poster and «start / length» to the car's media display (PLAYER.md §4.3 "Car media display") whatever its value; the 0.1.7 UI has no item for it. Added in 0.1.6 without an API bump; ignoring it changes no shape, so no bump either (like `tmdb.key`, ADR-0026) |
 | `playback.drivingMode` | `pause`\|`audioOnly`\|`videoForPassengers`, `pause` | ADR-0020 |
 | `playback.vimConsent` | `{version, acceptedAt}` or absent | set `{version:N}` (Core stamps `acceptedAt`), `{version:0}` revokes |
 | `playback.vimArmed` | bool, false | |
@@ -296,8 +296,9 @@ has an illustrative version. Verdicts are predictions from release titles, **unv
      (API_COMPATIBILITY §8 decision 2) and sent `session.open {session, url, auth?, title, ttlMs}`
      on `player-ctl.sock` (docs/PLAYER_CLIENT.md §3). `startMs` absent in the request = stored
      progress when `player.resume` and not watched, else 0.
-   - 0.1.6, additive: `posterPath?` (a TMDB image path) is used only with `player.carInfo` on: Core fetches the poster
-     (w154 JPEG, w92 when that is over 32 KiB) and sends `session.open audioTag` (PLAYER_CLIENT.md §3).
+   - 0.1.6, additive: `posterPath?` (a TMDB image path) for the car's media display: Core fetches the poster
+     (w154 JPEG, w92 when that is over 32 KiB) and sends `session.open audioTag` (PLAYER_CLIENT.md §3) when the player
+     has the `audio_tag` cap. Since 0.1.7 always (0.1.6: only with `player.carInfo` on, now a legacy key).
    - `player_down` when player-ctl is not reachable.
    - 0.1.5, additive (no version bump), ADR-0029 «Core restart during a film»: `release {infohash (40 lowercase hex),
      title, keyed?}` names the torrent, never a link or credentials; the argument takes exactly these fields. Given back
